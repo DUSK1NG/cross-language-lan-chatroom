@@ -10,7 +10,7 @@ Button {
 
     implicitHeight: compact ? 34 : 40
     implicitWidth: compact ? 76 : 120
-    padding: compact ? 10 : 14
+    padding: compact ? Theme.spacingS + 2 : Theme.spacingM + 2
 
     contentItem: Text {
         text: root.text
@@ -18,12 +18,12 @@ Button {
         horizontalAlignment: Text.AlignHCenter
         verticalAlignment: Text.AlignVCenter
         elide: Text.ElideRight
-        font.pixelSize: compact ? 12 : 13
+        font.pixelSize: compact ? Theme.fontCaption : Theme.fontBody
         font.weight: Font.DemiBold
     }
 
     background: Rectangle {
-        radius: 10
+        radius: Theme.radiusMedium
         color: !root.enabled
                ? Qt.rgba(0.16, 0.19, 0.25, 0.34)
                : root.pressed
@@ -67,10 +67,10 @@ Button {
             opacity: 0.65
         }
 
-        Behavior on color { ColorAnimation { duration: 180; easing.type: Easing.OutCubic } }
-        Behavior on border.color { ColorAnimation { duration: 180; easing.type: Easing.OutCubic } }
+        Behavior on color { ColorAnimation { duration: Theme.animationNormal; easing.type: Easing.OutCubic } }
+        Behavior on border.color { ColorAnimation { duration: Theme.animationNormal; easing.type: Easing.OutCubic } }
     }
 
     scale: root.pressed ? 0.975 : root.hovered ? 1.01 : 1.0
-    Behavior on scale { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
+    Behavior on scale { NumberAnimation { duration: Theme.animationFast; easing.type: Easing.OutCubic } }
 }
