@@ -12,7 +12,7 @@ pub(crate) use auth::{
     INVALID_CREDENTIALS_MSG, is_invalid_credentials_error, validate_credentials,
 };
 pub(crate) use files::{migrate_schema, migrate_storage};
-pub(crate) use io::{DEFAULT_FILE_IO_CONCURRENCY, FileIoService};
+pub(crate) use io::{DEFAULT_FILE_IO_CONCURRENCY, FileIoService, PreparedFileRead};
 pub use transfer::cleanup_maintenance;
 
 use std::{collections::HashMap, path::Path};
@@ -234,6 +234,36 @@ impl Online {
                 ..Message::default()
             },
         );
+    }
+
+    /// Phase one of `dm_file_get`: authorize under the state lock and return the disk read to
+    /// run outside it.
+    pub(crate) fn begin_file_get(
+        &mut self,
+        id: Uuid,
+        request: &Message,
+    ) -> Result<PreparedFileRead> {
+        let identity = self
+            .peers
+            .get(&id)
+            .map(|peer| peer.identity.clone())
+            .ok_or(Rejected("连接已关闭"))?;
+        self.prepare_file_read(&identity, request)
+    }
+
+    pub(crate) fn finish_file_get(
+        &mut self,
+        id: Uuid,
+        request: &Message,
+        outcome: io::FileReadOutcome,
+        reply: Message,
+    ) -> Result<()> {
+        let identity = self
+            .peers
+            .get(&id)
+            .map(|peer| peer.identity.clone())
+            .ok_or(Rejected("连接已关闭"))?;
+        self.finish_file_read(id, &identity, request, outcome, reply)
     }
 
     pub fn command(&mut self, id: Uuid, request: Message) {

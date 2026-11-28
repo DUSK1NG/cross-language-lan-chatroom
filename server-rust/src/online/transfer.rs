@@ -11,7 +11,11 @@ use lan_chat_protocol::{
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use uuid::Uuid;
 
-use super::{Online, files, private_target};
+use super::{
+    Online, files,
+    io::{FileReadOutcome, PreparedFileRead, ReadSource},
+    private_target,
+};
 use crate::store::{Identity, Rejected, Store, conversation, now, user_code};
 
 const FILE_ACCESS: Rejected = Rejected("附件不存在或你没有访问权限");
@@ -86,7 +90,7 @@ fn remove_if_exists(path: &Path) {
     }
 }
 
-fn inspect_image(staging: &Path) -> Result<()> {
+pub(super) fn inspect_image(staging: &Path) -> Result<()> {
     let image = ImageReader::open(staging)?
         .with_guessed_format()
         .map_err(|_| IMAGE_FORMAT)?;
@@ -416,6 +420,43 @@ impl Online {
                 _ => unreachable!(),
             }
         }
+        self.deliver(id, reply);
+        Ok(())
+    }
+
+    /// Phase one of `dm_file_get`: authorize and read metadata under the state lock, touch no file.
+    pub(super) fn prepare_file_read(
+        &mut self,
+        identity: &Identity,
+        request: &Message,
+    ) -> Result<PreparedFileRead> {
+        let index = file_index(request)?;
+        let reply = Message {
+            kind: request.kind.clone(),
+            command_id: request.command_id.clone(),
+            attachment_id: request.attachment_id.clone(),
+            ..Message::default()
+        };
+        let uuid = Uuid::parse_str(&request.attachment_id).map_err(|_| FILE_ACCESS)?;
+        ensure!(uuid.to_string() == request.attachment_id, FILE_ACCESS);
+        self.store.file_read_plan(identity, index, reply)
+    }
+
+    /// Phase three of `dm_file_get`: republish only if the file is unchanged and still readable.
+    pub(super) fn finish_file_read(
+        &mut self,
+        id: Uuid,
+        identity: &Identity,
+        request: &Message,
+        outcome: FileReadOutcome,
+        mut reply: Message,
+    ) -> Result<()> {
+        let index = file_index(request)?;
+        self.store
+            .file_read_recheck(identity, &request.attachment_id, index)?;
+        reply.file_data = BASE64.encode(outcome.bytes);
+        reply.chunk_index = Some(index);
+        reply.chunk_size = ONLINE_CHUNK_BYTES;
         self.deliver(id, reply);
         Ok(())
     }
@@ -951,6 +992,65 @@ impl Store {
         }))
     }
 
+    /// Authorizes a chunk read and returns what the lock-free phase needs; reads no file bytes.
+    pub(super) fn file_read_plan(
+        &self,
+        identity: &Identity,
+        index: i64,
+        mut reply: Message,
+    ) -> Result<PreparedFileRead> {
+        let (name, size, digest, legacy): (String, i64, Option<String>, Option<Vec<u8>>) = self
+            .0
+            .query_row(
+                "SELECT f.name,f.size,f.disk_sha256,CASE WHEN f.disk_sha256 IS NULL THEN c.data END FROM online_files f
+             JOIN chat_messages m ON m.id=f.chat_id AND m.recalled=0
+             LEFT JOIN online_file_chunks c ON c.file_id=f.id AND c.chunk_index=?1
+             WHERE f.id=?2 AND ((f.group_id IS NULL AND (f.owner=?3 OR f.recipient=?3))
+               OR (f.group_id IS NOT NULL AND EXISTS (SELECT 1 FROM online_group_members g
+                      WHERE g.group_id=f.group_id AND g.user_code=?3 AND m.id>g.joined_after)))
+               AND (f.disk_sha256 IS NOT NULL OR c.chunk_index IS NOT NULL OR (f.size=0 AND ?1=0))",
+                params![index, reply.attachment_id, identity.code],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?
+            .ok_or(FILE_ACCESS)?;
+        reply.file_name = name;
+        reply.logical_size = size;
+        let offset = index * ONLINE_CHUNK_BYTES;
+        ensure!(
+            (0..=MAX_ONLINE_FILE_BYTES).contains(&size),
+            "在线文件记录大小无效"
+        );
+        ensure!((size > offset) || (size == 0 && index == 0), FILE_CHUNK);
+        let source = match digest {
+            Some(digest) => ReadSource::Disk {
+                id: reply.attachment_id.clone(),
+                path: files::file_path(&files::root(&self.0)?, &reply.attachment_id)?,
+                size,
+                offset,
+                expected: digest,
+            },
+            None => ReadSource::Stored(legacy.unwrap_or_default()),
+        };
+        Ok(PreparedFileRead { source, reply })
+    }
+
+    /// Re-checks authorization and the file's chunk range before the bytes are published.
+    pub(super) fn file_read_recheck(
+        &self,
+        identity: &Identity,
+        id: &str,
+        index: i64,
+    ) -> Result<()> {
+        let mut scratch = Message {
+            attachment_id: id.to_owned(),
+            ..Message::default()
+        };
+        self.file_read_plan(identity, index, scratch.clone())?;
+        scratch.file_name.clear();
+        Ok(())
+    }
+
     fn read_file(&self, identity: &Identity, index: i64, reply: &mut Message) -> Result<()> {
         let (name, size, digest, legacy): (String, i64, Option<String>, Option<Vec<u8>>) = self
             .0
@@ -1017,9 +1117,12 @@ fn file_index(request: &Message) -> Result<i64> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
-    use tokio::sync::mpsc;
+    use tokio::{
+        sync::{mpsc, oneshot},
+        time::timeout,
+    };
 
     use super::*;
     use crate::online::OnlineLimits;
@@ -1052,6 +1155,108 @@ mod tests {
             true,
         )?;
         Ok((id, receiver))
+    }
+
+    fn test_identity(code: &str) -> Identity {
+        Identity {
+            username: code.into(),
+            display_code: code.to_uppercase(),
+            code: code.into(),
+        }
+    }
+
+    fn seed_file_for_download(
+        online: &mut Online,
+        owner: &str,
+        recipient: &str,
+        size: i64,
+    ) -> Result<String> {
+        let id = Uuid::new_v4().to_string();
+        let root = files::root(&online.store.0)?;
+        fs::create_dir_all(&root)?;
+        let path = files::file_path(&root, &id)?;
+        fs::write(&path, vec![0u8; size as usize])?;
+        let digest = files::checksum(&path, size)?;
+        let chat_id: i64 = online.store.0.query_row(
+            "INSERT INTO chat_messages(message_id,kind,conversation_key,sender_username,sender_code,target_code,content,created_at,online_file_size)
+             VALUES (?1,'private','fixture','Fixture',?2,?3,'[文件] fixture','2026-11-28T00:00:00Z',?4) RETURNING id",
+            params![id, owner, recipient, size],
+            |row| row.get(0),
+        )?;
+        online.store.0.execute(
+            "INSERT INTO online_files(id,owner,recipient,name,size,received,expires,chat_id,disk_backed,disk_sha256)
+             VALUES (?1,?2,?3,'fixture.bin',?4,?4,?5,?6,1,?7)",
+            params![
+                id,
+                owner,
+                recipient,
+                size,
+                Utc::now().timestamp() + 3600,
+                chat_id,
+                digest
+            ],
+        )?;
+        Ok(id)
+    }
+
+    #[tokio::test]
+    async fn repeated_first_chunk_download_does_not_serialize_all_commands() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("lan-chat-file-lock-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root)?;
+        let mut online = setup_accounts(&root.join("chat.db"), OnlineLimits::default())?;
+        let (sender_id, _) = connect_peer(&mut online, "alice")?;
+        let (receiver_id, mut receiver) = connect_peer(&mut online, "bobby")?;
+        let file_id = seed_file_for_download(&mut online, "alice", "bobby", 1024)?;
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (resume_tx, resume_rx) = oneshot::channel();
+        online.io.set_test_pause(entered_tx, resume_rx);
+        let io = online.io.clone();
+        let state = Arc::new(Mutex::new(online));
+        let alice = test_identity("alice");
+        let request = Message {
+            kind: "dm_file_get".into(),
+            attachment_id: file_id,
+            chunk_index: Some(0),
+            ..Message::default()
+        };
+
+        let reader_state = Arc::clone(&state);
+        let reader_request = request.clone();
+        let read = tokio::spawn(async move {
+            let prepared = reader_state
+                .lock()
+                .unwrap()
+                .prepare_file_read(&alice, &reader_request)?;
+            let (outcome, reply) = io.read_prepared(prepared).await?;
+            reader_state.lock().unwrap().finish_file_read(
+                sender_id,
+                &alice,
+                &reader_request,
+                outcome,
+                reply,
+            )
+        });
+
+        timeout(Duration::from_secs(5), entered_rx).await??;
+        state.lock().unwrap().command(
+            receiver_id,
+            Message {
+                kind: "dm_contacts".into(),
+                ..Message::default()
+            },
+        );
+        let mut answered = false;
+        while let Ok(message) = receiver.try_recv() {
+            answered |= message.kind == "dm_contacts";
+        }
+        assert!(answered, "其他命令应在文件读取等待磁盘时完成");
+
+        resume_tx.send(()).unwrap();
+        let read_result = timeout(Duration::from_secs(5), read).await?;
+        assert!(matches!(&read_result, Ok(Ok(()))), "{read_result:?}");
+        drop(state);
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]

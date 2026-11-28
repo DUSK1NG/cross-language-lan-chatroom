@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     fs::{self, File},
     io::{Read, Seek, SeekFrom},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
     time::UNIX_EPOCH,
 };
@@ -12,9 +12,94 @@ use lan_chat_protocol::ONLINE_CHUNK_BYTES;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, Semaphore};
 
 use super::files;
-use crate::store::Rejected;
 
 pub(crate) const DEFAULT_FILE_IO_CONCURRENCY: usize = 4;
+
+/// File size and modification time in nanoseconds, as observed on disk.
+pub(super) type Generation = (u64, u64);
+
+pub(super) enum ReadSource {
+    /// Legacy rows whose payload was already read from SQLite under the state lock.
+    Stored(Vec<u8>),
+    Disk {
+        id: String,
+        path: PathBuf,
+        size: i64,
+        offset: i64,
+        expected: String,
+    },
+}
+
+pub(crate) struct PreparedFileRead {
+    pub(super) source: ReadSource,
+    pub(super) reply: lan_chat_protocol::Message,
+}
+
+pub(crate) struct FileReadOutcome {
+    pub(super) bytes: Vec<u8>,
+}
+
+// Consumed by the chunk-upload phases in the next step.
+#[allow(dead_code)]
+pub(super) enum WriteWork {
+    Done,
+    Append {
+        path: PathBuf,
+        received: i64,
+        bytes: Vec<u8>,
+    },
+    Finalize {
+        id: String,
+        path: PathBuf,
+        size: i64,
+    },
+    /// One image chunk; `complete` carries the full size when this chunk ends the upload.
+    Image {
+        path: PathBuf,
+        offset: i64,
+        bytes: Vec<u8>,
+        complete: Option<i64>,
+    },
+}
+
+#[allow(dead_code)]
+pub(super) enum WriteStep {
+    Done,
+    Appended {
+        received: i64,
+        added: i64,
+    },
+    Finalized {
+        digest: String,
+        generation: Generation,
+    },
+    Image {
+        path: PathBuf,
+        added: i64,
+        digest: Option<String>,
+    },
+}
+
+/// The file lock is the upload's reservation: it is taken before the database is read and
+/// released only after the result is recorded, so two chunks can never share one offset.
+#[allow(dead_code)]
+pub(crate) struct PreparedFileWrite {
+    work: WriteWork,
+    lock: Option<FileLock>,
+}
+
+#[allow(dead_code)]
+impl PreparedFileWrite {
+    pub(super) fn new(work: WriteWork, lock: Option<FileLock>) -> Self {
+        Self { work, lock }
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) struct FileWriteOutcome {
+    pub(super) step: WriteStep,
+    _lock: Option<FileLock>,
+}
 
 #[derive(Clone)]
 pub(crate) struct BlockingPool {
@@ -34,11 +119,15 @@ impl BlockingPool {
         F: FnOnce() -> R + Send + 'static,
         R: Send + 'static,
     {
+        // Callers queue for a slot instead of failing: each connection runs one command at a
+        // time, so the queue is bounded by the session limit, and rejecting here would break
+        // ordinary transfers as soon as a few users are active.
         let permit = self
             .slots
             .clone()
-            .try_acquire_owned()
-            .map_err(|_| Rejected("服务器文件处理繁忙"))?;
+            .acquire_owned()
+            .await
+            .map_err(|_| anyhow!("文件处理池已关闭"))?;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             work()
@@ -60,15 +149,23 @@ type Digests = Arc<Mutex<HashMap<DigestCacheKey, String>>>;
 
 const MAX_CACHED_DIGESTS: usize = 4096;
 
+#[cfg(test)]
+type Pause = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
 #[derive(Clone)]
 pub(crate) struct FileIoService {
     pool: BlockingPool,
     locks: FileLocks,
     digests: Digests,
+    #[cfg(test)]
+    pause: Arc<Mutex<Option<Pause>>>,
 }
 
 /// Holds one file's lock and drops its map entry once nobody else is waiting on it.
-struct FileLock {
+pub(super) struct FileLock {
     id: String,
     locks: FileLocks,
     guard: Option<OwnedMutexGuard<()>>,
@@ -103,12 +200,73 @@ impl FileIoService {
             pool: BlockingPool::new(capacity),
             locks: Arc::new(Mutex::new(HashMap::new())),
             digests: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(test)]
+            pause: Arc::new(Mutex::new(None)),
         }
     }
 
-    // Task 6 calls this after releasing the global Online state lock.
+    /// Makes the next disk read signal `entered` and then block until `resume` fires.
+    #[cfg(test)]
+    pub(crate) fn set_test_pause(
+        &self,
+        entered: tokio::sync::oneshot::Sender<()>,
+        resume: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        *self.pause.lock().unwrap() = Some((entered, resume));
+    }
+
+    /// Runs after the caller has released the global Online state lock.
+    pub(crate) async fn read_prepared(
+        &self,
+        prepared: PreparedFileRead,
+    ) -> Result<(FileReadOutcome, lan_chat_protocol::Message)> {
+        let PreparedFileRead { source, reply } = prepared;
+        let ReadSource::Disk { id, .. } = &source else {
+            let outcome = read_source(&self.digests, source)?;
+            return Ok((outcome, reply));
+        };
+        let _file_lock = self.file_lock(id).await;
+        let digests = Arc::clone(&self.digests);
+        #[cfg(test)]
+        let pause = self.pause.lock().unwrap().take();
+        let outcome = self
+            .pool
+            .run(move || {
+                #[cfg(test)]
+                if let Some((entered, resume)) = pause {
+                    let _ = entered.send(());
+                    let _ = resume.blocking_recv();
+                }
+                read_source(&digests, source)
+            })
+            .await??;
+        Ok((outcome, reply))
+    }
+
+    /// Runs after the caller has released the global Online state lock.
     #[allow(dead_code)]
-    pub(crate) async fn read_segment(
+    pub(crate) async fn write_prepared(
+        &self,
+        prepared: PreparedFileWrite,
+    ) -> Result<FileWriteOutcome> {
+        if matches!(prepared.work, WriteWork::Done) {
+            return write_work(&self.digests, prepared);
+        }
+        let digests = Arc::clone(&self.digests);
+        // The lock travels with the work so it outlives a cancelled caller.
+        self.pool
+            .run(move || write_work(&digests, prepared))
+            .await?
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(super) fn write_now(&self, prepared: PreparedFileWrite) -> Result<FileWriteOutcome> {
+        write_work(&self.digests, prepared)
+    }
+
+    #[cfg(test)]
+    async fn read_segment(
         &self,
         id: &str,
         path: &Path,
@@ -116,56 +274,36 @@ impl FileIoService {
         offset: i64,
         expected: &str,
     ) -> Result<Vec<u8>> {
-        let _file_lock = self.file_lock(id).await;
-        let id = id.to_owned();
-        let path = path.to_path_buf();
-        let expected = expected.to_owned();
-        let digests = Arc::clone(&self.digests);
-        self.pool
-            .run(move || {
-                let key = metadata_key(&id, &path, size)?;
-                let cached = digests
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .get(&key)
-                    .cloned();
-                let cache_miss = cached.is_none();
-                let digest = match cached {
-                    Some(digest) => digest,
-                    None => files::checksum(&path, size)?,
-                };
-                ensure!(digest == expected, "在线附件校验不通过");
-                let bytes = read_chunk(&path, size, offset)?;
-                ensure!(
-                    metadata_key(&id, &path, size)? == key,
-                    "在线附件在处理过程中发生变化"
-                );
-                if cache_miss {
-                    remember(&digests, key, digest);
-                }
-                Ok(bytes)
-            })
-            .await?
+        let source = ReadSource::Disk {
+            id: id.to_owned(),
+            path: path.to_path_buf(),
+            size,
+            offset,
+            expected: expected.to_owned(),
+        };
+        let prepared = PreparedFileRead {
+            source,
+            reply: Default::default(),
+        };
+        Ok(self.read_prepared(prepared).await?.0.bytes)
     }
 
-    // Task 6 calls this after validating and reserving the upload in the database.
-    #[allow(dead_code)]
-    pub(crate) async fn finalize(&self, id: &str, path: &Path, size: i64) -> Result<String> {
-        let _file_lock = self.file_lock(id).await;
-        let id = id.to_owned();
-        let path = path.to_path_buf();
-        let digests = Arc::clone(&self.digests);
-        self.pool
-            .run(move || {
-                let digest = files::finalize(&path, size)?;
-                let key = metadata_key(&id, &path, size)?;
-                remember(&digests, key, digest.clone());
-                Ok(digest)
-            })
-            .await?
+    #[cfg(test)]
+    async fn finalize(&self, id: &str, path: &Path, size: i64) -> Result<String> {
+        let work = WriteWork::Finalize {
+            id: id.to_owned(),
+            path: path.to_path_buf(),
+            size,
+        };
+        let lock = self.try_lock(id).context("file is busy")?;
+        let prepared = PreparedFileWrite::new(work, Some(lock));
+        match self.write_prepared(prepared).await?.step {
+            WriteStep::Finalized { digest, .. } => Ok(digest),
+            _ => unreachable!(),
+        }
     }
 
-    async fn file_lock(&self, id: &str) -> FileLock {
+    fn entry(&self, id: &str) -> (Arc<AsyncMutex<()>>, FileLock) {
         let lock = self
             .locks
             .lock()
@@ -173,36 +311,155 @@ impl FileIoService {
             .entry(id.to_owned())
             .or_insert_with(|| Arc::new(AsyncMutex::new(())))
             .clone();
-        // Built before awaiting so a cancelled waiter still releases its map entry.
-        let mut held = FileLock {
+        // Built before locking so a cancelled or refused waiter still releases its map entry.
+        let held = FileLock {
             id: id.to_owned(),
             locks: Arc::clone(&self.locks),
             guard: None,
         };
+        (lock, held)
+    }
+
+    async fn file_lock(&self, id: &str) -> FileLock {
+        let (lock, mut held) = self.entry(id);
         held.guard = Some(lock.lock_owned().await);
         held
     }
+
+    /// Reserves a file for one write without waiting; `None` means another write is in flight.
+    #[allow(dead_code)]
+    pub(super) fn try_lock(&self, id: &str) -> Option<FileLock> {
+        let (lock, mut held) = self.entry(id);
+        held.guard = Some(lock.try_lock_owned().ok()?);
+        Some(held)
+    }
 }
 
-fn metadata_key(id: &str, path: &Path, size: i64) -> Result<DigestCacheKey> {
-    ensure!(size >= 0, "在线附件大小无效");
-    let metadata = fs::metadata(path)?;
+fn read_source(digests: &Digests, source: ReadSource) -> Result<FileReadOutcome> {
+    let (id, path, size, offset, expected) = match source {
+        ReadSource::Stored(bytes) => {
+            return Ok(FileReadOutcome { bytes });
+        }
+        ReadSource::Disk {
+            id,
+            path,
+            size,
+            offset,
+            expected,
+        } => (id, path, size, offset, expected),
+    };
+    let key = metadata_key(&id, &path, size)?;
+    let cached = digests
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
+        .cloned();
+    let cache_miss = cached.is_none();
+    let digest = match cached {
+        Some(digest) => digest,
+        None => files::checksum(&path, size)?,
+    };
+    ensure!(digest == expected, "在线附件校验不通过");
+    let bytes = read_chunk(&path, size, offset)?;
     ensure!(
-        metadata.len() == size as u64,
-        "在线附件大小与数据库记录不一致"
+        metadata_key(&id, &path, size)? == key,
+        "在线附件在处理过程中发生变化"
     );
+    if cache_miss {
+        remember(digests, key, digest);
+    }
+    Ok(FileReadOutcome { bytes })
+}
+
+#[allow(dead_code)]
+fn write_work(digests: &Digests, prepared: PreparedFileWrite) -> Result<FileWriteOutcome> {
+    let step = match prepared.work {
+        WriteWork::Done => WriteStep::Done,
+        WriteWork::Append {
+            path,
+            received,
+            bytes,
+        } => {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            files::append(&path, received, &bytes)?;
+            WriteStep::Appended {
+                received,
+                added: bytes.len() as i64,
+            }
+        }
+        WriteWork::Finalize { id, path, size } => {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let digest = files::finalize(&path, size)?;
+            let key = metadata_key(&id, &path, size)?;
+            let generation = (key.size, key.modified_ns);
+            remember(digests, key, digest.clone());
+            WriteStep::Finalized { digest, generation }
+        }
+        WriteWork::Image {
+            path,
+            offset,
+            bytes,
+            complete,
+        } => {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let staging = path.with_extension("partial");
+            let written = files::append(&staging, offset, &bytes).and_then(|()| {
+                let Some(size) = complete else {
+                    return Ok(None);
+                };
+                super::transfer::inspect_image(&staging)?;
+                files::finalize(&path, size).map(Some)
+            });
+            let digest = match written {
+                Ok(digest) => digest,
+                Err(error) => {
+                    let _ = fs::remove_file(&staging);
+                    return Err(error);
+                }
+            };
+            WriteStep::Image {
+                path,
+                added: bytes.len() as i64,
+                digest,
+            }
+        }
+    };
+    Ok(FileWriteOutcome {
+        step,
+        _lock: prepared.lock,
+    })
+}
+
+pub(super) fn generation(path: &Path) -> Result<Generation> {
+    let metadata = fs::metadata(path)?;
     let modified_ns = metadata
         .modified()
         .context("读取在线附件修改时间失败")?
         .duration_since(UNIX_EPOCH)
         .map_err(|_| anyhow!("在线附件修改时间无效"))?
         .as_nanos();
-    Ok(DigestCacheKey {
-        id: id.to_owned(),
-        size: metadata.len(),
-        modified_ns: modified_ns
+    Ok((
+        metadata.len(),
+        modified_ns
             .try_into()
             .map_err(|_| anyhow!("在线附件修改时间超出支持范围"))?,
+    ))
+}
+
+fn metadata_key(id: &str, path: &Path, size: i64) -> Result<DigestCacheKey> {
+    ensure!(size >= 0, "在线附件大小无效");
+    let (len, modified_ns) = generation(path)?;
+    ensure!(len == size as u64, "在线附件大小与数据库记录不一致");
+    Ok(DigestCacheKey {
+        id: id.to_owned(),
+        size: len,
+        modified_ns,
     })
 }
 
@@ -234,7 +491,6 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::store::Rejected;
 
     const SEVEN_BYTES_SHA256: &str =
         "a99c07ce93703c7390589c5b007bd9a97a8b6de29e9a920d474d4f028ce2d42c";
@@ -296,7 +552,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn blocking_pool_rejects_over_capacity() -> Result<()> {
+    async fn blocking_pool_queues_over_capacity() -> Result<()> {
         let pool = BlockingPool::new(1);
         let (entered_tx, entered_rx) = oneshot::channel();
         let (release_tx, release_rx) = oneshot::channel();
@@ -318,14 +574,14 @@ mod tests {
                 .await
         });
         timeout(Duration::from_secs(5), entered_rx).await??;
-        let error = timeout(Duration::from_secs(5), pool.run(|| 2))
-            .await
-            .expect("capacity rejection must not wait for a slot")
-            .unwrap_err();
-        assert!(error.downcast_ref::<Rejected>().is_some());
+        assert_eq!(pool.slots.available_permits(), 0);
+        let second_pool = pool.clone();
+        let second = tokio::spawn(async move { second_pool.run(|| 2).await });
+        tokio::task::yield_now().await;
+        assert!(!second.is_finished());
         release_tx.send(()).unwrap();
         assert_eq!(timeout(Duration::from_secs(5), first).await???, 1);
-        assert_eq!(pool.run(|| 2).await?, 2);
+        assert_eq!(timeout(Duration::from_secs(5), second).await???, 2);
         Ok(())
     }
 

@@ -778,6 +778,10 @@ async fn serve(
                     "dm_received" | "dm_ack_batch" => receipts.allow(),
                     _ => normal.allow(),
                 };
+                if allowed && request.kind == "dm_file_get" {
+                    serve_file_get(&online, id, request).await?;
+                    continue;
+                }
                 let state = online.clone();
                 spawn_blocking(move || {
                     let mut state = state
@@ -821,6 +825,43 @@ async fn send(writer: &mut (impl AsyncWrite + Unpin), message: &Message) -> Resu
         .await
         .context("客户端写入超时")??;
     Ok(())
+}
+
+async fn serve_file_get(online: &Arc<Mutex<Online>>, id: Uuid, request: Message) -> Result<()> {
+    let (io, prepared) = {
+        let mut state = online
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prepared = state.begin_file_get(id, &request);
+        (state.io.clone(), prepared)
+    };
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            let mut state = online
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.reply_error(id, &request, reason(&error, "在线命令处理失败"));
+            return Ok(());
+        }
+    };
+    let outcome = io.read_prepared(prepared).await;
+    spawn_blocking({
+        let online = online.clone();
+        move || {
+            let mut state = online
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match outcome {
+                Ok((outcome, reply)) => state.finish_file_get(id, &request, outcome, reply),
+                Err(error) => {
+                    state.reply_error(id, &request, reason(&error, "在线命令处理失败"));
+                    Ok(())
+                }
+            }
+        }
+    })
+    .await?
 }
 
 fn reason<'a>(error: &'a anyhow::Error, fallback: &'a str) -> &'a str {
