@@ -208,6 +208,35 @@ describe('WorkspacePage', () => {
     expect(screen.getByRole('button', { name: 'direct-bob' })).toBeInTheDocument();
   });
 
+  it('paginates the LAN room directory without dropping loaded pages', () => {
+    const room = (roomName: string) => ({ roomName, memberCount: 2, unreadCount: 0 });
+    const firstPage: BridgeState = {
+      ...workspaceState,
+      rooms: [room('channel-a'), room('channel-b')],
+      roomsHasMore: true,
+      roomsLoading: false
+    };
+    const bridge = createFakeBridge(firstPage);
+    const { rerender } = render(<WorkspacePage bridge={bridge} state={firstPage} />);
+
+    expect(screen.getByRole('button', { name: 'room-channel-a' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '加载更多频道' }));
+    expect(bridge.commands.at(-1)).toMatchObject({ type: 'directory.loadMoreRooms' });
+
+    rerender(<WorkspacePage bridge={bridge} state={{ ...firstPage, roomsLoading: true }} />);
+    expect(screen.getByRole('button', { name: '正在加载频道…' })).toBeDisabled();
+
+    rerender(<WorkspacePage bridge={bridge} state={{
+      ...firstPage,
+      rooms: [...firstPage.rooms, room('channel-c')],
+      roomsHasMore: false,
+      roomsLoading: false
+    }} />);
+    expect(screen.getByRole('button', { name: 'room-channel-a' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'room-channel-c' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '加载更多频道' })).not.toBeInTheDocument();
+  });
+
   it('opens settings from the identity card and from the main menu', async () => {
     const onSettings = vi.fn();
     render(<WorkspacePage bridge={createFakeBridge(workspaceState)} state={workspaceState} onSettings={onSettings} />);

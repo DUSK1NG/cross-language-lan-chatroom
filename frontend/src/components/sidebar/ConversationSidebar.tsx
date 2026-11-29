@@ -42,6 +42,7 @@ export function ConversationSidebar({ state, bridge, filter, onFilterChange, onC
   const total = state.rooms.length + state.directMessages.length + (state.groups?.length ?? 0);
   const showSearch = total >= searchThreshold || query.length > 0;
   const approvals = state.connectionApprovals?.length ?? 0;
+  const canLoadMore = !online && filter !== 'direct' && Boolean(state.roomsHasMore);
 
   const select = (entry: ConversationEntry) => {
     const active = state.navigation.activeConversation;
@@ -98,6 +99,15 @@ export function ConversationSidebar({ state, bridge, filter, onFilterChange, onC
             : <EmptyState icon={<MessagesSquare />} title={filter === 'direct' ? '还没有私信' : '还没有频道'}
                 description={filter === 'direct' ? '在成员列表中选择一位成员即可开始私聊。' : '创建一个频道，或等待房主邀请你加入。'}
                 action={<Button variant="primary" onClick={onCreateRoom}><Plus size={16} aria-hidden="true" />创建或加入频道</Button>} />}
+        </div>
+      )}
+      {canLoadMore && (
+        <div className="shrink-0 px-2 pb-2">
+          <Button variant="ghost" size="sm" className="w-full" disabled={state.roomsLoading}
+            aria-busy={state.roomsLoading}
+            onClick={() => bridge.dispatch(createCommand('directory.loadMoreRooms', {}))}>
+            {state.roomsLoading ? '正在加载频道…' : '加载更多频道'}
+          </Button>
         </div>
       )}
       {footer}

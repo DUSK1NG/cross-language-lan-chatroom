@@ -14,10 +14,10 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{SecondsFormat, Utc};
 use lan_chat_protocol::{
-    LAN_HISTORY_PAGES, LAN_ROOM_ROLES, MAX_FRAME_BYTES, Message, ONLINE_BOT_KEY_SYNC,
-    ONLINE_BOT_SETTINGS, ONLINE_FILES, ONLINE_GROUP_ATTACHMENTS, ONLINE_GROUP_MANAGEMENT,
-    ONLINE_GROUPS, ONLINE_HISTORY_PAGES, ONLINE_IMAGES, ONLINE_SOCIAL, OnlineBotSettings,
-    OnlineBotSettingsWithKey, ROOM_PASSWORD,
+    LAN_DIRECTORY_PAGE, LAN_HISTORY_PAGES, LAN_ROOM_ROLES, MAX_FRAME_BYTES, Message,
+    ONLINE_BOT_KEY_SYNC, ONLINE_BOT_SETTINGS, ONLINE_FILES, ONLINE_GROUP_ATTACHMENTS,
+    ONLINE_GROUP_MANAGEMENT, ONLINE_GROUPS, ONLINE_HISTORY_PAGES, ONLINE_IMAGES, ONLINE_SOCIAL,
+    OnlineBotSettings, OnlineBotSettingsWithKey, ROOM_PASSWORD,
 };
 use ring::digest::{SHA256, digest};
 use serde::Deserialize;
@@ -386,8 +386,19 @@ impl Client {
                     ..Message::default()
                 };
                 let mut delayed = false;
+                let mut page_request = false;
                 match kind {
                     "directory.refreshRooms" => message.kind = "rooms_request".into(),
+                    "directory.loadMoreRooms" => {
+                        ensure!(self.edition == Edition::Lan, "在线版没有频道目录分页");
+                        ensure!(session.has(LAN_DIRECTORY_PAGE), "服务器不支持频道目录分页");
+                        // 请求发出前就进入加载态，失败时在下面统一复位，保留已加载的频道。
+                        state.rooms_loading = true;
+                        page_request = true;
+                        message.kind = "rooms_request".into();
+                        message.limit = 100;
+                        message.rooms_offset = state.rooms_offset;
+                    }
                     "directory.refreshGroups" => {
                         ensure!(session.has(ONLINE_GROUPS), "服务器不支持群聊");
                         message.kind = "group_list".into();
@@ -666,7 +677,13 @@ impl Client {
                     }
                     _ => bail!("桌面命令 {kind} 不受支持"),
                 }
-                session.connection.send(message)?;
+                if let Err(error) = session.connection.send(message) {
+                    if page_request {
+                        // 发送失败时保留已加载的列表，只让「加载更多」回到可重试状态。
+                        state.rooms_loading = false;
+                    }
+                    return Err(error);
+                }
                 if delayed {
                     state.room_commands.insert(id.clone());
                 }
@@ -743,7 +760,10 @@ impl Client {
                     state.outgoing.remove(&message.message_id);
                 }
             }
-            "rooms_response" => state.rooms = std::mem::take(&mut message.room_details),
+            "rooms_response" => {
+                let page = std::mem::take(&mut message.room_details);
+                state.apply_room_page(page, message.has_more);
+            }
             "users_response" => state.members = std::mem::take(&mut message.user_details),
             "dm_contacts" => {
                 for user in &message.user_details {

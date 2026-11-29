@@ -144,6 +144,12 @@ pub struct State {
     pub identity: Message,
     pub active: Option<Conversation>,
     pub rooms: Vec<RoomInfo>,
+    /// 已加载的频道目录条数，同时作为下一页请求的 `rooms_offset`。
+    pub rooms_offset: i64,
+    /// 服务端还有下一页频道目录；旧服务端一次给全，恒为 false。
+    pub rooms_has_more: bool,
+    /// 频道目录下一页正在请求中。
+    pub rooms_loading: bool,
     pub members: Vec<OnlineUser>,
     pub direct: BTreeMap<String, Conversation>,
     pub groups: BTreeMap<String, OnlineGroup>,
@@ -179,6 +185,9 @@ impl State {
             identity: Message::default(),
             active: (edition == Edition::Lan).then(|| Conversation::room("lobby")),
             rooms: Vec::new(),
+            rooms_offset: 0,
+            rooms_has_more: false,
+            rooms_loading: false,
             members: Vec::new(),
             direct: BTreeMap::new(),
             groups: BTreeMap::new(),
@@ -212,6 +221,23 @@ impl State {
         let request = conversation.history("");
         self.active = Some(conversation);
         request
+    }
+
+    /// 合并一页频道目录。`rooms_offset == 0` 表示这是第一页，整体替换；
+    /// 后续页按房间名去重追加，绝不丢弃已加载的频道，也不会因为一次失败清空列表。
+    pub fn apply_room_page(&mut self, page: Vec<RoomInfo>, has_more: bool) {
+        if self.rooms_offset == 0 {
+            self.rooms = page;
+        } else {
+            for room in page {
+                if !self.rooms.iter().any(|loaded| loaded.name == room.name) {
+                    self.rooms.push(room);
+                }
+            }
+        }
+        self.rooms_offset = self.rooms.len() as i64;
+        self.rooms_has_more = has_more;
+        self.rooms_loading = false;
     }
 
     pub fn replace_groups(&mut self, incoming: Vec<OnlineGroup>) {
@@ -322,6 +348,7 @@ impl State {
             "groups":groups,"groupMembers":self.group_members.iter().map(profile).collect::<Vec<_>>(),"friends":self.friends.iter().map(profile).collect::<Vec<_>>(),
             "groupHasMore":self.active.as_ref().is_some_and(|active| active.kind=="group" && self.group_before.contains_key(&active.id)),
             "searchHasMore":self.search_before.is_some(), "searchLoading":self.search_request.is_some(),
+            "roomsHasMore":self.rooms_has_more, "roomsLoading":self.rooms_loading,
             "permissions":{"activeRoomCanManage": self.active.as_ref().is_some_and(|active| active.kind=="room"
                 && self.rooms.iter().any(|room| room.name == active.id && room.can_manage))},
             "connectionApprovals":approvals,"savedConnection":self.saved,
@@ -515,4 +542,51 @@ pub fn merge(rows: &mut Vec<Row>, mut row: Row, online: bool) -> bool {
         });
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn room(name: &str) -> RoomInfo {
+        RoomInfo {
+            name: name.into(),
+            ..Default::default()
+        }
+    }
+
+    fn names(state: &State) -> Vec<&str> {
+        state.rooms.iter().map(|room| room.name.as_str()).collect()
+    }
+
+    #[test]
+    fn room_pages_append_without_dropping_loaded_rooms() {
+        let mut state = State::new(Edition::Lan, ConnectionForm::default());
+        state.rooms = vec![room("a"), room("b")];
+        state.rooms_offset = 2;
+        state.rooms_has_more = true;
+        state.apply_room_page(vec![room("c"), room("d")], false);
+        assert_eq!(names(&state), vec!["a", "b", "c", "d"]);
+        assert_eq!(state.rooms_offset, 4);
+        assert!(!state.rooms_has_more);
+    }
+
+    #[test]
+    fn first_room_page_replaces_and_duplicates_are_skipped() {
+        let mut state = State::new(Edition::Lan, ConnectionForm::default());
+        state.rooms = vec![room("stale")];
+        state.rooms_offset = 0;
+        state.rooms_loading = true;
+        state.apply_room_page(vec![room("a"), room("b")], true);
+        assert_eq!(names(&state), vec!["a", "b"]);
+        assert_eq!(state.rooms_offset, 2);
+        assert!(state.rooms_has_more);
+        assert!(!state.rooms_loading);
+
+        // 第二页里重复的房间名不会覆盖已加载的条目，也不会让 offset 虚增。
+        state.apply_room_page(vec![room("b"), room("c")], false);
+        assert_eq!(names(&state), vec!["a", "b", "c"]);
+        assert_eq!(state.rooms_offset, 3);
+        assert!(!state.rooms_has_more);
+    }
 }

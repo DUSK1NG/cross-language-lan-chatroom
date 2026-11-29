@@ -157,6 +157,8 @@ export type BridgeState = {
     activeConversation?: ConversationRef;
   };
   rooms: RoomSummary[];
+  roomsHasMore?: boolean;
+  roomsLoading?: boolean;
   directMessages: DirectMessageSummary[];
   groups?: GroupSummary[];
   groupMembers?: OnlineProfile[];
