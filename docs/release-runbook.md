@@ -204,3 +204,25 @@ sudo systemctl stop lan-chat-online.service
 恢复会把现有数据改名为 `<目录名>.previous-<时间戳>` 保留，先写 `.restore-partial-*` 暂存目录、校验通过后才原子替换。任何一步失败都保留原目标。恢复完成后先跑一次 `verify --backup <恢复后的目录>` 确认，再启动服务。
 
 备份含私钥与设备绑定密钥，必须加密存放并限制 ACL（例如 `chown root:root` + `chmod 600`，或放在 LUKS/受控的备份存储上）。保留期清理（`--keep N`）只删除目录名符合本工具时间戳格式、且清单校验通过的旧备份，最新一份永不删除。
+
+### Windows 房主（LAN 模式）
+
+LAN 模式的房主数据在 `%LocalAppData%\DUSK1NG\LAN Chat\host`，用同仓库的 `scripts/backup-lan-host.ps1` 整目录备份：
+
+```powershell
+# 先关闭房主（服务端），确认后输入 YES
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\backup-lan-host.ps1 `
+  -OutputDirectory D:\LANChatBackups `
+  -RetentionDays 30 `
+  -BackupTool .\lan-chat-backup.exe
+```
+
+脚本会复制 `chat.db` 与 `-wal`/`-shm`、`certs/`、`attachments/`、`device-secret` 和可选的 `bot-key.json`，写一个无 BOM 的 `manifest.json`，再逐文件比对 SHA-256。全部通过后才会把 `.partial-*` 临时目录原子重命名为带时间戳的正式目录。
+
+- `-WhatIf` 只打印将要执行的复制，不写任何文件。
+- 拒绝把备份写进主机数据目录自身。
+- `-Keep N` 只保留最近 N 份；`-RetentionDays` 按天数清理。两者都只删本脚本生成的时间戳目录，最新一份永不删除。
+- `-SkipStopPrompt` 用于计划任务；确认房主已停止才能保证快照一致。
+- `-BackupTool` 指向 `lan-chat-backup.exe` 时会额外跑一次独立校验（夹具不是真实数据库时自动跳过）。
+
+备份目录含私钥与设备绑定密钥，必须加密存放并限制 ACL。
