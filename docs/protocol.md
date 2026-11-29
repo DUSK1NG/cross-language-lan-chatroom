@@ -192,3 +192,33 @@ Online 群附件协商 `online-group-attachments-v1`。`dm_file_init`、`dm_imag
 1.4.1 的服务端加固（预认证准入、文件 IO 分阶段、字节账本与存储预算、设备绑定事务）**没有新增或修改任何线协议字段**，帧格式、命令名和能力标识与 1.4.0 相同，旧客户端无需升级。
 
 可观察的行为差异只有错误文案：存储预算、磁盘空间不足、同一附件正在处理上一个分块时，服务端返回中性的拒绝文案，不泄露账号是否存在、收件箱状态、文件路径或密钥。客户端遇到这类拒绝应像处理其他命令错误一样提示并允许稍后重试。
+
+### 9.1 频道目录分页（`lan-directory-page-v1`）
+
+频道数量超过一页时，`rooms_response` 会分页返回。客户端在 `login.capabilities` 中声明 `lan-directory-page-v1` 后，`rooms_request` 可携带两个可选字段：
+
+```json
+{"type":"rooms_request","limit":100,"rooms_offset":0}
+```
+
+- `limit`：本页最多返回多少条，缺省 100，服务端上限 100。
+- `rooms_offset`：从第几条开始，缺省 0。
+
+响应回显同一 `rooms_offset`，并用 `has_more` 表示还有下一页：
+
+```json
+{
+  "type": "rooms_response",
+  "rooms_offset": 0,
+  "has_more": true,
+  "rooms": ["lobby", "study_group"],
+  "room_details": [{"name":"lobby","private":false,"can_manage":false}]
+}
+```
+
+客户端必须用**响应回显的** `rooms_offset` 判断合并方式：`0` 表示第一页，整体替换本地目录；大于 `0` 表示追加，并按房间名去重。服务端在成员角色变更、频道密码变更等场景会主动推送 `rooms_offset` 为 `0` 的首页，客户端收到后必须整体替换，否则 `can_manage`、`password_required` 的变更和被删除的频道不会反映到界面。
+
+**旧客户端降级**：未声明该能力的客户端拿到的仍是一次性全量响应，`rooms_offset` 与 `has_more` 缺省。当全量响应超过单帧上限（`MAX_FRAME_BYTES`）时，服务端用二分搜索截断到能装下的最大前缀，并返回 `has_more: true`，而不是发送超大帧导致断连。旧客户端因此只会看到前若干个频道，但连接保持可用。
+
+**旧服务端兼容**：未声明该能力的服务端不会回显 `rooms_offset`，其缺省值 `0` 使新客户端走「整体替换」，与分页前的行为一致。
+

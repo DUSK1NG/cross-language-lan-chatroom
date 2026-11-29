@@ -62,6 +62,27 @@ Online SQLite 使用 FTS5 索引。`user_version=2` 增加磁盘附件元数据�
 
 设备密钥的绑定在 `IMMEDIATE` 事务内完成：同一账号被两个不同设备并发批准时，只有第一个写入成功，第二个因哈希不一致被拒绝。bcrypt 校验在 Hub 锁之外执行。
 
+### LAN 附件预留与目录上限
+
+`attachment_uploads` 记录每个待发布附件的所有者、声明大小与 `release_requested_at`。`attachment_init` 在同一个 `IMMEDIATE` 事务里校验两件事：该账号未完成的上传数不超过 `--lan-max-pending-uploads`（默认 4），已预留字节不超过 `--lan-max-reserved-bytes-per-user`（默认 1 GiB）。预留按**声明**大小计入，`attachment_commit` 再按实际大小复核，避免声明小、写入大。
+
+释放发生在四个生命周期入口：连接断开、主动换房、被移出频道、频道被删除。它们只置 `release_requested_at`，随后 cleanup 任务把 `release_requested_at IS NOT NULL` 的行视为已释放。这样释放即时生效（计数谓词直接排除），又不与正在进行的写入争抢行锁。
+
+`--lan-max-rooms`（默认 200）和 `--lan-max-rooms-per-user`（默认 50）限制频道总数与单账号可创建数，在 `room_create` 的同一事务内校验。
+
+### LAN 频道目录分页
+
+`rooms_response` 支持 `limit`、`rooms_offset` 与 `has_more`（能力 `lan-directory-page-v1`）。服务端默认每页 100 条。未声明该能力的旧客户端走 `legacy_directory_page`：用二分搜索找出能装进 `MAX_FRAME_BYTES` 的最大前缀，返回该前缀并置 `has_more=true`，而不是发送超大帧导致断连。
+
+客户端按**响应回显的** `rooms_offset` 合并：`0` 整体替换，大于 `0` 按房间名去重追加。服务端在成员角色变更、频道密码变更时主动推送首页（`rooms_offset=0`），客户端因此能刷新 `can_manage` 与 `password_required`，并让被删除的频道消失。
+
+### UDP 发现的资源边界
+
+`DiscoveryState` 用证书 **DER** 的 SHA-256 作为去重键。同一张证书可以用不同 PEM 注释重新编码，PEM 指纹会变而 DER 不变；用 DER 作键才能识别同一台主机。PEM 指纹仍用于信任文件名和 UI 标识，协议字段不变。
+
+边界：主机名超过 64 字节丢弃；每个来源一个令牌桶（默认 20 条/秒，最多跟踪 1024 个来源）；最多记录 128 个房主，超出时淘汰最久未见的条目；状态发布节流到 100ms，扫描结束时强制发布一次。
+
+
 ## 成员连接审批
 
 房主在本机首次连接时自动成为管理员。之后每位成员**每次建立连接**都会产生一个仅存于内存的连接请求：

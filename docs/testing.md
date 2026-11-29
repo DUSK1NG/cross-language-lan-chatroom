@@ -33,7 +33,23 @@ cargo test --locked -p lan-chat-server --features lan-chat-server/test-hooks --b
 cargo clippy --locked -p lan-chat-server --all-targets --features lan-chat-server/test-hooks -- -D warnings
 ~~~
 
-覆盖范围：文件下载在等待磁盘时不阻塞其他命令（`repeated_first_chunk_download_does_not_serialize_all_commands`）、同一文件同时只允许一个分块在途、封存后被改动的文件不发布、群消息按发送者预算拒绝且保留历史、文件预算可配置并计入收件人配额、维护任务在独立连接上校准旧行。`test-hooks` 特性只用于测试，生产构建不启用。
+覆盖范围：文件下载在等待磁盘时不阻塞其他命令（`repeated_first_chunk_download_does_not_serialize_all_commands`）、同一文件同时只允许一个分块在途、封存后被改动的文件不发布、群消息按发送者预算拒绝且保留历史、文件预算可配置并计入收件人配额、每个账号的未完成上传上限（`per_owner_pending_upload_cap_is_configurable`）、维护任务在独立连接上校准旧行。`test-hooks` 特性只用于测试，生产构建不启用。
+
+## 配额与客户端兼容性测试
+
+~~~powershell
+cargo test --locked -p lan-chat-protocol -p lan-chat-server -p lan-chat-client-core --features lan-chat-server/test-hooks
+cargo clippy --locked -p lan-chat-protocol -p lan-chat-server -p lan-chat-client-core --all-targets --features lan-chat-server/test-hooks -- -D warnings
+cargo test --locked -p lan-chat-server --features lan-chat-server/test-hooks --test lan_desktop
+pnpm.cmd --dir frontend run lint
+pnpm.cmd --dir frontend exec vitest run
+pnpm.cmd --dir frontend run build
+gradle -p android --no-daemon :app:testDebugUnitTest :app:assembleDebug
+node scripts/check-version.mjs
+~~~
+
+覆盖范围：LAN 每用户附件预留（`lan_reservation_enforces_user_count_and_bytes`）、断连/换房/被移出/删房四处释放（`lan_reservation_releases_on_disconnect_leave_remove_delete`）、频道目录分页与旧客户端截断降级（`lan_directory_paginates_and_legacy_frame_stays_bounded`、`lan_directory_page_capability_is_negotiated`）、客户端分页只追加不丢已加载条目（`room_pages_append_without_dropping_loaded_rooms`）、首页之后的刷新仍整体替换（`a_refresh_after_the_first_page_still_replaces_the_directory`）、UDP 发现按 DER 去重/限流/主机预算（`udp_discovery_bounds_dedupes_der_and_throttles` 等 5 个）、通知路由只认 push 注册账号且不吃外部 extras（`forgedExtrasOnTheExportedActivityAreIgnored`、`aRouteIsConsumedExactlyOnce`、`everyConversationGetsItsOwnNotificationTag`）。`lan_desktop` 的端到端用例同时是「刷新必须整体替换」的回归证明。
+
 
 ## Windows 发布包
 
