@@ -1,6 +1,12 @@
 plugins {
-    id 'com.android.application' version '8.13.2'
+    id 'com.android.application' version '9.5.3'
     id 'com.google.gms.google-services' version '4.4.4' apply false
+}
+
+// Dependency locking pins every resolved artifact to an exact version. Regenerate with
+// `./gradlew --write-locks :app:dependencies` after an intentional upgrade.
+dependencyLocking {
+    lockAllConfigurations()
 }
 
 if (file('google-services.json').exists()) {
@@ -20,8 +26,8 @@ def releaseKeystore = providers.environmentVariable('LANCHAT_ANDROID_KEYSTORE').
 
 android {
     namespace 'dev.dusk1ng.lanchat'
-    compileSdk 35
-    buildToolsVersion '35.0.1'
+    compileSdk 36
+    buildToolsVersion '37.0.0'
 
     defaultConfig {
         applicationId 'dev.dusk1ng.lanchat'
@@ -55,8 +61,8 @@ android {
     }
     sourceSets.main.assets.srcDir '../../frontend/src/assets/fonts'
     sourceSets.main.java.srcDir 'src/rustTransport/java'
-    ndkVersion '30.0.16248370'
-    sourceSets.main.jniLibs.srcDir rustJni
+    ndkVersion '28.2.13676358'
+    sourceSets.main.jniLibs.srcDir layout.buildDirectory.dir('generated/rust-jni').get().asFile
 }
 
 dependencies {

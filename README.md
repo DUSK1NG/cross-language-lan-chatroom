@@ -74,7 +74,7 @@ Windows 聊天程序，提供两种使用方式：**局域网版**由房主在�
 
 | 层 | 技术 |
 | --- | --- |
-| 桌面壳 | Tauri 2.12、WebView2、Rust 1.85（edition 2024） |
+| 桌面壳 | Tauri 2.12、WebView2、Rust 1.91（edition 2024） |
 | 前端 | React 19.2、TypeScript 6、Vite 8、Tailwind CSS 4、Radix UI、framer-motion |
 | 前端测试 | Vitest 4、Testing Library、jsdom |
 | 服务端 | Rust、tokio、rustls（TLS 1.2+）、rusqlite（内置 SQLite，FTS5 trigram） |
