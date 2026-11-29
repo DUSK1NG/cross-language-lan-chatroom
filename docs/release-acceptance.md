@@ -23,6 +23,77 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\package-installer.
 - GitHub 源码启动器包：仅作为开发者可选工具，包含源码与 `LANChat-Launcher.exe`；使用前需按 README 准备构建依赖。
 - 自动发现只传递房主的公开证书及指纹；若自动发现不可用，房主才向成员传递 IPv4、端口和公开的 `server-lan.crt`。`server-lan.key`、`chat.db`、聊天记录和任何访问令牌均不得进入 GitHub 或任何发布包。
 
+## 1.4.1 发布链验收
+
+1.4.1 把「签名」和「验签」拆成两件事：Tauri CLI 只负责签名，验签由仓库内的 Rust 工具完成。任何资产在通过验签前都不得进入草稿。
+
+### 签名密钥作用域
+
+| 环境 | 内容 | 审批 |
+| --- | --- | --- |
+| `release-lan` | 通用机密 `UPDATER_PRIVATE_KEY` / `UPDATER_PRIVATE_KEY_PASSWORD`，值为 LAN 私钥 | 必需 |
+| `release-online` | 同名机密，值为 Online 私钥 | 必需 |
+| `release-android` | keystore、FCM 配置、预期证书 SHA-256 | 必需 |
+| `release-publish` | 无签名私钥 | 必需 |
+
+一个矩阵作业只解析自己的 Environment，因此拿不到另一版别的私钥。工作流中不出现任何版别专用的私钥变量名。
+
+### 发布链全量门禁
+
+```powershell
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+node --test tools/release-signing/test/sign.test.mjs
+node --test scripts/tests/release-assets.test.mjs scripts/tests/create-release.test.mjs scripts/tests/release-workflow.test.mjs scripts/tests/dependency-gates.test.mjs
+pnpm.cmd --dir frontend audit --prod
+pnpm.cmd --dir frontend run lint
+pnpm.cmd --dir frontend exec vitest run
+pnpm.cmd --dir frontend run build
+.\android\gradlew.bat -p android --no-daemon --dependency-verification strict :app:testDebugUnitTest :app:assembleDebug
+bash scripts/tests/android-certificate.test.sh
+node scripts/check-version.mjs
+```
+
+期望：全部通过，版本保持 1.4.1。
+
+### 签名资产清单
+
+每次发布必须同时给出以下资产及其签名：
+
+| 资产 | 签名 |
+| --- | --- |
+| `LANChat-Setup-x64.exe` | `.sig` |
+| `LANChat-Desktop-Windows-x64.zip` | `.sig` |
+| `LANChat-Online-Setup-x64.exe` | `.sig` |
+| `LANChat-Online-Windows-x64.zip` | `.sig` |
+| `lan-chat-server-linux-x86_64` | `.sig` |
+| `SHA256SUMS` | `SHA256SUMS.lan.sig` 与 `SHA256SUMS.online.sig` |
+
+`LANChat-Android-arm64.apk` 由固定证书指纹校验，并与上述资产一起纳入 `SHA256SUMS`。
+
+### 发布前独立验签
+
+```powershell
+cargo run --locked -p lan-chat-release-verify -- verify `
+  --public-key (Get-Content .lan-chat-keys/online-updater.key.pub -Raw) `
+  --signature release/LANChat-Online-Setup-x64.exe.sig `
+  --file release/LANChat-Online-Setup-x64.exe `
+  --expected-version 1.4.1
+```
+
+验签同时检查签名与内容一致、版本绑定正确、文件名绑定正确。三项任一不符都会失败。
+
+### 工具链版本
+
+- Gradle 9.9.3、AGP 9.5.3、compileSdk 36、build-tools 37.0.0、NDK 28.2.13676358、targetSdk 35。
+- 依赖完整性：`android/gradle/verification-metadata.xml`（sha256）与 `android/app/gradle.lockfile` 已提交；`--dependency-verification strict` 下构建通过。
+- Rust 最低版本 1.91（rusqlite 0.43 要求 ≥ 1.89，client-core 已是 1.91）。
+- 依赖门禁：CI `supply-chain` 作业审计根 Cargo 锁、Android transport 锁与前端生产依赖，并用固定 SHA 的 OSV-Scanner 扫描全部 lockfile；Dependabot 覆盖六个依赖源。
+
+### 测试环境验收（不触碰正式密钥）
+
+用临时目录生成一次性密钥对，执行：签名 → 验签通过 → 改动资产后验签失败 → 改版本号后验签失败 → 改名后验签失败 → 重复创建草稿时复用而不覆盖。上述场景已由 `scripts/tests/release-assets.test.mjs` 与 `scripts/tests/create-release.test.mjs` 覆盖。
+
 ## 1.4.0 局域网验收记录
 
 2026-11-23，单台 Windows，S0 提交 `aa04d78`，后续功能使用本地候选源码。

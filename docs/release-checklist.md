@@ -34,6 +34,28 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\package-installer.
 
 前端和 Rust 测试、运行包启动检查及安装器编译均应通过。
 
+### 1.1 发布链与供应链门禁（1.4.1 起）
+
+```powershell
+# 发布链脚本与工作流静态检查
+node --test tools/release-signing/test/sign.test.mjs
+node --test scripts/tests/release-assets.test.mjs scripts/tests/create-release.test.mjs scripts/tests/release-workflow.test.mjs scripts/tests/dependency-gates.test.mjs
+
+# Android 证书指纹与严格依赖验证
+bash scripts/tests/android-certificate.test.sh
+.\android\gradlew.bat -p android --no-daemon --dependency-verification strict :app:testDebugUnitTest :app:assembleDebug
+
+# 依赖漏洞门禁（CI 的 supply-chain 作业执行同样命令）
+pnpm.cmd --dir frontend audit --prod
+
+# 版本一致性
+node scripts/check-version.mjs
+```
+
+- 发布前逐项确认签名资产齐全；任一资产缺签名即停止发布。
+- `--dependency-verification strict` 失败通常意味着某个依赖被换掉；先查 `android/gradle/verification-metadata.xml` 的差异，不要直接放宽。
+- 详细说明见 [发布前验收](release-acceptance.md#141-发布链验收)。
+
 若预检提示缺少构建依赖，在源代码工作目录执行一次：
 
 ```powershell

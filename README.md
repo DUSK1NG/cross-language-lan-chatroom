@@ -166,6 +166,8 @@ cargo build --locked --release -p lan-chat-server
 
 发布流程（版本号、安装器、更新清单、签名资产）见 [docs/release-runbook.md](docs/release-runbook.md) 与 [docs/github-publishing.md](docs/github-publishing.md)。
 
+1.4.1 起，发布链要求每个分发资产都有可独立验证的签名：桌面安装器与便携 ZIP、Linux 服务端二进制、`SHA256SUMS` 清单；Android APK 由固定证书指纹校验。验签由仓库内的 `lan-chat-release-verify` 完成（Tauri CLI 只有 `sign`/`generate`，不提供 `verify`）。门禁命令见 [docs/release-acceptance.md](docs/release-acceptance.md#141-发布链验收) 与 [docs/release-checklist.md](docs/release-checklist.md)。
+
 ## 维护与状态
 
 - 主线 `master` 为 1.4.x 开发分支，`stage/*` 用于候选版本；发布以 tag `v*` 触发 [Release 工作流](.github/workflows/release.yml)。
