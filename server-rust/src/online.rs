@@ -1,5 +1,5 @@
 pub(crate) mod auth;
-mod files;
+pub(crate) mod files;
 mod io;
 mod social;
 pub(crate) mod storage;

@@ -60,7 +60,7 @@ pub(crate) fn migrate_schema(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn root(db: &Connection) -> Result<PathBuf> {
+pub(crate) fn root(db: &Connection) -> Result<PathBuf> {
     let path = Path::new(db.path().context("在线数据库没有文件路径")?);
     let name = path.file_name().context("在线数据库缺少文件名")?;
     let mut directory = name.to_os_string();
@@ -68,7 +68,7 @@ pub(super) fn root(db: &Connection) -> Result<PathBuf> {
     Ok(path.with_file_name(directory))
 }
 
-pub(super) fn file_path(root: &Path, id: &str) -> Result<PathBuf> {
+pub(crate) fn file_path(root: &Path, id: &str) -> Result<PathBuf> {
     ensure!(
         Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id),
         "数据库中的在线附件编号无效"

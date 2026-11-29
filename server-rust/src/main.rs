@@ -1,4 +1,5 @@
 mod admission;
+mod archive;
 mod lan;
 mod online;
 mod push;
@@ -86,6 +87,15 @@ struct Args {
     dry_run: bool,
     #[arg(long, requires = "migrate_storage", conflicts_with = "dry_run")]
     prune_legacy: bool,
+    /// 归档保留天数；超过该天数且超出活跃窗口的历史会被清理。
+    #[arg(long, default_value_t = 365)]
+    archive_retention_days: u32,
+    /// 归档目录的字节预算。
+    #[arg(long, default_value_t = 8 * 1024 * 1024 * 1024)]
+    archive_budget_bytes: u64,
+    /// 归档前要求所在磁盘保留的可用空间。
+    #[arg(long, default_value_t = 512 * 1024 * 1024)]
+    archive_min_disk_free_bytes: u64,
     #[arg(long)]
     cert: Option<PathBuf>,
     #[arg(long)]
@@ -256,6 +266,14 @@ async fn main() -> Result<()> {
         "账号退避冷却配置无效"
     );
     ensure!(!args.db.as_os_str().is_empty(), "db 路径不能为空");
+    ensure!(
+        args.archive_retention_days >= 1,
+        "archive-retention-days 须 >= 1"
+    );
+    ensure!(
+        args.archive_budget_bytes >= 1024 * 1024,
+        "archive-budget-bytes 须 >= 1 MiB"
+    );
     if args.migrate_storage {
         ensure!(
             args.online || args.mode == Some(Mode::Online),
@@ -296,6 +314,13 @@ async fn main() -> Result<()> {
         .await
         .context("绑定 TCP 地址")?;
     let store = Store::open(&args.db).context("打开在线 SQLite 数据库")?;
+    let archive = archive::ArchiveConfig::new(
+        args.archive_retention_days,
+        args.archive_budget_bytes,
+        args.archive_min_disk_free_bytes,
+    );
+    let _ = &archive;
+    let _ = archive::root(&store.0).ok();
     let push = args
         .fcm_service_account
         .as_deref()

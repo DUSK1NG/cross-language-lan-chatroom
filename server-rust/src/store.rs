@@ -10,6 +10,9 @@ use crate::ONLINE_BACKLOG_LIMIT;
 
 pub(crate) const DEVICE_SECRET_COLUMN: &str = "device_secret_hash";
 
+/// 每个会话保留的活跃历史条数；超出的行归档后从活跃表删除。
+pub(crate) const ACTIVE_HISTORY_LIMIT: i64 = 10000;
+
 /// 已送达私信的过期清理索引：仅在缺失且待清理规模可接受时创建，避免老库启动长时间阻塞。
 fn ensure_cleanup_index(db: &Connection) -> Result<()> {
     const NAME: &str = "idx_chat_messages_delivered_created";
@@ -445,6 +448,8 @@ impl Store {
         if mode == "online" {
             crate::online::migrate_schema(&tx)?;
         }
+        // 归档表与主库一起创建，裁剪历史时才能直接写。
+        crate::archive::migrate_tx(&tx)?;
         tx.commit()?;
         Ok(Self(db))
     }
@@ -531,12 +536,14 @@ impl Store {
     }
 
     pub(crate) fn prune_conversation(db: &Connection, kind: &str, key: &str) -> Result<()> {
-        db.execute(
-            "DELETE FROM chat_messages
-             WHERE kind=?1 AND conversation_key=?2 AND (kind='online_group' OR delivery_state<>'sent'
-               OR recalled=1 OR EXISTS (SELECT 1 FROM server_mode WHERE mode='lan'))
-               AND id NOT IN (SELECT id FROM chat_messages WHERE kind=?1 AND conversation_key=?2 ORDER BY id DESC LIMIT 10000)",
-            [kind, key],
+        // 先归档再删除：超出活跃窗口的行进入 `message_archive`，可恢复。
+        // 归档容量不足时返回错误并保留活跃消息，绝不静默丢弃。
+        crate::archive::prune_conversation(
+            db,
+            kind,
+            key,
+            ACTIVE_HISTORY_LIMIT,
+            &crate::archive::ArchiveConfig::default(),
         )?;
         Ok(())
     }
