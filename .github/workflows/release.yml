@@ -42,7 +42,9 @@ jobs:
   desktop:
     needs: validate
     runs-on: windows-latest
-    environment: release
+    # Each matrix job resolves only its own Environment, so GitHub injects exactly one edition's
+    # signing key. A single shared `release` Environment would expose both keys to both jobs.
+    environment: release-${{ matrix.edition }}
     strategy:
       matrix:
         edition: [lan, online]
@@ -82,18 +84,11 @@ jobs:
       - run: ./scripts/package-installer.ps1 -Edition $env:EDITION -Version $env:RELEASE_VERSION
       - name: Sign installer and create edition manifest
         env:
-          LAN_SIGNING_KEY: ${{ secrets.LANCHAT_UPDATER_PRIVATE_KEY }}
-          LAN_SIGNING_PASSWORD: ${{ secrets.LANCHAT_UPDATER_PRIVATE_KEY_PASSWORD }}
-          ONLINE_SIGNING_KEY: ${{ secrets.LANCHAT_ONLINE_UPDATER_PRIVATE_KEY }}
-          ONLINE_SIGNING_PASSWORD: ${{ secrets.LANCHAT_ONLINE_UPDATER_PRIVATE_KEY_PASSWORD }}
+          # Generic names: the Environment for this matrix leg decides which key material arrives,
+          # so the workflow never names a specific edition's key.
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.UPDATER_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.UPDATER_PRIVATE_KEY_PASSWORD }}
         run: |
-          if ($env:EDITION -eq 'online') {
-            $env:TAURI_SIGNING_PRIVATE_KEY = $env:ONLINE_SIGNING_KEY
-            $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = $env:ONLINE_SIGNING_PASSWORD
-          } else {
-            $env:TAURI_SIGNING_PRIVATE_KEY = $env:LAN_SIGNING_KEY
-            $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = $env:LAN_SIGNING_PASSWORD
-          }
           if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) { throw 'Update private key is missing' }
           $installer = if ($env:EDITION -eq 'online') { 'LANChat-Online-Setup-x64.exe' } else { 'LANChat-Setup-x64.exe' }
           npm exec --yes --package '@tauri-apps/cli@2.12.6' -- tauri signer sign --app-version $env:RELEASE_VERSION "release/$installer"
@@ -113,7 +108,7 @@ jobs:
   android:
     needs: validate
     runs-on: ubuntu-latest
-    environment: release
+    environment: release-android
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -160,7 +155,8 @@ jobs:
   draft:
     needs: [validate, desktop, android]
     runs-on: windows-latest
-    environment: release
+    # Publishing never needs a signing key; a dedicated Environment keeps that true.
+    environment: release-publish
     permissions:
       contents: write
     env:

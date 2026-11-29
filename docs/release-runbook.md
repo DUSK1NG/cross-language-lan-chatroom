@@ -30,17 +30,43 @@ Android 发布使用 Secrets `LANCHAT_ANDROID_KEYSTORE_BASE64`、`LANCHAT_ANDROI
 
 ### 更新签名密钥管理
 
-桌面自动更新的密钥对由 Tauri 签名工具生成，两版必须不同：
+桌面自动更新的密钥对由仓库内锁定的 Tauri 签名工具生成，两版必须不同：
 
 ```powershell
-npm exec --yes --package '@tauri-apps/cli@2.12.6' -- tauri signer generate --ci -p "<私钥口令>" -w "<私钥路径>" -f
+cd tools/release-signing
+pnpm install --frozen-lockfile
+npm exec --no-install tauri signer generate --ci -p "<私钥口令>" -w "<私钥路径>" -f
 ```
 
-- 私钥写入 `release` 环境的 `LANCHAT_UPDATER_PRIVATE_KEY` / `LANCHAT_ONLINE_UPDATER_PRIVATE_KEY`，口令写 `_PASSWORD`；公钥写仓库变量 `LANCHAT_UPDATER_PUBLIC_KEY` / `LANCHAT_ONLINE_UPDATER_PUBLIC_KEY`，由 `option_env!` 在编译期嵌入客户端。
+工作流按矩阵版别解析独立 Environment，每个作业只能看到一份私钥：
+
+| Environment | 机密 | 用途 |
+| --- | --- | --- |
+| `release-lan` | `UPDATER_PRIVATE_KEY`、`UPDATER_PRIVATE_KEY_PASSWORD` | LAN 版签名 |
+| `release-online` | 同名机密，值为 Online 私钥 | Online 版签名 |
+| `release-android` | keystore、FCM 配置、预期证书 SHA-256 | APK 签名 |
+| `release-publish` | 无签名私钥 | 只创建草稿与上传资产 |
+
+- 机密名是**通用**的（`UPDATER_PRIVATE_KEY`），具体是哪一份私钥由 Environment 决定。工作流里不出现任何版别专用的私钥变量名，因此一个矩阵作业不可能同时拿到两把钥匙。
+- 公钥不是机密，写仓库变量 `LANCHAT_UPDATER_PUBLIC_KEY` / `LANCHAT_ONLINE_UPDATER_PUBLIC_KEY`，由 `option_env!` 在编译期嵌入客户端。
 - 本机副本存放于用户目录 `.lan-chat-keys`（不纳入仓库）：`online-updater.key`、`online-updater.key.pub`、`online-updater.password`、`android-release.jks`、`android-release.password`。LAN 私钥只存在于 GitHub 环境机密，本机没有副本，须另做离线备份。
 - 本地打包 LAN 版前设置 `LANCHAT_UPDATER_PUBLIC_KEY`，打包 Online 版前设置 `LANCHAT_ONLINE_UPDATER_PUBLIC_KEY`，否则构建出的客户端会提示「当前构建未配置签名更新公钥」。
-- Android 正式签名使用 `release` 环境的 `LANCHAT_ANDROID_KEYSTORE_BASE64`、`LANCHAT_ANDROID_KEY_ALIAS`（`lanchat`）、`LANCHAT_ANDROID_STORE_PASSWORD`、`LANCHAT_ANDROID_KEY_PASSWORD` 与 `LANCHAT_ANDROID_GOOGLE_SERVICES_JSON`。换用新密钥签名的 APK 不能覆盖旧密钥签名的安装，用户需先卸载。
+- Android 正式签名使用 `release-android` 环境的 `LANCHAT_ANDROID_KEYSTORE_BASE64`、`LANCHAT_ANDROID_KEY_ALIAS`（`lanchat`）、`LANCHAT_ANDROID_STORE_PASSWORD`、`LANCHAT_ANDROID_KEY_PASSWORD` 与 `LANCHAT_ANDROID_GOOGLE_SERVICES_JSON`。换用新密钥签名的 APK 不能覆盖旧密钥签名的安装，用户需先卸载。
 - 私钥或口令丢失将无法再为对应版本签名更新，只能换新密钥并提示用户覆盖安装；换密钥同时更新公钥变量与私钥机密。
+
+### 独立验签
+
+Tauri CLI 只有 `sign` 与 `generate`，没有 `verify`。发布前用仓库内的验签工具独立核对，不依赖签名工具自己的说法：
+
+```powershell
+cargo run --locked -p lan-chat-release-verify -- verify `
+  --public-key (Get-Content .lan-chat-keys/online-updater.key.pub -Raw) `
+  --signature release/LANChat-Online-Setup-x64.exe.sig `
+  --file release/LANChat-Online-Setup-x64.exe `
+  --expected-version 1.4.1
+```
+
+验签同时检查三件事：minisign 签名与文件内容一致（只接受 Ed25519）、签名绑定的版本号等于 `--expected-version`、签名绑定的文件名等于资产名。因此改名的资产，或把旧版本的签名挪到新版本上，都会失败。
 
 首次启用签名更新时，用安装器覆盖现有安装。之后在设置的「关于」主动检查、下载并确认安装。安装包校验 HTTPS、包大小、发布签名和签名中的版本。便携版从对应发布页下载 ZIP 后解压运行。更新异常时撤回发布清单并按配套的数据备份恢复合适版本。
 

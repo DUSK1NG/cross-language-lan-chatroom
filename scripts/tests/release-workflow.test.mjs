@@ -1,0 +1,87 @@
+// Static checks over the release workflow.
+//
+// These read the YAML as text on purpose: the point is to catch configuration drift (a job that
+// gains access to both editions' keys, a job that inherits secrets) before GitHub ever runs it.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const workflowPath = join(root, '.github', 'workflows', 'release.yml');
+const workflow = readFileSync(workflowPath, 'utf8');
+
+/** Split the workflow into top-level jobs so a check can be scoped to one job. */
+function job(name) {
+  const lines = workflow.split(/\r?\n/);
+  const start = lines.findIndex((line) => line === `  ${name}:`);
+  assert.notEqual(start, -1, `job ${name} not found`);
+  const body = [];
+  for (const line of lines.slice(start + 1)) {
+    if (/^ {2}[A-Za-z0-9_-]+:$/.test(line)) break;
+    body.push(line);
+  }
+  return body.join('\n');
+}
+
+describe('release workflow edition isolation', () => {
+  it('gives the desktop matrix job a per-edition Environment', () => {
+    assert.match(
+      job('desktop'),
+      /environment: release-\$\{\{ matrix\.edition \}\}/,
+      'the desktop job must resolve its Environment from the matrix edition'
+    );
+  });
+
+  it('never names edition-specific private key secrets', () => {
+    for (const banned of [
+      'LANCHAT_UPDATER_PRIVATE_KEY',
+      'LANCHAT_ONLINE_UPDATER_PRIVATE_KEY',
+      'LANCHAT_UPDATER_PRIVATE_KEY_PASSWORD',
+      'LANCHAT_ONLINE_UPDATER_PRIVATE_KEY_PASSWORD',
+      'LAN_SIGNING_KEY',
+      'ONLINE_SIGNING_KEY'
+    ]) {
+      assert.ok(
+        !workflow.includes(banned),
+        `${banned} must not appear: each edition owns a generic UPDATER_PRIVATE_KEY in its own Environment`
+      );
+    }
+  });
+
+  it('signs through the generic secret names only', () => {
+    const desktop = job('desktop');
+    assert.match(desktop, /secrets\.UPDATER_PRIVATE_KEY\b/);
+    assert.match(desktop, /secrets\.UPDATER_PRIVATE_KEY_PASSWORD\b/);
+  });
+
+  it('never inherits secrets wholesale', () => {
+    assert.ok(!workflow.includes('secrets: inherit'), 'secrets: inherit defeats Environment isolation');
+  });
+
+  it('keeps the publish job free of signing keys', () => {
+    const draft = job('draft');
+    assert.match(draft, /environment: release-publish/);
+    assert.ok(!draft.includes('UPDATER_PRIVATE_KEY'), 'the publishing job must not hold a signing key');
+    assert.ok(!draft.includes('SIGNING_KEY'), 'the publishing job must not hold a signing key');
+  });
+
+  it('gives the android job its own Environment', () => {
+    assert.match(job('android'), /environment: release-android/);
+  });
+
+  it('pins every action to a full commit SHA', () => {
+    const uses = [...workflow.matchAll(/^\s*(?:-\s*)?uses:\s*(\S+)/gm)].map((match) => match[1]);
+    assert.ok(uses.length > 0, 'expected at least one uses:');
+    for (const action of uses) {
+      const digest = action.split('@')[1];
+      assert.ok(digest, `${action} has no ref`);
+      assert.match(
+        digest,
+        /^[0-9a-f]{40}$/,
+        `${action} must pin a full 40-character commit SHA, not a tag`
+      );
+    }
+  });
+});
