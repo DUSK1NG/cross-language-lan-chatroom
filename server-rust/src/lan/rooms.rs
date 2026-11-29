@@ -1,11 +1,59 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Result, ensure};
-use lan_chat_protocol::{Message, ROOM_PASSWORD_MAX_BYTES, RoomInfo};
+use lan_chat_protocol::{
+    LAN_DIRECTORY_PAGE, MAX_FRAME_BYTES, Message, ROOM_PASSWORD_MAX_BYTES, RoomInfo,
+};
 use uuid::Uuid;
 
 use super::{Hub, LOBBY, Peer, Room, store::password_hash, validate_room_name};
+#[cfg(test)]
+use super::RoomLimits;
 use crate::store::{Rejected, user_code};
+
+/// Page size for `rooms_response` when the client asks for the paged directory and does not
+/// specify a limit of its own.
+const DEFAULT_DIRECTORY_PAGE: i64 = 100;
+
+/// Returns the page of a legacy (unpaged) `rooms_response` that still fits one wire frame.
+///
+/// Serializing an oversized frame would fail and end the connection, so the directory is
+/// truncated to the largest prefix that fits, always keeping at least one room. A client that
+/// understands `has_more` can then page with `rooms_offset`; one that does not still gets a
+/// usable directory instead of a dropped connection.
+fn legacy_directory_page(mut details: Vec<RoomInfo>, room: &str) -> (Vec<RoomInfo>, bool) {
+    let total = details.len();
+    let fits = |page: &[RoomInfo]| {
+        serde_json::to_vec(&Message {
+            kind: "rooms_response".into(),
+            room: room.into(),
+            rooms: page.iter().map(|info| info.name.clone()).collect(),
+            room_details: page.to_vec(),
+            has_more: page.len() < total,
+            ..Message::default()
+        })
+        .map(|frame| frame.len() <= MAX_FRAME_BYTES)
+        .unwrap_or(false)
+    };
+    if total == 0 {
+        return (details, false);
+    }
+    // Binary search the largest fitting prefix: the frame size grows with the page.
+    let mut low = 1usize;
+    let mut high = total;
+    let mut best = 1usize;
+    while low <= high {
+        let middle = low + (high - low) / 2;
+        if fits(&details[..middle]) {
+            best = middle;
+            low = middle + 1;
+        } else {
+            high = middle - 1;
+        }
+    }
+    details.truncate(best);
+    (details, best < total)
+}
 
 impl Room {
     pub(super) fn can_join(&self, peer: &Peer) -> bool {
@@ -32,7 +80,15 @@ impl Room {
 }
 
 impl Hub {
-    pub(super) fn rooms(&mut self, id: Uuid) {
+    /// Whether this connection asked for the paged directory in the login handshake. Old clients
+    /// never advertise it, so they keep getting the legacy one-shot frame.
+    fn client_supports_directory_page(&self, id: Uuid) -> bool {
+        self.clients
+            .get(&id)
+            .is_some_and(|peer| peer.capabilities.contains(LAN_DIRECTORY_PAGE))
+    }
+
+    pub(super) fn rooms(&mut self, id: Uuid, request: &Message) {
         let Some(peer) = self.clients.get(&id) else {
             return;
         };
@@ -49,13 +105,33 @@ impl Hub {
             })
             .collect::<Vec<_>>();
         details.sort_by(|first, second| first.name.cmp(&second.name));
+        let total = details.len();
+        let paged = peer.room_roles && self.client_supports_directory_page(id);
+        let room = peer.room.clone();
+        let wanted = if request.limit > 0 {
+            request.limit
+        } else {
+            DEFAULT_DIRECTORY_PAGE
+        };
+        let (page, has_more) = if paged {
+            let limit = wanted.clamp(1, DEFAULT_DIRECTORY_PAGE) as usize;
+            let offset = (request.rooms_offset.max(0) as usize).min(total);
+            let end = offset.saturating_add(limit).min(total);
+            (details[offset..end].to_vec(), end < total)
+        } else {
+            // Legacy clients get one frame, and it must fit the wire limit or the write kills
+            // the connection. Degrade to the largest prefix that fits and set `has_more`.
+            legacy_directory_page(details, &room)
+        };
         self.deliver(
             id,
             Message {
                 kind: "rooms_response".into(),
-                room: peer.room.clone(),
-                rooms: details.iter().map(|room| room.name.clone()).collect(),
-                room_details: details,
+                room,
+                rooms: page.iter().map(|room| room.name.clone()).collect(),
+                room_details: page,
+                rooms_offset: request.rooms_offset.max(0),
+                has_more,
                 ..Message::default()
             },
         );
@@ -66,6 +142,20 @@ impl Hub {
         ensure!(
             !self.rooms.contains_key(&request.room),
             Rejected("A channel with this name already exists")
+        );
+        // Bounds only block new rooms; an already over-quota directory keeps working.
+        ensure!(
+            self.rooms.len() < self.limits.max_rooms,
+            Rejected("频道数量已达上限")
+        );
+        let owned = self
+            .rooms
+            .values()
+            .filter(|room| room.owner == self.clients[&id].identity.code)
+            .count();
+        ensure!(
+            owned < self.limits.max_rooms_per_user,
+            Rejected("你创建的频道过多")
         );
         validate_password(&request.room_password)?;
         ensure!(
@@ -243,7 +333,7 @@ impl Hub {
                 );
             }
             if self.clients.contains_key(&target) {
-                self.rooms(target);
+                self.rooms(target, &Message::default());
             }
         }
         if request.content == "set_password" {
@@ -263,7 +353,7 @@ impl Hub {
             .filter_map(|(id, peer)| peer.room_roles.then_some(*id))
             .collect();
         for id in clients {
-            self.rooms(id);
+            self.rooms(id, &Message::default());
         }
     }
 
@@ -395,6 +485,7 @@ pub(crate) fn test_hub(root: &std::path::Path) -> Result<Hub> {
         pending: HashMap::new(),
         last_message: 0,
         history,
+        limits: RoomLimits::default(),
     })
 }
 
@@ -434,6 +525,128 @@ mod tests {
         });
         assert!(poisoned.is_err());
         assert!(server.lock_hub().clients.is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn lan_directory_paginates_and_legacy_frame_stays_bounded() {
+        let root = std::env::temp_dir().join(format!("lan-room-page-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut hub = test_hub(&root).unwrap();
+        let id = Uuid::new_v4();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let (close_tx, _close_rx) = tokio::sync::oneshot::channel();
+        let mut peer = test_peer("Owner", "OWNER1", "owner", LOBBY, tx, close_tx, true);
+        peer.capabilities.insert(LAN_DIRECTORY_PAGE.into());
+        hub.clients.insert(id, peer);
+        for index in 0..250 {
+            let name = format!("room-{index:03}");
+            hub.rooms.insert(
+                name,
+                Room {
+                    owner: "owner".into(),
+                    private: false,
+                    allowed: HashMap::from([("owner".into(), true)]),
+                    admins: HashSet::new(),
+                    password_hash: None,
+                    generation: Uuid::new_v4(),
+                },
+            );
+        }
+
+        hub.rooms(
+            id,
+            &Message {
+                limit: 100,
+                rooms_offset: 0,
+                ..Message::default()
+            },
+        );
+        let first = rx.try_recv().unwrap();
+        assert_eq!(first.room_details.len(), 100);
+        assert!(first.has_more);
+
+        hub.rooms(
+            id,
+            &Message {
+                limit: 100,
+                rooms_offset: 100,
+                ..Message::default()
+            },
+        );
+        let second = rx.try_recv().unwrap();
+        assert_eq!(second.room_details.len(), 100);
+        assert!(second.has_more);
+
+        hub.rooms(
+            id,
+            &Message {
+                limit: 100,
+                rooms_offset: 200,
+                ..Message::default()
+            },
+        );
+        // 250 created rooms plus the lobby itself: offset 200 leaves 51.
+        let third = rx.try_recv().unwrap();
+        assert_eq!(third.room_details.len(), 51);
+        assert!(!third.has_more);
+
+        // A legacy client (no capability) still gets a frame within the wire limit and is told
+        // there is more, instead of an oversized frame that would end the connection.
+        for index in 0..600 {
+            let name = format!("long-room-{index:04}-padded-name-x");
+            hub.rooms.insert(
+                name,
+                Room {
+                    owner: "owner".into(),
+                    private: false,
+                    allowed: HashMap::from([("owner".into(), true)]),
+                    admins: HashSet::new(),
+                    password_hash: None,
+                    generation: Uuid::new_v4(),
+                },
+            );
+        }
+        hub.clients.get_mut(&id).unwrap().capabilities.clear();
+        hub.rooms(id, &Message::default());
+        let legacy = rx.try_recv().unwrap();
+        assert!(serde_json::to_vec(&legacy).unwrap().len() <= MAX_FRAME_BYTES);
+        assert!(legacy.has_more, "a truncated legacy directory must say so");
+        assert!(!legacy.room_details.is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn lan_room_creation_respects_global_and_per_user_limits() {
+        let root = std::env::temp_dir().join(format!("lan-room-limits-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut hub = test_hub(&root).unwrap();
+        hub.limits = RoomLimits {
+            max_rooms: 10,
+            max_rooms_per_user: 1,
+        };
+        let id = Uuid::new_v4();
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let (close_tx, _close_rx) = tokio::sync::oneshot::channel();
+        hub.clients.insert(
+            id,
+            test_peer("Owner", "OWNER1", "owner", LOBBY, tx, close_tx, true),
+        );
+
+        let create = |room: &str| Message {
+            kind: "room_create".into(),
+            room: room.into(),
+            command_id: Uuid::new_v4().to_string(),
+            ..Message::default()
+        };
+        // First room is allowed; a second by the same user trips the per-user cap (lobby
+        // itself is not owned by this user).
+        hub.create_room(id, &create("alpha")).unwrap();
+        let error = hub.create_room(id, &create("beta")).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("你创建的频道过多"),
+            "unexpected rejection: {error:#}"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

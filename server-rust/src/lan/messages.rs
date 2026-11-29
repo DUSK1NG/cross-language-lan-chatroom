@@ -20,7 +20,7 @@ impl Hub {
         match request.kind.as_str() {
             "chat" | "private_chat" => self.chat(id, request)?,
             "users_request" => self.users(id),
-            "rooms_request" => self.rooms(id),
+            "rooms_request" => self.rooms(id, request),
             "room_create" => self.create_room(id, request)?,
             "room_join" => self.join_room(id, request)?,
             "room_leave" => self.leave_room(id),

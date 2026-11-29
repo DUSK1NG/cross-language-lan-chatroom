@@ -10,8 +10,8 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use lan_chat_protocol::{
-    HEARTBEAT, LAN_HISTORY_PAGES, LAN_ROOM_ROLES, MAX_COMMAND_ID_BYTES, MAX_FRAME_BYTES, Message,
-    ROOM_PASSWORD, read_lan_command, read_message,
+    HEARTBEAT, LAN_DIRECTORY_PAGE, LAN_HISTORY_PAGES, LAN_ROOM_ROLES, MAX_COMMAND_ID_BYTES,
+    MAX_FRAME_BYTES, Message, ROOM_PASSWORD, read_lan_command, read_message,
 };
 use std::{collections::HashSet, future::pending, io, net::SocketAddr, sync::Arc};
 use subtle::ConstantTimeEq;
@@ -132,16 +132,22 @@ pub(super) async fn serve(
             .lock_hub()
             .store
             .lan_identity(&request.username, &request.user_code)?;
-        let capabilities = [ROOM_PASSWORD, HEARTBEAT, LAN_HISTORY_PAGES, LAN_ROOM_ROLES]
-            .into_iter()
-            .filter(|supported| {
-                request
-                    .capabilities
-                    .iter()
-                    .any(|offered| offered == supported)
-            })
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
+        let capabilities = [
+            ROOM_PASSWORD,
+            HEARTBEAT,
+            LAN_HISTORY_PAGES,
+            LAN_ROOM_ROLES,
+            LAN_DIRECTORY_PAGE,
+        ]
+        .into_iter()
+        .filter(|supported| {
+            request
+                .capabilities
+                .iter()
+                .any(|offered| offered == supported)
+        })
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
         let heartbeat = wants_heartbeat(&request);
         let (identity, device_hash) = identity;
         Ok((
@@ -269,6 +275,7 @@ pub(super) async fn serve(
             Vec::new()
         };
         let muted = hub.store.is_lan_muted(&identity.code)?;
+        let capabilities_set = capabilities.iter().cloned().collect::<HashSet<_>>();
         let room_roles = capabilities
             .iter()
             .any(|capability| capability == LAN_ROOM_ROLES);
@@ -294,7 +301,7 @@ pub(super) async fn serve(
                 muted,
                 attachment_session: Uuid::new_v4(),
                 room: LOBBY.into(),
-                capabilities: HashSet::new(),
+                capabilities: capabilities_set.clone(),
             },
         );
         Ok::<_, anyhow::Error>(initial)

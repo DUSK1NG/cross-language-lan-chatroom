@@ -149,6 +149,22 @@ struct HistoryJob {
     request: Message,
 }
 
+/// Bounds on the LAN channel directory; enforced when a channel is created.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RoomLimits {
+    pub(crate) max_rooms: usize,
+    pub(crate) max_rooms_per_user: usize,
+}
+
+impl Default for RoomLimits {
+    fn default() -> Self {
+        Self {
+            max_rooms: 200,
+            max_rooms_per_user: 50,
+        }
+    }
+}
+
 struct Hub {
     store: Store,
     attachments: mpsc::Sender<attachments::Work>,
@@ -158,6 +174,7 @@ struct Hub {
     pending: HashMap<String, Approval>,
     last_message: u64,
     history: mpsc::Sender<HistoryJob>,
+    limits: RoomLimits,
 }
 
 struct Server {
@@ -257,6 +274,10 @@ pub(crate) async fn run(args: Args) -> Result<()> {
             clients: HashMap::new(),
             codes: HashMap::new(),
             pending: HashMap::new(),
+            limits: RoomLimits {
+                max_rooms: args.lan.lan_max_rooms,
+                max_rooms_per_user: args.lan.lan_max_rooms_per_user,
+            },
         }),
     });
     attachments::start(

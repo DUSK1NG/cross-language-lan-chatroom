@@ -17,6 +17,8 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use uuid::Uuid;
 
 use super::{Hub, Server};
+#[cfg(test)]
+use super::RoomLimits;
 use crate::store::Store;
 use crate::store::{Rejected, now};
 use tokio::sync::mpsc;
@@ -825,6 +827,7 @@ mod tests {
                     codes,
                     last_message: 0,
                     pending: HashMap::new(),
+                    limits: RoomLimits::default(),
                 }),
             });
             let worker = start(&server, database, limits, jobs)?;

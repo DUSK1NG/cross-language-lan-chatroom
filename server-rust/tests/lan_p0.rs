@@ -124,6 +124,36 @@ async fn connect(
     Ok(peer)
 }
 
+async fn connect_with_capabilities(
+    connector: &TlsConnector,
+    address: SocketAddr,
+    username: &str,
+    user_code: &str,
+    device_secret: &str,
+    capabilities: &[&str],
+) -> Result<Peer> {
+    let socket = TcpStream::connect(address).await?;
+    let mut peer = connector
+        .connect(ServerName::try_from("localhost")?, socket)
+        .await?;
+    write_message(
+        &mut peer,
+        &Message {
+            kind: "login".into(),
+            username: username.into(),
+            user_code: user_code.into(),
+            device_secret: device_secret.into(),
+            capabilities: capabilities
+                .iter()
+                .map(|value| (*value).to_owned())
+                .collect(),
+            ..Message::default()
+        },
+    )
+    .await?;
+    Ok(peer)
+}
+
 async fn expect_disconnected<R>(stream: &mut R, wait: Duration) -> Result<()>
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -385,6 +415,62 @@ async fn lan_preauth_timeouts_release_permits() -> Result<()> {
 
     let mut owner = connect(&connector, address, "Owner", OWNER_CODE, "").await?;
     next_kind(&mut owner, "login_ok").await?;
+
+    drop(owner);
+    child.kill().await?;
+    child.wait().await?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn lan_directory_page_capability_is_negotiated() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("lan-p0-directory-page-{}", Uuid::new_v4()));
+    let (mut child, address, connector) = start_lan_server_with_args(
+        &root,
+        &[
+            "--lan-max-preauth",
+            "4",
+            "--lan-max-preauth-per-ip",
+            "4",
+            "--max-clients",
+            "4",
+        ],
+    )
+    .await?;
+    let mut owner = connect_with_capabilities(
+        &connector,
+        address,
+        "Owner",
+        OWNER_CODE,
+        "",
+        &[lan_chat_protocol::LAN_DIRECTORY_PAGE],
+    )
+    .await?;
+    // The server echoes only what both sides support, so a client can rely on the handshake
+    // answer instead of assuming the paging field is honoured.
+    let login = next_kind(&mut owner, "login_ok").await?;
+    assert!(
+        login
+            .capabilities
+            .iter()
+            .any(|capability| capability == lan_chat_protocol::LAN_DIRECTORY_PAGE)
+    );
+
+    // A paged request is answered in one bounded frame and reports whether more follow.
+    write_message(
+        &mut owner,
+        &Message {
+            kind: "rooms_request".into(),
+            limit: 100,
+            rooms_offset: 0,
+            ..Message::default()
+        },
+    )
+    .await?;
+    let rooms = next_kind(&mut owner, "rooms_response").await?;
+    assert!(rooms.room_details.len() <= 100);
+    assert!(rooms.rooms.len() == rooms.room_details.len());
 
     drop(owner);
     child.kill().await?;
