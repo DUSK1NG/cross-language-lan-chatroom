@@ -104,6 +104,8 @@ struct Args {
     delivered_ttl_days: u32,
     #[arg(long, default_value_t = 2 * 1024 * 1024 * 1024)]
     image_budget_bytes: usize,
+    #[arg(long, default_value_t = 2 * 1024 * 1024 * 1024)]
+    file_budget_bytes: u64,
     #[arg(long, default_value_t = 8 * 1024 * 1024 * 1024)]
     storage_budget_bytes: u64,
     #[arg(long, default_value_t = 1024 * 1024 * 1024)]
@@ -317,6 +319,7 @@ async fn main() -> Result<()> {
         undelivered_ttl_days: args.undelivered_ttl_days,
         delivered_ttl_days: args.delivered_ttl_days,
         image_budget_bytes: args.image_budget_bytes,
+        file_budget_bytes: args.file_budget_bytes,
         storage_budget_bytes: args.storage_budget_bytes,
         group_sender_budget_bytes: args.group_sender_budget_bytes,
         min_disk_free_bytes: args.min_disk_free_bytes,
@@ -391,14 +394,16 @@ async fn main() -> Result<()> {
                         || stats.deleted_file_rows > 0
                         || stats.deleted_orphan_files > 0
                         || stats.skipped_invalid_timestamps > 0
+                        || stats.calibrated_rows > 0
                     {
                         eprintln!(
-                            "online maintenance completed: deleted_messages={}, deleted_file_rows={}, deleted_chunks={}, deleted_orphan_files={}, skipped_invalid_timestamps={}",
+                            "online maintenance completed: deleted_messages={}, deleted_file_rows={}, deleted_chunks={}, deleted_orphan_files={}, skipped_invalid_timestamps={}, calibrated_rows={}",
                             stats.deleted_messages,
                             stats.deleted_file_rows,
                             stats.deleted_chunks,
                             stats.deleted_orphan_files,
-                            stats.skipped_invalid_timestamps
+                            stats.skipped_invalid_timestamps,
+                            stats.calibrated_rows
                         );
                     }
                 }

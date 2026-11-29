@@ -30,6 +30,7 @@ const IMAGE_FORMAT: Rejected = Rejected("图片须为 JPEG 或 PNG，宽高不�
 const UNDELIVERED_FULL: Rejected = Rejected("对方暂不可接收新的私信，请稍后再试");
 const UNDELIVERED_BYTES_FULL: Rejected = Rejected("对方待接收的消息数据已达上限，请稍后再试");
 const IMAGE_BUDGET_FULL: Rejected = Rejected("服务器图片存储空间已满，请稍后再试");
+const MAX_FILE_ROWS: i64 = 20000;
 const TTL_CLEANUP_BATCH: usize = 100;
 const FILE_CLEANUP_BATCH: usize = 200;
 
@@ -54,6 +55,7 @@ pub(super) enum CommitPlan {
     Finalize(i64),
 }
 
+#[derive(Debug)]
 pub(super) enum InsertOutcome {
     Inserted,
     Duplicate { delivery_state: String },
@@ -73,8 +75,6 @@ pub(super) struct OnlineMessage<'a> {
     pub(super) author: &'a str,
     pub(super) target: &'a str,
     pub(super) image: Option<&'a PublishedImage>,
-    // Task 7 uses this declared payload size for transactional budget checks.
-    #[allow(dead_code)]
     pub(super) file_size: i64,
     pub(super) undelivered: Quota,
 }
@@ -86,7 +86,10 @@ pub struct CleanupStats {
     pub deleted_chunks: usize,
     pub deleted_orphan_files: usize,
     pub skipped_invalid_timestamps: usize,
+    pub calibrated_rows: usize,
 }
+
+const CALIBRATION_BATCH: i64 = 1000;
 
 fn remove_if_exists(path: &Path) {
     if let Err(error) = fs::remove_file(path)
@@ -450,6 +453,7 @@ impl Online {
                 request,
                 &mut reply,
                 self.limits.undelivered_quota(),
+                self.limits.file_budget_bytes,
             )?;
         } else {
             let invalid_id = Rejected("无效的附件编号");
@@ -683,6 +687,12 @@ pub fn cleanup_maintenance(
         .active_image_references();
     let active: Vec<&str> = active_owned.iter().map(String::as_str).collect();
     stats.deleted_orphan_files = files::cleanup_orphans(&db, &active, Duration::from_secs(120))?;
+    // One bounded batch per run, on this private connection and in its own transaction, so
+    // large legacy databases are accounted for gradually and never under the Online lock.
+    match super::storage::calibrate(&db, CALIBRATION_BATCH) {
+        Ok(calibration) => stats.calibrated_rows = calibration.scanned,
+        Err(error) => eprintln!("storage calibration failed: {error:#}"),
+    }
     Ok(stats)
 }
 
@@ -917,7 +927,7 @@ impl Store {
             return Ok(());
         }
         let (count, bytes): (i64, i64) = db.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(length(CAST(content AS BLOB))+COALESCE(online_image_size, length(CAST(online_image AS BLOB)), 0)),0)
+            "SELECT COUNT(*), COALESCE(SUM(length(CAST(content AS BLOB))+COALESCE(online_image_size, length(CAST(online_image AS BLOB)), 0)+COALESCE(online_file_size,0)),0)
              FROM chat_messages
              WHERE kind='private' AND target_code=?1 AND delivery_state='sent' AND recalled=0",
             params![target],
@@ -935,6 +945,7 @@ impl Store {
     pub(super) fn insert_online_message(
         &mut self,
         spec: OnlineMessage<'_>,
+        limits: &OnlineLimits,
     ) -> Result<InsertOutcome> {
         let tx = self
             .0
@@ -953,6 +964,12 @@ impl Store {
         if spec.kind == "private" {
             Self::check_undelivered_quota(&tx, spec.target, spec.undelivered)?;
         }
+        // The idempotent resend above is answered even when the budget is full; only a new
+        // row is charged, using the logical size of everything it will store.
+        let incoming = (spec.message.content.len() as i64)
+            .saturating_add(spec.image.map_or(0, |image| image.size))
+            .saturating_add(spec.file_size);
+        super::storage::check_budget(&tx, spec.author, spec.kind, incoming, limits)?;
         let changed = Self::persist_chat(
             &tx,
             spec.message,
@@ -993,6 +1010,7 @@ impl Store {
         request: &Message,
         reply: &mut Message,
         quota: Quota,
+        file_budget_bytes: u64,
     ) -> Result<()> {
         let name = &request.file_name;
         let size = request.logical_size;
@@ -1013,10 +1031,26 @@ impl Store {
         let expires = now + 24 * 60 * 60;
         let inserted = self.0.execute(
             "INSERT INTO online_files(id,owner,recipient,name,size,expires,disk_backed,group_id)
-             SELECT ?1,?2,?3,?4,?5,?6,1,NULLIF(?8,'') WHERE (SELECT COALESCE(SUM(size),0) FROM online_files)+?5<=2147483648
-               AND (SELECT COUNT(*) FROM online_files)<20000
+             SELECT ?1,?2,?3,?4,?5,?6,1,NULLIF(?8,'') WHERE (SELECT COALESCE(SUM(size),0) FROM online_files)<=?9-?5
+               AND (SELECT COUNT(*) FROM online_files)<?10
                AND (SELECT COUNT(*) FROM online_files WHERE owner=?2 AND chat_id IS NULL AND expires>?7)<4",
-            params![id, identity.code, target, name, size, expires, now, request.group_id],
+            params![
+                id,
+                identity.code,
+                target,
+                name,
+                size,
+                expires,
+                now,
+                request.group_id,
+                // 0 disables the byte budget, matching `--image-budget-bytes`.
+                if file_budget_bytes == 0 {
+                    i64::MAX
+                } else {
+                    file_budget_bytes.min(i64::MAX as u64) as i64
+                },
+                MAX_FILE_ROWS
+            ],
         )?;
         ensure!(
             inserted == 1,
@@ -1524,6 +1558,7 @@ mod tests {
             },
             &mut reply,
             Quota { limit: 0, bytes: 0 },
+            OnlineLimits::default().file_budget_bytes,
         )?;
         let _ = peer;
         Ok(reply.attachment_id)
@@ -1537,6 +1572,79 @@ mod tests {
             file_data: BASE64.encode(data),
             ..Message::default()
         }
+    }
+
+    #[test]
+    fn file_budget_is_configurable_and_counted_in_the_recipient_quota() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("lan-chat-file-budget-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root)?;
+        let online = setup_accounts(&root.join("chat.db"), OnlineLimits::default())?;
+        let alice = test_identity("alice");
+        let init = |size: i64, budget: u64, bytes: usize| {
+            online.store.begin_file(
+                &alice,
+                "bobby",
+                &Message {
+                    kind: "dm_file_init".into(),
+                    target_user_code: "bobby".into(),
+                    file_name: "a.bin".into(),
+                    logical_size: size,
+                    ..Message::default()
+                },
+                &mut Message::default(),
+                Quota { limit: 0, bytes },
+                budget,
+            )
+        };
+        init(10, 20, 0)?;
+        let error = init(11, 20, 0).unwrap_err();
+        assert!(format!("{error:#}").contains("附件存储配额已满"));
+        init(11, 21, 0)?;
+
+        // A published file's size counts toward the recipient's undelivered bytes.
+        online.store.0.execute(
+            "INSERT INTO chat_messages(message_id,kind,conversation_key,sender_username,sender_code,target_code,content,created_at,online_file_size)
+             VALUES ('f1','private','alice:bobby','alice','alice','bobby','[文件] a','2026-11-28T00:00:00Z',1000)",
+            [],
+        )?;
+        let error = Store::check_undelivered_quota(
+            &online.store.0,
+            "bobby",
+            Quota {
+                limit: 0,
+                bytes: 1000,
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("待接收的消息数据已达上限"));
+        drop(online);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn maintenance_calibrates_legacy_rows_on_its_own_connection() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("lan-chat-maint-cal-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root)?;
+        let db = root.join("chat.db");
+        let online = setup_accounts(&db, OnlineLimits::default())?;
+        online.store.0.execute(
+            "INSERT INTO chat_messages(message_id,kind,conversation_key,sender_username,sender_code,target_code,content,created_at,storage_counted)
+             VALUES ('legacy','private','alice:bobby','alice','alice','bobby','12345','2026-11-28T00:00:00Z',0)",
+            [],
+        )?;
+        let state = Mutex::new(online);
+        let stats = cleanup_maintenance(&db, &state)?;
+        assert_eq!(stats.calibrated_rows, 1);
+        let counted: i64 = state.lock().unwrap().store.0.query_row(
+            "SELECT storage_counted FROM chat_messages WHERE message_id='legacy'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(counted, 1);
+        drop(state);
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]
@@ -1814,6 +1922,7 @@ mod tests {
                 undelivered_ttl_days: 14,
                 delivered_ttl_days: 0,
                 image_budget_bytes: 0,
+                file_budget_bytes: 0,
                 storage_budget_bytes: i64::MAX as u64,
                 group_sender_budget_bytes: i64::MAX as u64,
                 min_disk_free_bytes: 0,
@@ -2039,6 +2148,7 @@ mod tests {
                 undelivered_ttl_days: 14,
                 delivered_ttl_days: 30,
                 image_budget_bytes: 0,
+                file_budget_bytes: 0,
                 storage_budget_bytes: i64::MAX as u64,
                 group_sender_budget_bytes: i64::MAX as u64,
                 min_disk_free_bytes: 0,

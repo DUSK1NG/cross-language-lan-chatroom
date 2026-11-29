@@ -222,9 +222,9 @@ impl Online {
             serde_json::to_vec(&message)?.len() <= MAX_FRAME_BYTES - 1024,
             Rejected("群消息超过服务器允许的长度")
         );
-        match self
-            .store
-            .insert_online_message(super::transfer::OnlineMessage {
+        let limits = self.limits;
+        match self.store.insert_online_message(
+            super::transfer::OnlineMessage {
                 message: &message,
                 kind: "online_group",
                 key: &group.id,
@@ -233,7 +233,9 @@ impl Online {
                 image,
                 file_size: 0,
                 undelivered: super::transfer::Quota { limit: 0, bytes: 0 },
-            })? {
+            },
+            &limits,
+        )? {
             super::transfer::InsertOutcome::Inserted => {
                 self.publish_group(&identity.code, &message)?;
                 Ok(true)

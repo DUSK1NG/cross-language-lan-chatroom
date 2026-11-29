@@ -232,6 +232,75 @@ mod tests {
         Ok(())
     }
 
+    fn group_spec<'a>(message: &'a Message) -> crate::online::transfer::OnlineMessage<'a> {
+        crate::online::transfer::OnlineMessage {
+            message,
+            kind: "online_group",
+            key: "group-fixture",
+            author: "alice",
+            target: "",
+            image: None,
+            file_size: 0,
+            undelivered: crate::online::transfer::Quota { limit: 0, bytes: 0 },
+        }
+    }
+
+    #[test]
+    fn group_send_rejects_at_sender_budget_and_preserves_history() -> Result<()> {
+        let root = temp_root("group-budget")?;
+        let mut online = setup_accounts(
+            &root,
+            OnlineLimits {
+                storage_budget_bytes: 4096,
+                group_sender_budget_bytes: 1024,
+                min_disk_free_bytes: 0,
+                ..OnlineLimits::default()
+            },
+        )?;
+        let limits = online.limits;
+        let first = Message {
+            kind: "group_message".into(),
+            message_id: Uuid::new_v4().to_string(),
+            group_id: "group-fixture".into(),
+            content: "a".repeat(700),
+            ..Message::default()
+        };
+        let outcome = online
+            .store
+            .insert_online_message(group_spec(&first), &limits)?;
+        assert!(matches!(
+            outcome,
+            crate::online::transfer::InsertOutcome::Inserted
+        ));
+        let second = Message {
+            message_id: Uuid::new_v4().to_string(),
+            content: "b".repeat(700),
+            ..first.clone()
+        };
+        let error = online
+            .store
+            .insert_online_message(group_spec(&second), &limits)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("群消息存储空间已满"));
+        let count: i64 =
+            online
+                .store
+                .0
+                .query_row("SELECT COUNT(*) FROM chat_messages", [], |r| r.get(0))?;
+        assert_eq!(count, 1);
+        // Resending the stored message is idempotent even while the budget is full.
+        let again = online
+            .store
+            .insert_online_message(group_spec(&first), &limits)?;
+        assert!(matches!(
+            again,
+            crate::online::transfer::InsertOutcome::Duplicate { .. }
+        ));
+        drop(online);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
     #[test]
     fn budget_rejects_negative_incoming_bytes() -> Result<()> {
         let root = temp_root("storage-negative")?;

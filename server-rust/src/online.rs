@@ -2,8 +2,6 @@ pub(crate) mod auth;
 mod files;
 mod io;
 mod social;
-// Task 7 connects the budget and calibration entry points to command/maintenance paths.
-#[allow(dead_code)]
 pub(crate) mod storage;
 mod transfer;
 
@@ -55,8 +53,6 @@ fn hide_group_attachment(message: &mut Message) {
     message.logical_size = 0;
 }
 
-// The storage budget fields are consumed by the Task 7 integration.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub struct OnlineLimits {
     pub undelivered_per_target: usize,
@@ -64,6 +60,7 @@ pub struct OnlineLimits {
     pub undelivered_ttl_days: u32,
     pub delivered_ttl_days: u32,
     pub image_budget_bytes: usize,
+    pub file_budget_bytes: u64,
     pub storage_budget_bytes: u64,
     pub group_sender_budget_bytes: u64,
     pub min_disk_free_bytes: u64,
@@ -87,6 +84,7 @@ impl Default for OnlineLimits {
             undelivered_ttl_days: 14,
             delivered_ttl_days: 30,
             image_budget_bytes: 2 * 1024 * 1024 * 1024,
+            file_budget_bytes: 2 * 1024 * 1024 * 1024,
             storage_budget_bytes: 8 * 1024 * 1024 * 1024,
             group_sender_budget_bytes: 1024 * 1024 * 1024,
             min_disk_free_bytes: 2 * 1024 * 1024 * 1024,
@@ -101,8 +99,6 @@ pub struct Online {
     bot_key: Option<BotKey>,
     peers: HashMap<Uuid, Peer>,
     limits: OnlineLimits,
-    // Task 6 moves file commands to authorization/IO/publication phases.
-    #[allow(dead_code)]
     pub(crate) io: FileIoService,
 }
 
@@ -449,16 +445,20 @@ impl Online {
             Rejected("私信超过服务器允许的长度")
         );
         let key = conversation(&identity.code, &target);
-        match self.store.insert_online_message(transfer::OnlineMessage {
-            message: &message,
-            kind: "private",
-            key: &key,
-            author: &identity.code,
-            target: &target,
-            image,
-            file_size: 0,
-            undelivered: self.limits.undelivered_quota(),
-        })? {
+        let limits = self.limits;
+        match self.store.insert_online_message(
+            transfer::OnlineMessage {
+                message: &message,
+                kind: "private",
+                key: &key,
+                author: &identity.code,
+                target: &target,
+                image,
+                file_size: 0,
+                undelivered: self.limits.undelivered_quota(),
+            },
+            &limits,
+        )? {
             transfer::InsertOutcome::Inserted => {
                 self.publish_private(&identity.code, &message);
                 Ok(true)
