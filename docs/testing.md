@@ -21,6 +21,20 @@ node --test scripts/check-version.test.mjs
 
 在 Windows 验证桌面更新和 LAN 附件并发时，为工作区测试和 Clippy 命令加 `--features lan-chat-desktop/desktop-updater,lan-chat-server/test-hooks`。房主 SQLite 迁移验收使用旧版库的隔离副本，保留迁移前数据库、证书与附件目录的同一份备份。[1.4.0 局域网验收记录](release-acceptance.md#140-局域网验收记录)记录迁移、自愈与兼容结果。
 
+## 服务端 P0 加固测试
+
+服务端加固用例放在 `lan-chat-server` 内，使用临时目录和临时 SQLite：
+
+~~~powershell
+cargo test --locked -p lan-chat-server --features lan-chat-server/test-hooks
+cargo test --locked -p lan-chat-server --features lan-chat-server/test-hooks --bin lan-chat-server online::transfer
+cargo test --locked -p lan-chat-server --features lan-chat-server/test-hooks --bin lan-chat-server online::storage
+cargo test --locked -p lan-chat-server --features lan-chat-server/test-hooks --bin lan-chat-server online::io
+cargo clippy --locked -p lan-chat-server --all-targets --features lan-chat-server/test-hooks -- -D warnings
+~~~
+
+覆盖范围：文件下载在等待磁盘时不阻塞其他命令（`repeated_first_chunk_download_does_not_serialize_all_commands`）、同一文件同时只允许一个分块在途、封存后被改动的文件不发布、群消息按发送者预算拒绝且保留历史、文件预算可配置并计入收件人配额、维护任务在独立连接上校准旧行。`test-hooks` 特性只用于测试，生产构建不启用。
+
 ## Windows 发布包
 
 ~~~powershell

@@ -143,7 +143,16 @@ cargo build --locked --release -p lan-chat-server
 
 - `--undelivered-per-target`（200）、`--undelivered-bytes-per-target`（67108864）、`--undelivered-ttl-days`（14）：每个收件人的待投递消息条数、字节数、过期天数，`0` 关闭对应限制。
 - `--delivered-ttl-days`（30）：已送达私信保留天数，`0` 关闭。
-- `--image-budget-bytes`（2147483648）：图片存储全局预算。
+- `--image-budget-bytes`（2147483648）：图片存储全局预算，`0` 关闭。
+- `--file-budget-bytes`（2147483648）：在线文件附件的全局预算，`0` 关闭；文件总数上限固定为 20000。
+- `--storage-budget-bytes`（8589934592）：全部消息（文本、图片、文件的逻辑字节）的全局预算。
+- `--group-sender-budget-bytes`（1073741824）：每个发送者在群聊中可占用的字节预算。
+- `--min-disk-free-bytes`（2147483648）：写入前要求数据库所在磁盘至少保留的可用空间，`0` 关闭。
+- 超出任一预算时写入会被拒绝并返回中性错误，服务端不会删除旧消息腾出空间；群历史默认仍保留 10000 条。
+- `--max-sessions-per-account`（8）：单账号同时在线设备数。
+- `--max-preauth`（128）、`--max-preauth-per-ip`（8）、`--tls-handshake-timeout-secs`（5）、`--login-frame-timeout-secs`（8）：在线版预认证准入。
+- 文件读写使用 4 个并发的有界 IO 池，哈希、`fsync` 和分块复制都在状态锁之外执行；池忙时请求排队，不会阻塞其他命令。
+- 局域网版对应参数为 `--lan-max-preauth`（128）、`--lan-max-preauth-per-ip`（8）、`--lan-tls-handshake-timeout-secs`（5）、`--lan-login-frame-timeout-secs`（8），未认证连接不会占用正式会话名额。
 - `--preauth-fail-limit`（8）、`--preauth-fail-window-secs`（60）、`--preauth-ban-secs`（120）：TLS 握手/登录帧失败的来源封禁。
 - `--vacuum`：单独跑一次 VACUUM 回收已删除消息占用的磁盘（不启动服务，需要 `--mode online` 和 `--db`；执行前预留约等于库文件的空闲空间）。
 - 其余（`--max-preauth`、`--max-preauth-per-ip`、`--max-auth-concurrency`、`--account-fail-threshold` 等）见 [计划文档](docs/plans/2026-11-27-p0-hardening-plan.md) 第 6 节。
