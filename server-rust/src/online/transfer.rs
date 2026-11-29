@@ -1257,7 +1257,8 @@ impl Store {
                 } else {
                     "private"
                 },
-                size,
+                // Charge exactly what the insert trigger will count: the file plus its caption.
+                size.saturating_add(format!("[文件] {name}").len() as i64),
                 limits,
             )
         });
