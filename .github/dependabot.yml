@@ -1,0 +1,30 @@
+version: 2
+updates:
+  # The workspace lockfile covers protocol/server/desktop/client-core/release-verify.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+  # The Android JNI transport is its own workspace (excluded from the root).
+  - package-ecosystem: cargo
+    directory: /android/transport-rust
+    schedule:
+      interval: weekly
+  - package-ecosystem: npm
+    directory: /frontend
+    schedule:
+      interval: weekly
+  # The release signing CLI is pinned exactly; let Dependabot surface upgrades instead of drifting.
+  - package-ecosystem: npm
+    directory: /tools/release-signing
+    schedule:
+      interval: weekly
+  - package-ecosystem: gradle
+    directory: /android
+    schedule:
+      interval: weekly
+  # Actions are pinned to commit SHAs; Dependabot rewrites both the SHA and the trailing comment.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

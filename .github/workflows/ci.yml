@@ -103,20 +103,34 @@ jobs:
         run: ./android/gradlew -p android --no-daemon --dependency-verification strict :app:testDebugUnitTest :app:assembleDebug
 
   supply-chain:
-    name: Supply chain scan
+    name: Supply chain
     runs-on: ubuntu-latest
     permissions:
       contents: read
       security-events: write
+      actions: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Scan lockfiles for known vulnerabilities
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Install the audit tool at a pinned version
+        run: cargo install cargo-audit --locked --version 0.23.0
+      - name: Audit the workspace lockfile
+        run: cargo audit --file Cargo.lock
+      - name: Audit the Android transport workspace
+        run: cargo audit --manifest-path android/transport-rust/Cargo.toml --file android/transport-rust/Cargo.lock
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          package_json_file: frontend/package.json
+      - name: Audit production frontend dependencies
+        run: pnpm --dir frontend audit --prod
+      - name: Scan every lockfile with OSV
         uses: google/osv-scanner-action/osv-scanner-action@32d3cd482bdadfb38b186c0ad1b031902d55d932 # v2
         with:
           scan-args: |-
             --lockfile=Cargo.lock
             --lockfile=android/transport-rust/Cargo.lock
             --lockfile=frontend/pnpm-lock.yaml
+            --lockfile=tools/release-signing/pnpm-lock.yaml
 
   source-launcher:
     name: Windows source launcher
