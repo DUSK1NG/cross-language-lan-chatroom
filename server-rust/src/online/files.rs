@@ -141,21 +141,6 @@ pub(super) fn checksum(path: &Path, size: i64) -> Result<String> {
         .collect())
 }
 
-pub(super) fn read_segment(path: &Path, size: i64, offset: i64, expected: &str) -> Result<Vec<u8>> {
-    if offset == 0 {
-        ensure!(checksum(path, size)? == expected, "在线附件校验不通过");
-    }
-    let mut file = File::open(path).with_context(|| format!("读取在线附件 {}", path.display()))?;
-    ensure!(
-        file.metadata()?.len() == size as u64,
-        "在线附件大小与数据库记录不一致"
-    );
-    let mut bytes = vec![0; (size - offset).min(ONLINE_CHUNK_BYTES) as usize];
-    file.seek(SeekFrom::Start(offset as u64))?;
-    file.read_exact(&mut bytes)?;
-    Ok(bytes)
-}
-
 pub(crate) fn migrate_storage(database: &Path, dry_run: bool, prune: bool) -> Result<()> {
     let report = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     report.pragma_update(None, "query_only", true)?;

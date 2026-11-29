@@ -37,10 +37,10 @@ pub(crate) struct PreparedFileRead {
 
 pub(crate) struct FileReadOutcome {
     pub(super) bytes: Vec<u8>,
+    /// File and generation the bytes were verified against; `None` for rows stored in SQLite.
+    pub(super) checked: Option<(PathBuf, Generation)>,
 }
 
-// Consumed by the chunk-upload phases in the next step.
-#[allow(dead_code)]
 pub(super) enum WriteWork {
     Done,
     Append {
@@ -62,7 +62,6 @@ pub(super) enum WriteWork {
     },
 }
 
-#[allow(dead_code)]
 pub(super) enum WriteStep {
     Done,
     Appended {
@@ -82,22 +81,26 @@ pub(super) enum WriteStep {
 
 /// The file lock is the upload's reservation: it is taken before the database is read and
 /// released only after the result is recorded, so two chunks can never share one offset.
-#[allow(dead_code)]
 pub(crate) struct PreparedFileWrite {
     work: WriteWork,
     lock: Option<FileLock>,
+    /// The reply the command will send once publication succeeds.
+    pub(super) reply: lan_chat_protocol::Message,
 }
 
-#[allow(dead_code)]
 impl PreparedFileWrite {
-    pub(super) fn new(work: WriteWork, lock: Option<FileLock>) -> Self {
-        Self { work, lock }
+    pub(super) fn new(
+        work: WriteWork,
+        lock: Option<FileLock>,
+        reply: lan_chat_protocol::Message,
+    ) -> Self {
+        Self { work, lock, reply }
     }
 }
 
-#[allow(dead_code)]
 pub(crate) struct FileWriteOutcome {
     pub(super) step: WriteStep,
+    pub(super) reply: lan_chat_protocol::Message,
     _lock: Option<FileLock>,
 }
 
@@ -244,7 +247,6 @@ impl FileIoService {
     }
 
     /// Runs after the caller has released the global Online state lock.
-    #[allow(dead_code)]
     pub(crate) async fn write_prepared(
         &self,
         prepared: PreparedFileWrite,
@@ -259,10 +261,18 @@ impl FileIoService {
             .await?
     }
 
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(super) fn write_now(&self, prepared: PreparedFileWrite) -> Result<FileWriteOutcome> {
+    /// Synchronous equivalents for callers that own the whole command, such as `Online::command`.
+    /// The connection loop uses the async versions outside the state lock.
+    pub(super) fn write_blocking(&self, prepared: PreparedFileWrite) -> Result<FileWriteOutcome> {
         write_work(&self.digests, prepared)
+    }
+
+    pub(super) fn read_blocking(
+        &self,
+        prepared: PreparedFileRead,
+    ) -> Result<(FileReadOutcome, lan_chat_protocol::Message)> {
+        let PreparedFileRead { source, reply } = prepared;
+        Ok((read_source(&self.digests, source)?, reply))
     }
 
     #[cfg(test)]
@@ -296,7 +306,7 @@ impl FileIoService {
             size,
         };
         let lock = self.try_lock(id).context("file is busy")?;
-        let prepared = PreparedFileWrite::new(work, Some(lock));
+        let prepared = PreparedFileWrite::new(work, Some(lock), Default::default());
         match self.write_prepared(prepared).await?.step {
             WriteStep::Finalized { digest, .. } => Ok(digest),
             _ => unreachable!(),
@@ -327,7 +337,6 @@ impl FileIoService {
     }
 
     /// Reserves a file for one write without waiting; `None` means another write is in flight.
-    #[allow(dead_code)]
     pub(super) fn try_lock(&self, id: &str) -> Option<FileLock> {
         let (lock, mut held) = self.entry(id);
         held.guard = Some(lock.try_lock_owned().ok()?);
@@ -338,7 +347,10 @@ impl FileIoService {
 fn read_source(digests: &Digests, source: ReadSource) -> Result<FileReadOutcome> {
     let (id, path, size, offset, expected) = match source {
         ReadSource::Stored(bytes) => {
-            return Ok(FileReadOutcome { bytes });
+            return Ok(FileReadOutcome {
+                bytes,
+                checked: None,
+            });
         }
         ReadSource::Disk {
             id,
@@ -365,13 +377,16 @@ fn read_source(digests: &Digests, source: ReadSource) -> Result<FileReadOutcome>
         metadata_key(&id, &path, size)? == key,
         "在线附件在处理过程中发生变化"
     );
+    let generation = (key.size, key.modified_ns);
     if cache_miss {
         remember(digests, key, digest);
     }
-    Ok(FileReadOutcome { bytes })
+    Ok(FileReadOutcome {
+        bytes,
+        checked: Some((path, generation)),
+    })
 }
 
-#[allow(dead_code)]
 fn write_work(digests: &Digests, prepared: PreparedFileWrite) -> Result<FileWriteOutcome> {
     let step = match prepared.work {
         WriteWork::Done => WriteStep::Done,
@@ -419,7 +434,10 @@ fn write_work(digests: &Digests, prepared: PreparedFileWrite) -> Result<FileWrit
             let digest = match written {
                 Ok(digest) => digest,
                 Err(error) => {
-                    let _ = fs::remove_file(&staging);
+                    // A failed middle chunk keeps its staging file so the client can resend it.
+                    if offset == 0 || complete.is_some() {
+                        let _ = fs::remove_file(&staging);
+                    }
                     return Err(error);
                 }
             };
@@ -432,6 +450,7 @@ fn write_work(digests: &Digests, prepared: PreparedFileWrite) -> Result<FileWrit
     };
     Ok(FileWriteOutcome {
         step,
+        reply: prepared.reply,
         _lock: prepared.lock,
     })
 }

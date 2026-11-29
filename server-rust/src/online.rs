@@ -12,7 +12,10 @@ pub(crate) use auth::{
     INVALID_CREDENTIALS_MSG, is_invalid_credentials_error, validate_credentials,
 };
 pub(crate) use files::{migrate_schema, migrate_storage};
-pub(crate) use io::{DEFAULT_FILE_IO_CONCURRENCY, FileIoService, PreparedFileRead};
+pub(crate) use io::{
+    DEFAULT_FILE_IO_CONCURRENCY, FileIoService, FileReadOutcome, FileWriteOutcome,
+    PreparedFileRead, PreparedFileWrite,
+};
 pub use transfer::cleanup_maintenance;
 
 use std::{collections::HashMap, path::Path};
@@ -248,6 +251,9 @@ impl Online {
             .get(&id)
             .map(|peer| peer.identity.clone())
             .ok_or(Rejected("连接已关闭"))?;
+        if request.kind == "dm_image_get" {
+            return self.prepare_image_read(id, &identity, request);
+        }
         self.prepare_file_read(&identity, request)
     }
 
@@ -263,7 +269,44 @@ impl Online {
             .get(&id)
             .map(|peer| peer.identity.clone())
             .ok_or(Rejected("连接已关闭"))?;
+        if request.kind == "dm_image_get" {
+            return self.finish_image_read(id, &identity, request, outcome, reply);
+        }
         self.finish_file_read(id, &identity, request, outcome, reply)
+    }
+
+    /// Phase one of `dm_file_chunk` / `dm_file_commit`; see `prepare_file_write`.
+    pub(crate) fn begin_file_put(
+        &mut self,
+        id: Uuid,
+        request: &Message,
+    ) -> Result<PreparedFileWrite> {
+        let identity = self
+            .peers
+            .get(&id)
+            .map(|peer| peer.identity.clone())
+            .ok_or(Rejected("连接已关闭"))?;
+        if request.kind == "dm_image_chunk" {
+            return self.prepare_image_write(id, &identity, request);
+        }
+        self.prepare_file_write(id, &identity, request)
+    }
+
+    pub(crate) fn finish_file_put(
+        &mut self,
+        id: Uuid,
+        request: &Message,
+        outcome: FileWriteOutcome,
+    ) -> Result<()> {
+        let identity = self
+            .peers
+            .get(&id)
+            .map(|peer| peer.identity.clone())
+            .ok_or(Rejected("连接已关闭"))?;
+        if request.kind == "dm_image_chunk" {
+            return self.finish_image_write(id, &identity, request, outcome);
+        }
+        self.finish_file_write(id, &identity, request, outcome)
     }
 
     pub fn command(&mut self, id: Uuid, request: Message) {
@@ -304,8 +347,16 @@ impl Online {
                 );
             }
             "private_chat" => self.private_chat(id, identity, request, None).map(|_| ())?,
-            "dm_image_chunk" => self.receive_image(id, identity, request)?,
-            "dm_image_get" => self.read_image(id, identity, request)?,
+            "dm_image_chunk" => {
+                let prepared = self.prepare_image_write(id, identity, request)?;
+                let outcome = self.io.write_blocking(prepared)?;
+                self.finish_image_write(id, identity, request, outcome)?;
+            }
+            "dm_image_get" => {
+                let prepared = self.prepare_image_read(id, identity, request)?;
+                let (outcome, reply) = self.io.read_blocking(prepared)?;
+                self.finish_image_read(id, identity, request, outcome, reply)?;
+            }
             "dm_file_init" | "dm_file_chunk" | "dm_file_commit" | "dm_file_get"
             | "dm_file_cancel" => {
                 self.transfer_file(id, identity, request)?;

@@ -778,8 +778,17 @@ async fn serve(
                     "dm_received" | "dm_ack_batch" => receipts.allow(),
                     _ => normal.allow(),
                 };
-                if allowed && request.kind == "dm_file_get" {
-                    serve_file_get(&online, id, request).await?;
+                if allowed
+                    && matches!(
+                        request.kind.as_str(),
+                        "dm_file_get"
+                            | "dm_file_chunk"
+                            | "dm_file_commit"
+                            | "dm_image_get"
+                            | "dm_image_chunk"
+                    )
+                {
+                    serve_file(&online, id, request).await?;
                     continue;
                 }
                 let state = online.clone();
@@ -827,43 +836,66 @@ async fn send(writer: &mut (impl AsyncWrite + Unpin), message: &Message) -> Resu
     Ok(())
 }
 
-async fn serve_file_get(online: &Arc<Mutex<Online>>, id: Uuid, request: Message) -> Result<()> {
-    let (io, prepared) = {
-        let mut state = online
+/// Runs a file command in three phases so disk work never holds the Online state lock:
+/// authorize and reserve under the lock, do the IO in the bounded pool, then record and publish
+/// under the lock again. Every failure is answered to the client; only a crashed task ends the
+/// session.
+async fn serve_file(online: &Arc<Mutex<Online>>, id: Uuid, request: Message) -> Result<()> {
+    let upload = matches!(
+        request.kind.as_str(),
+        "dm_file_chunk" | "dm_file_commit" | "dm_image_chunk"
+    );
+    let prepared = {
+        let state = online.clone();
+        let request = request.clone();
+        spawn_blocking(move || {
+            let mut state = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let io = state.io.clone();
+            let prepared = if upload {
+                state.begin_file_put(id, &request).map(Prepared::Put)
+            } else {
+                state.begin_file_get(id, &request).map(Prepared::Get)
+            };
+            prepared.map(|prepared| (io, prepared))
+        })
+        .await?
+    };
+    let result = match prepared {
+        Ok((io, Prepared::Get(prepared))) => io
+            .read_prepared(prepared)
+            .await
+            .map(|(outcome, reply)| Outcome::Get(outcome, reply)),
+        Ok((io, Prepared::Put(prepared))) => io.write_prepared(prepared).await.map(Outcome::Put),
+        Err(error) => Err(error),
+    };
+    let state = online.clone();
+    spawn_blocking(move || {
+        let mut state = state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let prepared = state.begin_file_get(id, &request);
-        (state.io.clone(), prepared)
-    };
-    let prepared = match prepared {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            let mut state = online
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let finished = result.and_then(|outcome| match outcome {
+            Outcome::Get(outcome, reply) => state.finish_file_get(id, &request, outcome, reply),
+            Outcome::Put(outcome) => state.finish_file_put(id, &request, outcome),
+        });
+        if let Err(error) = finished {
             state.reply_error(id, &request, reason(&error, "在线命令处理失败"));
-            return Ok(());
-        }
-    };
-    let outcome = io.read_prepared(prepared).await;
-    spawn_blocking({
-        let online = online.clone();
-        move || {
-            let mut state = online
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match outcome {
-                Ok((outcome, reply)) => state.finish_file_get(id, &request, outcome, reply),
-                Err(error) => {
-                    state.reply_error(id, &request, reason(&error, "在线命令处理失败"));
-                    Ok(())
-                }
-            }
         }
     })
-    .await?
+    .await?;
+    Ok(())
 }
 
+enum Prepared {
+    Get(online::PreparedFileRead),
+    Put(online::PreparedFileWrite),
+}
+
+enum Outcome {
+    Get(online::FileReadOutcome, Message),
+    Put(online::FileWriteOutcome),
+}
 fn reason<'a>(error: &'a anyhow::Error, fallback: &'a str) -> &'a str {
     if let Some(error) = error.downcast_ref::<Rejected>() {
         return error.0;

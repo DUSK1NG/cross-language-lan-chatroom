@@ -12,8 +12,11 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 use uuid::Uuid;
 
 use super::{
-    Online, files,
-    io::{FileReadOutcome, PreparedFileRead, ReadSource},
+    Online, OnlineLimits, files,
+    io::{
+        FileReadOutcome, FileWriteOutcome, Generation, PreparedFileRead, PreparedFileWrite,
+        ReadSource, WriteStep, WriteWork,
+    },
     private_target,
 };
 use crate::store::{Identity, Rejected, Store, conversation, now, user_code};
@@ -43,6 +46,12 @@ pub(super) struct PublishedImage {
     reference: String,
     digest: String,
     pub size: i64,
+}
+
+pub(super) enum CommitPlan {
+    /// Already published, or stored in SQLite and needing no disk work.
+    Published,
+    Finalize(i64),
 }
 
 pub(super) enum InsertOutcome {
@@ -107,12 +116,14 @@ pub(super) fn inspect_image(staging: &Path) -> Result<()> {
 }
 
 impl Online {
-    pub(super) fn receive_image(
+    /// Phase one of `dm_image_chunk`: validate and reserve under the state lock. The returned
+    /// work appends to disk (and seals the image on its last chunk) outside the lock.
+    pub(super) fn prepare_image_write(
         &mut self,
         id: Uuid,
         identity: &Identity,
         request: &Message,
-    ) -> Result<()> {
+    ) -> Result<PreparedFileWrite> {
         let group = if request.group_id.is_empty() {
             None
         } else {
@@ -143,7 +154,7 @@ impl Online {
         );
 
         let root = files::root(&self.store.0)?;
-        if index == 0 {
+        let reference = if index == 0 {
             ensure!(
                 self.peers.get(&id).is_some_and(|peer| peer.image.is_none()),
                 Rejected("当前连接已有进行中的图片上传")
@@ -166,36 +177,11 @@ impl Online {
                     )?;
                 }
             }
-            let upload = ImageUpload {
-                message_id: request.message_id.clone(),
-                target: target.clone(),
-                group_id: request.group_id.clone(),
-                size: request.image_size,
-                offset: 0,
-                reference: format!("image-{}", Uuid::new_v4()),
-            };
-            let path = files::image_path(&root, &upload.reference)?;
-            let staging = path.with_extension("partial");
-            fs::create_dir_all(&root)?;
-            if let Err(error) = files::append(&staging, 0, &data) {
-                remove_if_exists(&staging);
-                return Err(error);
-            }
-            let peer = self.peers.get_mut(&id).expect("registered client");
-            let mut upload = upload;
-            upload.offset = data.len() as i64;
-            if upload.offset < upload.size {
-                peer.image = Some(upload);
-                return Ok(());
-            }
-            return self.finish_image(id, identity, group.as_ref(), upload, &path, &staging);
-        }
-
-        let completed = {
-            let peer = self.peers.get_mut(&id).expect("registered client");
-            let upload = peer
-                .image
-                .as_mut()
+            format!("image-{}", Uuid::new_v4())
+        } else {
+            self.peers
+                .get(&id)
+                .and_then(|peer| peer.image.as_ref())
                 .filter(|upload| {
                     upload.message_id == request.message_id
                         && upload.target == target
@@ -203,37 +189,115 @@ impl Online {
                         && upload.size == request.image_size
                         && upload.offset == offset
                 })
-                .ok_or(Rejected("图片分片与当前上传不匹配"))?;
-            let path = files::image_path(&root, &upload.reference)?;
-            let staging = path.with_extension("partial");
-            fs::create_dir_all(&root)?;
-            files::append(&staging, offset, &data)?;
-            upload.offset += data.len() as i64;
-            if upload.offset < upload.size {
-                None
-            } else {
-                Some((peer.image.take().expect("completed upload"), path, staging))
-            }
+                .ok_or(Rejected("图片分片与当前上传不匹配"))?
+                .reference
+                .clone()
         };
-        if let Some((upload, path, staging)) = completed {
-            return self.finish_image(id, identity, group.as_ref(), upload, &path, &staging);
-        }
-        Ok(())
+        let path = files::image_path(&root, &reference)?;
+        let complete =
+            (offset + data.len() as i64 == request.image_size).then_some(request.image_size);
+        // The reference rides in the reply's attachment_id until the outcome is recorded.
+        let reply = Message {
+            message_id: request.message_id.clone(),
+            attachment_id: reference,
+            ..Message::default()
+        };
+        Ok(PreparedFileWrite::new(
+            WriteWork::Image {
+                path,
+                offset,
+                bytes: data,
+                complete,
+            },
+            None,
+            reply,
+        ))
     }
 
-    fn finish_image(
+    /// Phase three of `dm_image_chunk`: record progress, or publish once the image is sealed.
+    pub(super) fn finish_image_write(
+        &mut self,
+        id: Uuid,
+        identity: &Identity,
+        request: &Message,
+        outcome: FileWriteOutcome,
+    ) -> Result<()> {
+        let FileWriteOutcome { step, reply, .. } = outcome;
+        let WriteStep::Image {
+            path,
+            added,
+            digest,
+        } = step
+        else {
+            unreachable!("image chunks only produce image steps");
+        };
+        let reference = reply.attachment_id;
+        let index = request.chunk_index.unwrap_or(0);
+        let offset = index * ONLINE_CHUNK_BYTES;
+        let discard = |path: &Path| {
+            remove_if_exists(path);
+            remove_if_exists(&path.with_extension("partial"));
+        };
+        let group = if request.group_id.is_empty() {
+            None
+        } else {
+            match self.store.group_for(&identity.code, &request.group_id) {
+                Ok(group) => Some(group),
+                Err(error) => {
+                    discard(&path);
+                    return Err(error);
+                }
+            }
+        };
+        let target = if group.is_none() {
+            private_target(identity, request)?
+        } else {
+            String::new()
+        };
+        let Some(peer) = self.peers.get_mut(&id) else {
+            // The connection went away while the chunk was being written.
+            discard(&path);
+            return Ok(());
+        };
+        if index == 0 {
+            if peer.image.is_some() {
+                discard(&path);
+                return Err(Rejected("当前连接已有进行中的图片上传").into());
+            }
+            peer.image = Some(ImageUpload {
+                message_id: request.message_id.clone(),
+                target,
+                group_id: request.group_id.clone(),
+                size: request.image_size,
+                offset: 0,
+                reference: reference.clone(),
+            });
+        }
+        let Some(upload) = peer
+            .image
+            .as_mut()
+            .filter(|upload| upload.reference == reference && upload.offset == offset)
+        else {
+            discard(&path);
+            return Err(Rejected("图片分片与当前上传不匹配").into());
+        };
+        upload.offset += added;
+        let Some(digest) = digest else {
+            return Ok(());
+        };
+        let upload = peer.image.take().expect("completed upload");
+        self.publish_image(id, identity, group.as_ref(), upload, &path, digest)
+    }
+
+    fn publish_image(
         &mut self,
         id: Uuid,
         identity: &Identity,
         group: Option<&lan_chat_protocol::OnlineGroup>,
         upload: ImageUpload,
         path: &Path,
-        staging: &Path,
+        digest: String,
     ) -> Result<()> {
-        if let Err(error) = inspect_image(staging) {
-            remove_if_exists(staging);
-            return Err(error);
-        }
         let budget = self.limits.image_budget_bytes;
         if budget > 0 {
             let used: i64 = self.store.0.query_row(
@@ -242,17 +306,10 @@ impl Online {
                 |row| row.get(0),
             )?;
             if used.saturating_add(upload.size) > budget as i64 {
-                remove_if_exists(staging);
+                remove_if_exists(path);
                 return Err(IMAGE_BUDGET_FULL.into());
             }
         }
-        let digest = match files::finalize(path, upload.size) {
-            Ok(digest) => digest,
-            Err(error) => {
-                remove_if_exists(staging);
-                return Err(error);
-            }
-        };
         let message = Message {
             message_id: upload.message_id,
             target_user_code: upload.target,
@@ -283,12 +340,13 @@ impl Online {
         }
     }
 
-    pub(super) fn read_image(
+    /// Phase one of `dm_image_get`: authorize and look the image up under the state lock.
+    pub(super) fn prepare_image_read(
         &mut self,
         id: Uuid,
         identity: &Identity,
         request: &Message,
-    ) -> Result<()> {
+    ) -> Result<PreparedFileRead> {
         let author = user_code(&request.user_code).map_err(|_| IMAGE_READ)?;
         let index = request.chunk_index.unwrap_or(0);
         ensure!(
@@ -322,33 +380,50 @@ impl Online {
             (1..=MAX_ONLINE_IMAGE_BYTES).contains(&size),
             "在线图片记录大小无效"
         );
-        let data = match reference {
-            Some(reference) => files::read_segment(
-                &files::image_path(&files::root(&self.store.0)?, &reference)?,
+        let source = match reference {
+            Some(reference) => ReadSource::Disk {
+                id: reference.clone(),
+                path: files::image_path(&files::root(&self.store.0)?, &reference)?,
                 size,
                 offset,
-                digest.as_deref().ok_or(IMAGE_READ)?,
-            )?,
-            None => legacy.ok_or(IMAGE_READ)?,
-        };
-        self.deliver(
-            id,
-            Message {
-                kind: request.kind.clone(),
-                message_id: request.message_id.clone(),
-                user_code: request.user_code.clone(),
-                target_user_code: request.target_user_code.clone(),
-                group_id: request.group_id.clone(),
-                command_id: request.command_id.clone(),
-                image_size: size,
-                chunk_index: Some(index),
-                image_data: BASE64.encode(data),
-                ..Message::default()
+                expected: digest.ok_or(IMAGE_READ)?,
             },
-        );
-        Ok(())
+            None => ReadSource::Stored(legacy.ok_or(IMAGE_READ)?),
+        };
+        let reply = Message {
+            kind: request.kind.clone(),
+            message_id: request.message_id.clone(),
+            user_code: request.user_code.clone(),
+            target_user_code: request.target_user_code.clone(),
+            group_id: request.group_id.clone(),
+            command_id: request.command_id.clone(),
+            image_size: size,
+            chunk_index: Some(index),
+            ..Message::default()
+        };
+        Ok(PreparedFileRead { source, reply })
     }
 
+    /// Phase three of `dm_image_get`: the image may have been recalled while it was being read.
+    pub(super) fn finish_image_read(
+        &mut self,
+        id: Uuid,
+        identity: &Identity,
+        request: &Message,
+        outcome: FileReadOutcome,
+        mut reply: Message,
+    ) -> Result<()> {
+        self.prepare_image_read(id, identity, request)?;
+        if let Some((path, generation)) = &outcome.checked {
+            ensure!(
+                super::io::generation(path)? == *generation,
+                Rejected("图片在读取过程中发生变化，请重试")
+            );
+        }
+        reply.image_data = BASE64.encode(outcome.bytes);
+        self.deliver(id, reply);
+        Ok(())
+    }
     pub(super) fn transfer_file(
         &mut self,
         id: Uuid,
@@ -380,41 +455,23 @@ impl Online {
             let invalid_id = Rejected("无效的附件编号");
             let uuid = Uuid::parse_str(&request.attachment_id).map_err(|_| invalid_id)?;
             ensure!(uuid.to_string() == request.attachment_id, invalid_id);
-            if !self.peers[&id].group_attachments {
-                let group: Option<String> = self
-                    .store
-                    .0
-                    .query_row(
-                        "SELECT group_id FROM online_files WHERE id=?",
-                        [&request.attachment_id],
-                        |row| row.get(0),
-                    )
-                    .optional()?
-                    .flatten();
-                ensure!(group.is_none(), FILE_ACCESS);
-            }
+            ensure!(
+                self.peers[&id].group_attachments
+                    || self.store.file_group(&request.attachment_id)?.is_none(),
+                FILE_ACCESS
+            );
             match request.kind.as_str() {
-                "dm_file_chunk" => {
-                    let index = file_index(request)?;
-                    self.store.append_file(identity, request, index)?;
-                    reply.chunk_index = Some(index);
-                }
-                "dm_file_commit" => {
-                    if let Some(message) = self.store.commit_file(
-                        identity,
-                        &request.attachment_id,
-                        self.limits.undelivered_quota(),
-                    )? {
-                        if message.group_id.is_empty() {
-                            self.publish_private(&identity.code, &message);
-                        } else {
-                            self.publish_group(&identity.code, &message)?;
-                        }
-                    }
+                "dm_file_chunk" | "dm_file_commit" => {
+                    // Whole command under one caller: the connection loop uses the phases
+                    // separately so the disk work runs without the state lock.
+                    let prepared = self.prepare_file_write(id, identity, request)?;
+                    let outcome = self.io.write_blocking(prepared)?;
+                    return self.finish_file_write(id, identity, request, outcome);
                 }
                 "dm_file_get" => {
-                    let index = file_index(request)?;
-                    self.store.read_file(identity, index, &mut reply)?;
+                    let prepared = self.prepare_file_read(identity, request)?;
+                    let (outcome, reply) = self.io.read_blocking(prepared)?;
+                    return self.finish_file_read(id, identity, request, outcome, reply);
                 }
                 "dm_file_cancel" => self.store.cancel_file(identity, &request.attachment_id)?,
                 _ => unreachable!(),
@@ -422,6 +479,120 @@ impl Online {
         }
         self.deliver(id, reply);
         Ok(())
+    }
+
+    /// Phase one of `dm_file_chunk` / `dm_file_commit`: validate and reserve under the state
+    /// lock. The returned work touches the disk and must run outside it.
+    pub(super) fn prepare_file_write(
+        &mut self,
+        id: Uuid,
+        identity: &Identity,
+        request: &Message,
+    ) -> Result<PreparedFileWrite> {
+        let invalid_id = Rejected("无效的附件编号");
+        let uuid = Uuid::parse_str(&request.attachment_id).map_err(|_| invalid_id)?;
+        ensure!(uuid.to_string() == request.attachment_id, invalid_id);
+        ensure!(
+            self.peers[&id].group_attachments
+                || self.store.file_group(&request.attachment_id)?.is_none(),
+            FILE_ACCESS
+        );
+        let mut reply = Message {
+            kind: request.kind.clone(),
+            command_id: request.command_id.clone(),
+            attachment_id: request.attachment_id.clone(),
+            ..Message::default()
+        };
+        // One writer per file: the lock is the reservation and is held until the outcome is
+        // recorded, so two chunks can never be appended at the same offset.
+        let lock = self
+            .io
+            .try_lock(&request.attachment_id)
+            .ok_or(Rejected("该附件正在处理上一个分块，请稍后重试"))?;
+        let root = files::root(&self.store.0)?;
+        let path = files::file_path(&root, &request.attachment_id)?;
+        let work = if request.kind == "dm_file_chunk" {
+            let index = file_index(request)?;
+            let data = BASE64.decode(&request.file_data).map_err(|_| FILE_CHUNK)?;
+            let (_, received, disk) = self.store.upload_state(identity, request, index, &data)?;
+            reply.chunk_index = Some(index);
+            if disk {
+                WriteWork::Append {
+                    path: path.with_extension("partial"),
+                    received,
+                    bytes: data,
+                }
+            } else {
+                WriteWork::Done
+            }
+        } else {
+            match self.store.commit_plan(
+                identity,
+                &request.attachment_id,
+                self.limits.undelivered_quota(),
+            )? {
+                CommitPlan::Published => WriteWork::Done,
+                CommitPlan::Finalize(size) => WriteWork::Finalize {
+                    id: request.attachment_id.clone(),
+                    path,
+                    size,
+                },
+            }
+        };
+        Ok(PreparedFileWrite::new(work, Some(lock), reply))
+    }
+
+    /// Phase three of the file write commands: record the result and publish.
+    pub(super) fn finish_file_write(
+        &mut self,
+        id: Uuid,
+        identity: &Identity,
+        request: &Message,
+        outcome: FileWriteOutcome,
+    ) -> Result<()> {
+        let FileWriteOutcome { step, reply, .. } = outcome;
+        match step {
+            WriteStep::Done => {
+                if request.kind == "dm_file_chunk" {
+                    self.store.legacy_append(identity, request)?;
+                } else if let Some(message) = self.store.commit_file(
+                    identity,
+                    &request.attachment_id,
+                    None,
+                    self.limits.undelivered_quota(),
+                    &self.limits,
+                )? {
+                    self.publish_file(identity, &message)?;
+                }
+            }
+            WriteStep::Appended { received, added } => {
+                self.store
+                    .advance_received(identity, &request.attachment_id, received, added)?;
+            }
+            WriteStep::Finalized { digest, generation } => {
+                if let Some(message) = self.store.commit_file(
+                    identity,
+                    &request.attachment_id,
+                    Some((digest, generation)),
+                    self.limits.undelivered_quota(),
+                    &self.limits,
+                )? {
+                    self.publish_file(identity, &message)?;
+                }
+            }
+            WriteStep::Image { .. } => unreachable!("image writes use finish_image_write"),
+        }
+        self.deliver(id, reply);
+        Ok(())
+    }
+
+    fn publish_file(&mut self, identity: &Identity, message: &Message) -> Result<()> {
+        if message.group_id.is_empty() {
+            self.publish_private(&identity.code, message);
+            Ok(())
+        } else {
+            self.publish_group(&identity.code, message)
+        }
     }
 
     /// Phase one of `dm_file_get`: authorize and read metadata under the state lock, touch no file.
@@ -454,6 +625,12 @@ impl Online {
         let index = file_index(request)?;
         self.store
             .file_read_recheck(identity, &request.attachment_id, index)?;
+        if let Some((path, generation)) = &outcome.checked {
+            ensure!(
+                super::io::generation(path)? == *generation,
+                Rejected("附件在读取过程中发生变化，请重试")
+            );
+        }
         reply.file_data = BASE64.encode(outcome.bytes);
         reply.chunk_index = Some(index);
         reply.chunk_size = ONLINE_CHUNK_BYTES;
@@ -854,10 +1031,28 @@ impl Store {
         Ok(())
     }
 
-    fn append_file(&mut self, identity: &Identity, request: &Message, index: i64) -> Result<()> {
-        let data = BASE64.decode(&request.file_data).map_err(|_| FILE_CHUNK)?;
-        let tx = self.0.transaction()?;
-        let (size, received, disk): (i64, i64, bool) = tx.query_row(
+    pub(super) fn file_group(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT group_id FROM online_files WHERE id=?",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    /// Checks an upload chunk against the database and returns `(size, received, disk_backed)`.
+    /// Nothing is written: the caller appends to disk outside the state lock first.
+    pub(super) fn upload_state(
+        &self,
+        identity: &Identity,
+        request: &Message,
+        index: i64,
+        data: &[u8],
+    ) -> Result<(i64, i64, bool)> {
+        let (size, received, disk): (i64, i64, bool) = self.0.query_row(
             "SELECT size,received,disk_backed FROM online_files f WHERE id=? AND owner=? AND chat_id IS NULL AND expires>?
              AND (f.group_id IS NULL OR EXISTS (SELECT 1 FROM online_group_members g WHERE g.group_id=f.group_id AND g.user_code=f.owner))",
             params![request.attachment_id, identity.code, Utc::now().timestamp()],
@@ -868,33 +1063,115 @@ impl Store {
             expected > 0 && data.len() as i64 == expected && received == index * ONLINE_CHUNK_BYTES,
             FILE_CHUNK
         );
-        if disk {
-            let root = files::root(&tx)?;
-            fs::create_dir_all(&root)?;
-            files::append(
-                &files::file_path(&root, &request.attachment_id)?.with_extension("partial"),
-                received,
-                &data,
-            )?;
-        } else {
-            tx.execute(
-                "INSERT INTO online_file_chunks(file_id,chunk_index,data) VALUES (?,?,?)",
-                params![request.attachment_id, index, data],
-            )?;
-        }
+        Ok((size, received, disk))
+    }
+
+    /// Stores a chunk of a pre-disk upload in SQLite; kept so old in-flight uploads still finish.
+    pub(super) fn legacy_append(&mut self, identity: &Identity, request: &Message) -> Result<()> {
+        let index = file_index(request)?;
+        let data = BASE64.decode(&request.file_data).map_err(|_| FILE_CHUNK)?;
+        let (_, received, _) = self.upload_state(identity, request, index, &data)?;
+        let tx = self.0.transaction()?;
         tx.execute(
-            "UPDATE online_files SET received=received+? WHERE id=?",
-            params![expected, request.attachment_id],
+            "INSERT INTO online_file_chunks(file_id,chunk_index,data) VALUES (?,?,?)",
+            params![request.attachment_id, index, data],
         )?;
+        let changed = tx.execute(
+            "UPDATE online_files SET received=received+? WHERE id=? AND received=?",
+            params![data.len() as i64, request.attachment_id, received],
+        )?;
+        ensure!(changed == 1, FILE_CHUNK);
         tx.commit()?;
         Ok(())
     }
 
-    fn commit_file(
-        &mut self,
+    /// Advances `received` only if nobody else moved it while the chunk was being written.
+    pub(super) fn advance_received(
+        &self,
+        identity: &Identity,
+        id: &str,
+        received: i64,
+        added: i64,
+    ) -> Result<()> {
+        let changed = self.0.execute(
+            "UPDATE online_files SET received=received+?1 WHERE id=?2 AND owner=?3 AND chat_id IS NULL AND received=?4",
+            params![added, id, identity.code, received],
+        )?;
+        ensure!(changed == 1, FILE_CHUNK);
+        Ok(())
+    }
+
+    /// Decides what a commit needs: nothing if already published, otherwise the file to seal.
+    pub(super) fn commit_plan(
+        &self,
         identity: &Identity,
         id: &str,
         quota: Quota,
+    ) -> Result<CommitPlan> {
+        type Row = (String, i64, i64, Option<i64>, bool, Option<String>);
+        let row: Option<Row> = self
+            .0
+            .query_row(
+                "SELECT recipient,size,received,chat_id,disk_backed,group_id FROM online_files f
+                 WHERE id=? AND owner=? AND (chat_id IS NOT NULL OR expires>?)
+                 AND (f.group_id IS NULL OR EXISTS (SELECT 1 FROM online_group_members g WHERE g.group_id=f.group_id AND g.user_code=f.owner))",
+                params![id, identity.code, Utc::now().timestamp()],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((recipient, size, received, published, disk, group)) = row else {
+            return Err(FILE_ACCESS.into());
+        };
+        if published.is_some() {
+            return Ok(CommitPlan::Published);
+        }
+        ensure!(size == received, Rejected("文件尚未完整上传"));
+        if group.is_none()
+            && let Err(error) = Self::check_undelivered_quota(&self.0, &recipient, quota)
+        {
+            self.discard_upload(identity, id, disk)?;
+            return Err(error);
+        }
+        Ok(if disk {
+            CommitPlan::Finalize(size)
+        } else {
+            CommitPlan::Published
+        })
+    }
+
+    fn discard_upload(&self, identity: &Identity, id: &str, disk: bool) -> Result<()> {
+        self.0.execute(
+            "DELETE FROM online_files WHERE id=? AND owner=? AND chat_id IS NULL",
+            params![id, identity.code],
+        )?;
+        self.0
+            .execute("DELETE FROM online_file_chunks WHERE file_id=?", [id])?;
+        if disk {
+            remove_if_exists(
+                &files::file_path(&files::root(&self.0)?, id)?.with_extension("partial"),
+            );
+        }
+        Ok(())
+    }
+
+    /// Publishes a fully received upload. `sealed` carries the digest and generation computed
+    /// outside the lock; it is re-checked against the disk before the row is written.
+    pub(super) fn commit_file(
+        &mut self,
+        identity: &Identity,
+        id: &str,
+        sealed: Option<(String, Generation)>,
+        quota: Quota,
+        limits: &OnlineLimits,
     ) -> Result<Option<Message>> {
         let tx = self
             .0
@@ -921,29 +1198,43 @@ impl Store {
             return Ok(None);
         }
         ensure!(size == received, Rejected("文件尚未完整上传"));
-        if group.is_none()
-            && let Err(error) = Self::check_undelivered_quota(&tx, &recipient, quota)
-        {
-            tx.execute(
-                "DELETE FROM online_files WHERE id=? AND owner=? AND chat_id IS NULL",
-                params![id, identity.code],
-            )?;
-            tx.execute("DELETE FROM online_file_chunks WHERE file_id=?", [id])?;
-            tx.commit()?;
-            if disk {
-                remove_if_exists(
-                    &files::file_path(&files::root(&self.0)?, id)?.with_extension("partial"),
-                );
-            }
-            return Err(error);
-        }
         let digest = if disk {
-            let root = files::root(&tx)?;
-            fs::create_dir_all(&root)?;
-            Some(files::finalize(&files::file_path(&root, id)?, size)?)
+            let (digest, generation) = sealed.ok_or(Rejected("文件尚未完成校验"))?;
+            let path = files::file_path(&files::root(&tx)?, id)?;
+            ensure!(
+                super::io::generation(&path)? == generation && generation.0 == size as u64,
+                Rejected("附件在提交过程中发生变化")
+            );
+            Some(digest)
         } else {
             None
         };
+        let verdict = if group.is_none() {
+            Self::check_undelivered_quota(&tx, &recipient, quota)
+        } else {
+            Ok(())
+        }
+        .and_then(|()| {
+            super::storage::check_budget(
+                &tx,
+                &identity.code,
+                if group.is_some() {
+                    "online_group"
+                } else {
+                    "private"
+                },
+                size,
+                limits,
+            )
+        });
+        if let Err(error) = verdict {
+            tx.rollback()?;
+            self.discard_upload(identity, id, disk)?;
+            if disk {
+                remove_if_exists(&files::file_path(&files::root(&self.0)?, id)?);
+            }
+            return Err(error);
+        }
         let (kind, key, room, wire_kind) = match &group {
             Some(group) => {
                 let name: String = tx.query_row(
@@ -991,7 +1282,6 @@ impl Store {
             ..Message::default()
         }))
     }
-
     /// Authorizes a chunk read and returns what the lock-free phase needs; reads no file bytes.
     pub(super) fn file_read_plan(
         &self,
@@ -1048,46 +1338,6 @@ impl Store {
         };
         self.file_read_plan(identity, index, scratch.clone())?;
         scratch.file_name.clear();
-        Ok(())
-    }
-
-    fn read_file(&self, identity: &Identity, index: i64, reply: &mut Message) -> Result<()> {
-        let (name, size, digest, legacy): (String, i64, Option<String>, Option<Vec<u8>>) = self
-            .0
-            .query_row(
-                "SELECT f.name,f.size,f.disk_sha256,CASE WHEN f.disk_sha256 IS NULL THEN c.data END FROM online_files f
-             JOIN chat_messages m ON m.id=f.chat_id AND m.recalled=0
-             LEFT JOIN online_file_chunks c ON c.file_id=f.id AND c.chunk_index=?1
-             WHERE f.id=?2 AND ((f.group_id IS NULL AND (f.owner=?3 OR f.recipient=?3))
-               OR (f.group_id IS NOT NULL AND EXISTS (SELECT 1 FROM online_group_members g
-                      WHERE g.group_id=f.group_id AND g.user_code=?3 AND m.id>g.joined_after)))
-               AND (f.disk_sha256 IS NOT NULL OR c.chunk_index IS NOT NULL OR (f.size=0 AND ?1=0))",
-                params![index, reply.attachment_id, identity.code],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .optional()?
-            .ok_or(FILE_ACCESS)?;
-        reply.file_name = name;
-        reply.logical_size = size;
-        let offset = index * ONLINE_CHUNK_BYTES;
-        ensure!(
-            (0..=MAX_ONLINE_FILE_BYTES).contains(&size),
-            "在线文件记录大小无效"
-        );
-        ensure!((size > offset) || (size == 0 && index == 0), FILE_CHUNK);
-        let data = if let Some(digest) = digest {
-            files::read_segment(
-                &files::file_path(&files::root(&self.0)?, &reply.attachment_id)?,
-                size,
-                offset,
-                &digest,
-            )?
-        } else {
-            legacy.unwrap_or_default()
-        };
-        reply.file_data = BASE64.encode(data);
-        reply.chunk_index = Some(index);
-        reply.chunk_size = ONLINE_CHUNK_BYTES;
         Ok(())
     }
 
@@ -1255,6 +1505,109 @@ mod tests {
         let read_result = timeout(Duration::from_secs(5), read).await?;
         assert!(matches!(&read_result, Ok(Ok(()))), "{read_result:?}");
         drop(state);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    fn begin_upload(online: &mut Online, peer: Uuid, size: i64) -> Result<String> {
+        let identity = test_identity("alice");
+        let mut reply = Message::default();
+        online.store.begin_file(
+            &identity,
+            "bobby",
+            &Message {
+                kind: "dm_file_init".into(),
+                target_user_code: "bobby".into(),
+                file_name: "a.bin".into(),
+                logical_size: size,
+                ..Message::default()
+            },
+            &mut reply,
+            Quota { limit: 0, bytes: 0 },
+        )?;
+        let _ = peer;
+        Ok(reply.attachment_id)
+    }
+
+    fn chunk_request(file_id: &str, index: i64, data: &[u8]) -> Message {
+        Message {
+            kind: "dm_file_chunk".into(),
+            attachment_id: file_id.into(),
+            chunk_index: Some(index),
+            file_data: BASE64.encode(data),
+            ..Message::default()
+        }
+    }
+
+    #[test]
+    fn a_second_chunk_for_the_same_file_is_refused_while_one_is_in_flight() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("lan-chat-chunk-race-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root)?;
+        let mut online = setup_accounts(&root.join("chat.db"), OnlineLimits::default())?;
+        let (alice, _rx) = connect_peer(&mut online, "alice")?;
+        let identity = test_identity("alice");
+        let file_id = begin_upload(&mut online, alice, 8)?;
+        let first = online.prepare_file_write(
+            alice,
+            &identity,
+            &chunk_request(&file_id, 0, b"12345678"),
+        )?;
+        let error = online
+            .prepare_file_write(alice, &identity, &chunk_request(&file_id, 0, b"12345678"))
+            .err()
+            .expect("the file is reserved");
+        assert!(format!("{error:#}").contains("正在处理"));
+        let outcome = online.io.write_blocking(first)?;
+        online.finish_file_write(
+            alice,
+            &identity,
+            &chunk_request(&file_id, 0, b"12345678"),
+            outcome,
+        )?;
+        let received: i64 = online.store.0.query_row(
+            "SELECT received FROM online_files WHERE id=?",
+            [&file_id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(received, 8);
+        drop(online);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_changed_after_sealing_is_not_published() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("lan-chat-seal-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root)?;
+        let mut online = setup_accounts(&root.join("chat.db"), OnlineLimits::default())?;
+        let (alice, _rx) = connect_peer(&mut online, "alice")?;
+        let identity = test_identity("alice");
+        let file_id = begin_upload(&mut online, alice, 4)?;
+        let chunk = chunk_request(&file_id, 0, b"abcd");
+        let prepared = online.prepare_file_write(alice, &identity, &chunk)?;
+        let outcome = online.io.write_blocking(prepared)?;
+        online.finish_file_write(alice, &identity, &chunk, outcome)?;
+
+        let commit = Message {
+            kind: "dm_file_commit".into(),
+            attachment_id: file_id.clone(),
+            ..Message::default()
+        };
+        let prepared = online.prepare_file_write(alice, &identity, &commit)?;
+        let outcome = online.io.write_blocking(prepared)?;
+        let path = files::file_path(&files::root(&online.store.0)?, &file_id)?;
+        fs::write(&path, b"evil")?;
+        let error = online
+            .finish_file_write(alice, &identity, &commit, outcome)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("发生变化"));
+        let published: i64 = online.store.0.query_row(
+            "SELECT COUNT(*) FROM chat_messages WHERE message_id=?",
+            [&file_id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(published, 0);
+        drop(online);
         fs::remove_dir_all(root)?;
         Ok(())
     }
