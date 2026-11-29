@@ -106,6 +106,8 @@ struct Args {
     image_budget_bytes: usize,
     #[arg(long, default_value_t = 2 * 1024 * 1024 * 1024)]
     file_budget_bytes: u64,
+    #[arg(long, default_value_t = 20000)]
+    file_max_count: usize,
     #[arg(long, default_value_t = 8 * 1024 * 1024 * 1024)]
     storage_budget_bytes: u64,
     #[arg(long, default_value_t = 1024 * 1024 * 1024)]
@@ -320,6 +322,7 @@ async fn main() -> Result<()> {
         delivered_ttl_days: args.delivered_ttl_days,
         image_budget_bytes: args.image_budget_bytes,
         file_budget_bytes: args.file_budget_bytes,
+        file_max_count: args.file_max_count,
         storage_budget_bytes: args.storage_budget_bytes,
         group_sender_budget_bytes: args.group_sender_budget_bytes,
         min_disk_free_bytes: args.min_disk_free_bytes,

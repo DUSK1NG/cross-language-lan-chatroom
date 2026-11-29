@@ -30,7 +30,6 @@ const IMAGE_FORMAT: Rejected = Rejected("图片须为 JPEG 或 PNG，宽高不�
 const UNDELIVERED_FULL: Rejected = Rejected("对方暂不可接收新的私信，请稍后再试");
 const UNDELIVERED_BYTES_FULL: Rejected = Rejected("对方待接收的消息数据已达上限，请稍后再试");
 const IMAGE_BUDGET_FULL: Rejected = Rejected("服务器图片存储空间已满，请稍后再试");
-const MAX_FILE_ROWS: i64 = 20000;
 const TTL_CLEANUP_BATCH: usize = 100;
 const FILE_CLEANUP_BATCH: usize = 200;
 
@@ -66,6 +65,13 @@ pub(super) enum InsertOutcome {
 pub(super) struct Quota {
     pub(super) limit: usize,
     pub(super) bytes: usize,
+}
+
+/// 磁盘文件的全局预算：总字节数与总行数，0 表示该字节项不限制。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FileLimits {
+    pub(super) budget_bytes: u64,
+    pub(super) max_count: usize,
 }
 
 pub(super) struct OnlineMessage<'a> {
@@ -453,7 +459,10 @@ impl Online {
                 request,
                 &mut reply,
                 self.limits.undelivered_quota(),
-                self.limits.file_budget_bytes,
+                FileLimits {
+                    budget_bytes: self.limits.file_budget_bytes,
+                    max_count: self.limits.file_max_count,
+                },
             )?;
         } else {
             let invalid_id = Rejected("无效的附件编号");
@@ -1010,7 +1019,7 @@ impl Store {
         request: &Message,
         reply: &mut Message,
         quota: Quota,
-        file_budget_bytes: u64,
+        file_limits: FileLimits,
     ) -> Result<()> {
         let name = &request.file_name;
         let size = request.logical_size;
@@ -1044,12 +1053,12 @@ impl Store {
                 now,
                 request.group_id,
                 // 0 disables the byte budget, matching `--image-budget-bytes`.
-                if file_budget_bytes == 0 {
+                if file_limits.budget_bytes == 0 {
                     i64::MAX
                 } else {
-                    file_budget_bytes.min(i64::MAX as u64) as i64
+                    file_limits.budget_bytes.min(i64::MAX as u64) as i64
                 },
-                MAX_FILE_ROWS
+                file_limits.max_count.min(i64::MAX as usize) as i64
             ],
         )?;
         ensure!(
@@ -1559,7 +1568,10 @@ mod tests {
             },
             &mut reply,
             Quota { limit: 0, bytes: 0 },
-            OnlineLimits::default().file_budget_bytes,
+            FileLimits {
+                budget_bytes: OnlineLimits::default().file_budget_bytes,
+                max_count: OnlineLimits::default().file_max_count,
+            },
         )?;
         let _ = peer;
         Ok(reply.attachment_id)
@@ -1594,7 +1606,10 @@ mod tests {
                 },
                 &mut Message::default(),
                 Quota { limit: 0, bytes },
-                budget,
+                FileLimits {
+                    budget_bytes: budget,
+                    max_count: 20000,
+                },
             )
         };
         init(10, 20, 0)?;
@@ -1924,6 +1939,7 @@ mod tests {
                 delivered_ttl_days: 0,
                 image_budget_bytes: 0,
                 file_budget_bytes: 0,
+                file_max_count: 20000,
                 storage_budget_bytes: i64::MAX as u64,
                 group_sender_budget_bytes: i64::MAX as u64,
                 min_disk_free_bytes: 0,
@@ -2150,6 +2166,7 @@ mod tests {
                 delivered_ttl_days: 30,
                 image_budget_bytes: 0,
                 file_budget_bytes: 0,
+                file_max_count: 20000,
                 storage_budget_bytes: i64::MAX as u64,
                 group_sender_budget_bytes: i64::MAX as u64,
                 min_disk_free_bytes: 0,

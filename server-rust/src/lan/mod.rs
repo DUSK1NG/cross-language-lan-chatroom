@@ -58,6 +58,14 @@ pub(crate) struct Options {
     lan_tls_handshake_timeout_secs: u64,
     #[arg(long, default_value_t = 8)]
     lan_login_frame_timeout_secs: u64,
+    #[arg(long, default_value_t = 4)]
+    lan_max_pending_uploads: usize,
+    #[arg(long, default_value_t = 1024 * 1024 * 1024)]
+    lan_max_reserved_bytes_per_user: u64,
+    #[arg(long, default_value_t = 200)]
+    lan_max_rooms: usize,
+    #[arg(long, default_value_t = 50)]
+    lan_max_rooms_per_user: usize,
 }
 
 impl Options {
@@ -74,6 +82,23 @@ impl Options {
         ensure!(
             self.lan_tls_handshake_timeout_secs >= 1 && self.lan_login_frame_timeout_secs >= 1,
             "LAN TLS 与登录帧超时须 >= 1 秒"
+        );
+        ensure!(
+            (1..=Semaphore::MAX_PERMITS).contains(&self.lan_max_pending_uploads),
+            "lan-max-pending-uploads 须在 1–{} 之间",
+            Semaphore::MAX_PERMITS
+        );
+        ensure!(
+            self.lan_max_reserved_bytes_per_user >= 1,
+            "lan-max-reserved-bytes-per-user 须 >= 1"
+        );
+        ensure!(
+            (1..=100_000).contains(&self.lan_max_rooms),
+            "lan-max-rooms 须在 1–100000 之间"
+        );
+        ensure!(
+            (1..=100_000).contains(&self.lan_max_rooms_per_user),
+            "lan-max-rooms-per-user 须在 1–100000 之间"
         );
         Ok(())
     }

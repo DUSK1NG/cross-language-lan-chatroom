@@ -224,6 +224,11 @@ impl Store {
                 "member_snapshot",
                 "ALTER TABLE mls_group_proposals ADD COLUMN member_snapshot TEXT NOT NULL DEFAULT '[]'",
             ),
+            (
+                "attachment_uploads",
+                "release_requested_at",
+                "ALTER TABLE attachment_uploads ADD COLUMN release_requested_at TEXT",
+            ),
         ] {
             let exists: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=?)",
@@ -235,6 +240,10 @@ impl Store {
             }
         }
         tx.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS idx_offline_messages_message_id ON offline_messages(message_id);")?;
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_attachment_uploads_author_release
+             ON attachment_uploads(author_code, release_requested_at);",
+        )?;
         migrate_lan_rooms(&tx)?;
         tx.commit()?;
         Ok(store)
