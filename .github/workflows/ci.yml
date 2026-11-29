@@ -117,7 +117,8 @@ jobs:
       - name: Audit the workspace lockfile
         run: cargo audit --file Cargo.lock
       - name: Audit the Android transport workspace
-        run: cargo audit --manifest-path android/transport-rust/Cargo.toml --file android/transport-rust/Cargo.lock
+        # `cargo-audit` 只有 `--file`，没有 `--manifest-path`（那是 cargo 的参数）。
+        run: cargo audit --file android/transport-rust/Cargo.lock
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           package_json_file: frontend/package.json
