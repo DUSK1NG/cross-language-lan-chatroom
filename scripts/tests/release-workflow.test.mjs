@@ -84,4 +84,43 @@ describe('release workflow edition isolation', () => {
       );
     }
   });
+
+  it('serialises release runs for the same tag instead of cancelling them', () => {
+    assert.match(workflow, /concurrency:\s*\n\s+group: release-\$\{\{ github\.ref \}\}/);
+    assert.match(workflow, /cancel-in-progress: false/);
+  });
+
+  it('generates checksums without any signing key', () => {
+    const checksums = job('checksums');
+    assert.ok(!checksums.includes('UPDATER_PRIVATE_KEY'), 'the checksums job must not hold a key');
+    assert.match(checksums, /sha256sum/);
+  });
+
+  it('signs the checksum manifest in one job per edition', () => {
+    const lan = job('sign-sums-lan');
+    const online = job('sign-sums-online');
+    assert.match(lan, /environment: release-lan/);
+    assert.match(online, /environment: release-online/);
+    // Each job may only see its own edition's key path.
+    assert.match(lan, /RELEASE_LAN_PRIVATE_KEY_PATH/);
+    assert.ok(!lan.includes('RELEASE_ONLINE_PRIVATE_KEY_PATH'), 'lan job must not name the online key');
+    assert.match(online, /RELEASE_ONLINE_PRIVATE_KEY_PATH/);
+    assert.ok(!online.includes('RELEASE_LAN_PRIVATE_KEY_PATH'), 'online job must not name the lan key');
+  });
+
+  it('makes the draft wait for both checksum signatures', () => {
+    assert.match(
+      job('draft'),
+      /needs: \[validate, desktop, android, checksums, sign-sums-lan, sign-sums-online\]/
+    );
+  });
+
+  it('verifies assets before creating the draft', () => {
+    const draft = job('draft');
+    const verify = draft.indexOf('verify-release-assets.mjs');
+    const create = draft.indexOf('create-release.mjs');
+    assert.ok(verify !== -1, 'the draft job must run the asset verifier');
+    assert.ok(create !== -1, 'the draft job must create the release through the script');
+    assert.ok(verify < create, 'verification must run before the release is created');
+  });
 });

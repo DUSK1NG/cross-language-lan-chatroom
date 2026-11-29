@@ -13,6 +13,12 @@ on:
 permissions:
   contents: read
 
+# A release must never run twice for the same tag: the second run would race the first over the
+# draft's assets. Queue instead of cancelling, so a re-run still happens after the first finishes.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
@@ -82,16 +88,23 @@ jobs:
         if: matrix.edition == 'lan'
         run: node scripts/p10-tls-acceptance.mjs out/desktop/lan-chat-server.exe
       - run: ./scripts/package-installer.ps1 -Edition $env:EDITION -Version $env:RELEASE_VERSION
-      - name: Sign installer and create edition manifest
+      - name: Sign installer, zip and create edition manifest
         env:
           # Generic names: the Environment for this matrix leg decides which key material arrives,
           # so the workflow never names a specific edition's key.
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.UPDATER_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.UPDATER_PRIVATE_KEY_PASSWORD }}
+          RELEASE_LAN_PRIVATE_KEY_PATH: ${{ secrets.UPDATER_PRIVATE_KEY_PATH }}
+          RELEASE_ONLINE_PRIVATE_KEY_PATH: ${{ secrets.UPDATER_PRIVATE_KEY_PATH }}
         run: |
           if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) { throw 'Update private key is missing' }
           $installer = if ($env:EDITION -eq 'online') { 'LANChat-Online-Setup-x64.exe' } else { 'LANChat-Setup-x64.exe' }
-          npm exec --yes --package '@tauri-apps/cli@2.12.6' -- tauri signer sign --app-version $env:RELEASE_VERSION "release/$installer"
+          $zip = if ($env:EDITION -eq 'online') { 'LANChat-Online-Windows-x64.zip' } else { 'LANChat-Desktop-Windows-x64.zip' }
+          # Both the installer and the portable zip are signed, so a user downloading either form
+          # gets a verifiable asset.
+          node tools/release-signing/sign.mjs --file "release/$installer" --version $env:RELEASE_VERSION --edition $env:EDITION
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node tools/release-signing/sign.mjs --file "release/$zip" --version $env:RELEASE_VERSION --edition $env:EDITION
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           node scripts/make-updater-manifest.mjs $env:RELEASE_TAG release "docs/release-notes/v$env:RELEASE_VERSION.md" $env:EDITION
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -152,8 +165,98 @@ jobs:
           path: release/LANChat-Android-arm64.apk
           if-no-files-found: error
 
-  draft:
+  checksums:
     needs: [validate, desktop, android]
+    runs-on: ubuntu-latest
+    # No secrets here: this job only hashes what the signing jobs produced.
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: release
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        run: |
+          cd release
+          # Fixed order so both sign-sums jobs sign byte-identical input.
+          sha256sum \
+            LANChat-Desktop-Windows-x64.zip \
+            LANChat-Online-Windows-x64.zip \
+            LANChat-Setup-x64.exe \
+            LANChat-Online-Setup-x64.exe \
+            LANChat-Setup-x64.exe.sig \
+            LANChat-Online-Setup-x64.exe.sig \
+            latest-lan.json \
+            latest-online.json \
+            LANChat-Android-arm64.apk > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: checksums
+          path: release/SHA256SUMS
+          if-no-files-found: error
+
+  sign-sums-lan:
+    needs: [validate, checksums]
+    runs-on: ubuntu-latest
+    environment: release-lan
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          package_json_file: tools/release-signing/package.json
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: checksums
+          path: release
+      - run: pnpm --dir tools/release-signing install --frozen-lockfile
+      - name: Sign the checksum manifest
+        env:
+          RELEASE_LAN_PRIVATE_KEY_PATH: ${{ secrets.UPDATER_PRIVATE_KEY_PATH }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.UPDATER_PRIVATE_KEY_PASSWORD }}
+        run: |
+          node tools/release-signing/sign.mjs --file release/SHA256SUMS --version "${{ needs.validate.outputs.version }}" --edition lan
+          mv release/SHA256SUMS.sig "release/SHA256SUMS.lan.sig"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: sums-lan
+          path: release/SHA256SUMS.lan.sig
+          if-no-files-found: error
+
+  sign-sums-online:
+    needs: [validate, checksums]
+    runs-on: ubuntu-latest
+    environment: release-online
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          package_json_file: tools/release-signing/package.json
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: checksums
+          path: release
+      - run: pnpm --dir tools/release-signing install --frozen-lockfile
+      - name: Sign the checksum manifest
+        env:
+          RELEASE_ONLINE_PRIVATE_KEY_PATH: ${{ secrets.UPDATER_PRIVATE_KEY_PATH }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.UPDATER_PRIVATE_KEY_PASSWORD }}
+        run: |
+          node tools/release-signing/sign.mjs --file release/SHA256SUMS --version "${{ needs.validate.outputs.version }}" --edition online
+          mv release/SHA256SUMS.sig "release/SHA256SUMS.online.sig"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: sums-online
+          path: release/SHA256SUMS.online.sig
+          if-no-files-found: error
+
+  draft:
+    needs: [validate, desktop, android, checksums, sign-sums-lan, sign-sums-online]
     runs-on: windows-latest
     # Publishing never needs a signing key; a dedicated Environment keeps that true.
     environment: release-publish
@@ -169,24 +272,25 @@ jobs:
         with:
           path: release
           merge-multiple: true
+      - name: Verify every asset against its edition public key
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Fail closed: never publish an asset whose signature does not verify.
+          cargo build --locked -p lan-chat-release-verify
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $verifier = if ($env:OS -eq 'Windows_NT') { 'target\debug\lan-chat-release-verify.exe' } else { 'target/debug/lan-chat-release-verify' }
+
+          $env:LANCHAT_UPDATE_PUBLIC_KEY = $env:LANCHAT_UPDATER_PUBLIC_KEY
+          node scripts/verify-release-assets.mjs --release-dir release --edition lan --verifier $verifier
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+          $env:LANCHAT_UPDATE_PUBLIC_KEY = $env:LANCHAT_ONLINE_UPDATER_PUBLIC_KEY
+          node scripts/verify-release-assets.mjs --release-dir release --edition online --verifier $verifier
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Create draft with signed assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $candidate = $env:RELEASE_TAG -cmatch '-rc\.'
-          $suffix = if ($candidate) { '-rc' } else { '' }
-          $files = @('LANChat-Desktop-Windows-x64.zip', 'LANChat-Online-Windows-x64.zip', 'LANChat-Setup-x64.exe', 'LANChat-Online-Setup-x64.exe', 'LANChat-Setup-x64.exe.sig', 'LANChat-Online-Setup-x64.exe.sig', "latest-lan$suffix.json", "latest-online$suffix.json", 'LANChat-Android-arm64.apk')
-          Push-Location release
-          try {
-            $sums = foreach ($file in $files) {
-              $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
-              "$hash  $file"
-            }
-            $sums | Set-Content -LiteralPath SHA256SUMS -Encoding ascii
-            $releaseArgs = @($env:RELEASE_TAG) + $files + @('SHA256SUMS', '--draft', '--verify-tag', '--title', "LAN Chat $env:RELEASE_TAG", '--notes-file', "../docs/release-notes/v$env:RELEASE_VERSION.md")
-            if ($candidate) { $releaseArgs += @('--prerelease', '--latest=false') }
-            gh release create @releaseArgs
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          } finally {
-            Pop-Location
-          }
+          node scripts/create-release.mjs --tag $env:RELEASE_TAG --release-dir release --notes "docs/release-notes/v$env:RELEASE_VERSION.md"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }

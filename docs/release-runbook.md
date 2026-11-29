@@ -68,6 +68,20 @@ cargo run --locked -p lan-chat-release-verify -- verify `
 
 验签同时检查三件事：minisign 签名与文件内容一致（只接受 Ed25519）、签名绑定的版本号等于 `--expected-version`、签名绑定的文件名等于资产名。因此改名的资产，或把旧版本的签名挪到新版本上，都会失败。
 
+### 资产清单与幂等发布
+
+发布工作流先由无密钥的 `checksums` 作业按固定顺序生成 `SHA256SUMS`，再由 `sign-sums-lan` 与 `sign-sums-online` 两个短作业分别用各自 Environment 的通用私钥给同一份清单签名，产出 `SHA256SUMS.lan.sig` 与 `SHA256SUMS.online.sig`。`draft` 作业等两边都完成才继续。
+
+草稿创建前 `scripts/verify-release-assets.mjs` 会逐个资产验签、重算清单并核对 updater manifest 的版本、URL 与大小；任一项不符即失败，不会发布未签名的资产。
+
+`scripts/create-release.mjs` 让重跑安全：
+
+- 没有 Release：`gh release create --draft --verify-tag`。
+- 草稿存在且资产一致：复用，不重复创建。
+- 草稿资产不一致，或 Release 已公开：非零退出，绝不覆盖。
+
+工作流用 `concurrency: release-${{ github.ref }}` 且 `cancel-in-progress: false`，同一 tag 的两次运行会排队而不是互相覆盖。
+
 首次启用签名更新时，用安装器覆盖现有安装。之后在设置的「关于」主动检查、下载并确认安装。安装包校验 HTTPS、包大小、发布签名和签名中的版本。便携版从对应发布页下载 ZIP 后解压运行。更新异常时撤回发布清单并按配套的数据备份恢复合适版本。
 
 ## 2. 确认 CI 绿灯

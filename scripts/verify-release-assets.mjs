@@ -1,0 +1,167 @@
+#!/usr/bin/env node
+// Verifies every published release asset before a draft is created.
+//
+// A release is only trustworthy if the thing users download is the thing that was signed. This
+// script therefore re-derives everything from the files on disk: it verifies each asset's
+// minisign signature with the Rust verifier (the Tauri CLI has no `verify`), recomputes
+// SHA256SUMS, and cross-checks the updater manifest's version, URL and size against the assets.
+import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { basename, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const EDITIONS = ['lan', 'online'];
+const DESKTOP = {
+  lan: { installer: 'LANChat-Setup-x64.exe', zip: 'LANChat-Desktop-Windows-x64.zip' },
+  online: { installer: 'LANChat-Online-Setup-x64.exe', zip: 'LANChat-Online-Windows-x64.zip' }
+};
+
+export function parseArgs(argv) {
+  const known = new Set(['release-dir', 'edition', 'verifier']);
+  const options = {};
+  for (let index = 0; index < argv.length; index += 1) {
+    const flag = argv[index];
+    if (!flag.startsWith('--')) throw new Error(`unexpected argument: ${flag}`);
+    const name = flag.slice(2);
+    if (!known.has(name)) throw new Error(`unexpected argument: ${flag}`);
+    const value = argv[index + 1];
+    if (value === undefined) throw new Error(`${flag} needs a value`);
+    options[name] = value;
+    index += 1;
+  }
+  if (!options['release-dir']) throw new Error('--release-dir is required');
+  const edition = options.edition ?? 'lan';
+  if (!EDITIONS.includes(edition)) throw new Error(`--edition must be one of ${EDITIONS.join(', ')}`);
+  if (!options.verifier) throw new Error('--verifier is required (path to lan-chat-release-verify)');
+  return { releaseDir: resolve(options['release-dir']), edition, verifier: options.verifier };
+}
+
+/** `sha256sum`-compatible line: "<hex>  <name>". */
+export function sumsLine(directory, name) {
+  const digest = createHash('sha256')
+    .update(readFileSync(join(directory, name)))
+    .digest('hex');
+  return `${digest}  ${name}`;
+}
+
+export function buildSums(directory, names) {
+  return [...names]
+    .sort((left, right) => left.localeCompare(right, 'en'))
+    .map((name) => sumsLine(directory, name))
+    .join('\n')
+    .concat('\n');
+}
+
+/** Parses SHA256SUMS into a name -> digest map, rejecting malformed lines. */
+export function parseSums(text) {
+  const entries = new Map();
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue;
+    const match = /^([0-9a-f]{64}) {2}(.+)$/.exec(line);
+    if (!match) throw new Error(`SHA256SUMS 行格式无效: ${line}`);
+    const [, digest, name] = match;
+    if (entries.has(name)) throw new Error(`SHA256SUMS 重复条目: ${name}`);
+    entries.set(name, digest);
+  }
+  if (entries.size === 0) throw new Error('SHA256SUMS 为空');
+  return entries;
+}
+
+function verifySignature({ verifier, publicKey, signature, file, version, name }) {
+  execFileSync(
+    verifier,
+    ['verify', '--public-key', publicKey, '--signature', signature, '--file', file,
+      '--expected-version', version, '--asset-name', name],
+    { stdio: ['ignore', 'pipe', 'pipe'] }
+  );
+}
+
+export function verifyReleaseAssets({ releaseDir, edition, verifier, publicKey, version }) {
+  if (!existsSync(releaseDir)) throw new Error(`发布目录不存在: ${releaseDir}`);
+  const present = new Set(readdirSync(releaseDir));
+
+  const required = [DESKTOP[edition].installer, DESKTOP[edition].zip];
+  // Linux server and Android APK ship in every edition's release.
+  for (const name of ['lan-chat-server-x86_64-unknown-linux-gnu', 'LANChat-Android-arm64.apk']) {
+    if (present.has(name)) required.push(name);
+  }
+
+  for (const name of required) {
+    if (!present.has(name)) throw new Error(`缺少资产: ${name}`);
+    if (statSync(join(releaseDir, name)).size <= 0) throw new Error(`资产为空: ${name}`);
+    const signature = join(releaseDir, `${name}.sig`);
+    if (!present.has(`${name}.sig`)) throw new Error(`资产未签名: ${name}`);
+    verifySignature({
+      verifier,
+      publicKey,
+      signature,
+      file: join(releaseDir, name),
+      version,
+      name
+    });
+  }
+
+  // The sums file must describe exactly the signed assets, and nothing else.
+  const sumsName = 'SHA256SUMS';
+  if (!present.has(sumsName)) throw new Error('缺少 SHA256SUMS');
+  const expected = buildSums(releaseDir, required);
+  const actual = readFileSync(join(releaseDir, sumsName), 'utf8');
+  if (actual !== expected) {
+    throw new Error('SHA256SUMS 与资产不一致（文件被改动或清单是旧的）');
+  }
+  const sumsSignature = join(releaseDir, `${sumsName}.${edition}.sig`);
+  if (!present.has(basename(sumsSignature))) {
+    throw new Error(`SHA256SUMS 未按 ${edition} 版别签名`);
+  }
+  verifySignature({
+    verifier,
+    publicKey,
+    signature: sumsSignature,
+    file: join(releaseDir, sumsName),
+    version,
+    name: sumsName
+  });
+
+  // The updater manifest is what clients read; its version, URL and size must match the assets.
+  const manifestName = `latest-${edition}.json`;
+  if (!present.has(manifestName)) throw new Error(`缺少 ${manifestName}`);
+  const manifest = JSON.parse(readFileSync(join(releaseDir, manifestName), 'utf8'));
+  if (manifest.version !== version) {
+    throw new Error(`manifest 版本 ${manifest.version} 与期望 ${version} 不一致`);
+  }
+  const platform = manifest.platforms?.[`windows-x86_64-${edition}`];
+  if (!platform) throw new Error(`manifest 缺少 windows-x86_64-${edition} 平台`);
+  const installer = DESKTOP[edition].installer;
+  if (!platform.url.endsWith(`/${installer}`)) {
+    throw new Error(`manifest url 指向 ${platform.url}，期望资产 ${installer}`);
+  }
+  const size = statSync(join(releaseDir, installer)).size;
+  if (platform.size !== size) {
+    throw new Error(`manifest size ${platform.size} 与安装器实际大小 ${size} 不一致`);
+  }
+  const signature = readFileSync(join(releaseDir, `${installer}.sig`), 'utf8').trim();
+  if (platform.signature !== signature) {
+    throw new Error('manifest 中的签名与安装器签名文件不一致');
+  }
+  return { assets: required, sums: parseSums(actual) };
+}
+
+export function main(argv = process.argv.slice(2), env = process.env) {
+  const options = parseArgs(argv);
+  const publicKey = env.LANCHAT_UPDATE_PUBLIC_KEY;
+  if (!publicKey) throw new Error('LANCHAT_UPDATE_PUBLIC_KEY is not set');
+  const version = env.RELEASE_VERSION;
+  if (!version) throw new Error('RELEASE_VERSION is not set');
+  const result = verifyReleaseAssets({ ...options, publicKey, version });
+  process.stdout.write(`验签通过：${result.assets.length} 个资产（${options.edition}）\n`);
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    main();
+  } catch (error) {
+    process.stderr.write(`资产验签失败: ${error.message}\n`);
+    process.exit(1);
+  }
+}
