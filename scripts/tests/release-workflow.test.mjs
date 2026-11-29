@@ -123,4 +123,19 @@ describe('release workflow edition isolation', () => {
     assert.ok(create !== -1, 'the draft job must create the release through the script');
     assert.ok(verify < create, 'verification must run before the release is created');
   });
+
+  it('pins the Android certificate instead of trusting the APK signature alone', () => {
+    const android = job('android');
+    assert.match(android, /LANCHAT_ANDROID_CERT_SHA256/);
+    assert.match(android, /verify-android-certificate\.sh/);
+    assert.match(android, /test -n "\$LANCHAT_ANDROID_CERT_SHA256"/);
+  });
+
+  it('builds the Linux server once as a release artifact', () => {
+    const linux = job('linux-server');
+    assert.match(linux, /cargo build --locked --release -p lan-chat-server/);
+    assert.match(linux, /lan-chat-server-linux-x86_64/);
+    assert.match(job('checksums'), /lan-chat-server-linux-x86_64/);
+    assert.match(job('checksums'), /linux-server/);
+  });
 });

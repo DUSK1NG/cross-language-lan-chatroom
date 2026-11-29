@@ -88,7 +88,7 @@ jobs:
         if: matrix.edition == 'lan'
         run: node scripts/p10-tls-acceptance.mjs out/desktop/lan-chat-server.exe
       - run: ./scripts/package-installer.ps1 -Edition $env:EDITION -Version $env:RELEASE_VERSION
-      - name: Sign installer, zip and create edition manifest
+      - name: Sign installer, zip, Linux server and create edition manifest
         env:
           # Generic names: the Environment for this matrix leg decides which key material arrives,
           # so the workflow never names a specific edition's key.
@@ -106,6 +106,10 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           node tools/release-signing/sign.mjs --file "release/$zip" --version $env:RELEASE_VERSION --edition $env:EDITION
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (Test-Path "release/lan-chat-server-linux-x86_64") {
+            node tools/release-signing/sign.mjs --file "release/lan-chat-server-linux-x86_64" --version $env:RELEASE_VERSION --edition $env:EDITION
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
           node scripts/make-updater-manifest.mjs $env:RELEASE_TAG release "docs/release-notes/v$env:RELEASE_VERSION.md" $env:EDITION
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -148,25 +152,56 @@ jobs:
           LANCHAT_ANDROID_STORE_PASSWORD: ${{ secrets.LANCHAT_ANDROID_STORE_PASSWORD }}
           LANCHAT_ANDROID_KEY_PASSWORD: ${{ secrets.LANCHAT_ANDROID_KEY_PASSWORD }}
           LANCHAT_ANDROID_GOOGLE_SERVICES_JSON: ${{ secrets.LANCHAT_ANDROID_GOOGLE_SERVICES_JSON }}
+          # Pinned certificate: an APK signed by a different key must fail here, not ship.
+          LANCHAT_ANDROID_CERT_SHA256: ${{ secrets.LANCHAT_ANDROID_CERT_SHA256 }}
         run: |
           test -n "$LANCHAT_ANDROID_KEYSTORE_BASE64"
           test -n "$LANCHAT_ANDROID_GOOGLE_SERVICES_JSON"
+          test -n "$LANCHAT_ANDROID_CERT_SHA256"
           export LANCHAT_ANDROID_KEYSTORE="$RUNNER_TEMP/android-release.jks"
           trap 'rm -f "$LANCHAT_ANDROID_KEYSTORE" android/app/google-services.json' EXIT
           printf '%s' "$LANCHAT_ANDROID_KEYSTORE_BASE64" | base64 --decode > "$LANCHAT_ANDROID_KEYSTORE"
           printf '%s' "$LANCHAT_ANDROID_GOOGLE_SERVICES_JSON" > android/app/google-services.json
           gradle -p android --no-daemon :app:assembleRelease
-          "$ANDROID_HOME/build-tools/35.0.1/apksigner" verify android/app/build/outputs/apk/release/app-release.apk
+          apk=android/app/build/outputs/apk/release/app-release.apk
+          # `apksigner verify` alone only proves the signature is self-consistent; the pinned
+          # digest is what proves it is *our* certificate.
+          bash scripts/verify-android-certificate.sh \
+            "$apk" "$LANCHAT_ANDROID_CERT_SHA256" \
+            "$ANDROID_HOME/build-tools/37.0.0/apksigner"
           mkdir -p release
-          cp android/app/build/outputs/apk/release/app-release.apk release/LANChat-Android-arm64.apk
+          cp "$apk" release/LANChat-Android-arm64.apk
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: android-release
           path: release/LANChat-Android-arm64.apk
           if-no-files-found: error
 
+  linux-server:
+    name: Linux server artifact
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build the server once, publish the binary
+        run: |
+          # Deployments consume this artifact; nothing compiles on the production host.
+          cargo build --locked --release -p lan-chat-server
+          mkdir -p release
+          cp target/release/lan-chat-server release/lan-chat-server-linux-x86_64
+          chmod +x release/lan-chat-server-linux-x86_64
+          sha256sum release/lan-chat-server-linux-x86_64
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: linux-server
+          path: release/lan-chat-server-linux-x86_64
+          if-no-files-found: error
+
   checksums:
-    needs: [validate, desktop, android]
+    needs: [validate, desktop, android, linux-server]
     runs-on: ubuntu-latest
     # No secrets here: this job only hashes what the signing jobs produced.
     steps:
@@ -187,7 +222,8 @@ jobs:
             LANChat-Online-Setup-x64.exe.sig \
             latest-lan.json \
             latest-online.json \
-            LANChat-Android-arm64.apk > SHA256SUMS
+            LANChat-Android-arm64.apk \
+            lan-chat-server-linux-x86_64 > SHA256SUMS
           cat SHA256SUMS
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
