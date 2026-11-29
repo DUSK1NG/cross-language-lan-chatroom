@@ -169,7 +169,7 @@ pub struct State {
     pub logging: bool,
     pub performance: String,
     pub scan: Option<Uuid>,
-    pub discovered: BTreeMap<String, Discovered>,
+    pub discovered: crate::discovery::DiscoveryState,
 }
 
 impl State {
@@ -207,8 +207,14 @@ impl State {
             logging: false,
             performance: "Automatic".into(),
             scan: None,
-            discovered: BTreeMap::new(),
+            discovered: crate::discovery::DiscoveryState::default(),
         }
+    }
+
+    /// 指定信任证书目录；发现得到的房主证书就写在这里。
+    pub fn with_trusted_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.discovered = self.discovered.with_trusted_dir(dir);
+        self
     }
 
     pub fn select(&mut self, conversation: Conversation) -> Message {
@@ -223,10 +229,14 @@ impl State {
         request
     }
 
-    /// 合并一页频道目录。`rooms_offset == 0` 表示这是第一页，整体替换；
-    /// 后续页按房间名去重追加，绝不丢弃已加载的频道，也不会因为一次失败清空列表。
-    pub fn apply_room_page(&mut self, page: Vec<RoomInfo>, has_more: bool) {
-        if self.rooms_offset == 0 {
+    /// 合并一页频道目录。用**响应回显的** `rooms_offset` 判断：0 表示这是第一页
+    /// （服务端主动推送的刷新也走这里），整体替换；否则按房间名去重追加。
+    ///
+    /// 不能用客户端自己的 `self.rooms_offset` 判断：首页加载后它恒大于 0，
+    /// 那样「刷新列表」和服务端推送的 `can_manage` / `password_required` 变更
+    /// 都会被去重丢弃，频道删除也不会反映到 UI。
+    pub fn apply_room_page(&mut self, page: Vec<RoomInfo>, has_more: bool, offset: i64) {
+        if offset <= 0 {
             self.rooms = page;
         } else {
             for room in page {
@@ -565,7 +575,7 @@ mod tests {
         state.rooms = vec![room("a"), room("b")];
         state.rooms_offset = 2;
         state.rooms_has_more = true;
-        state.apply_room_page(vec![room("c"), room("d")], false);
+        state.apply_room_page(vec![room("c"), room("d")], false, 2);
         assert_eq!(names(&state), vec!["a", "b", "c", "d"]);
         assert_eq!(state.rooms_offset, 4);
         assert!(!state.rooms_has_more);
@@ -577,16 +587,29 @@ mod tests {
         state.rooms = vec![room("stale")];
         state.rooms_offset = 0;
         state.rooms_loading = true;
-        state.apply_room_page(vec![room("a"), room("b")], true);
+        state.apply_room_page(vec![room("a"), room("b")], true, 0);
         assert_eq!(names(&state), vec!["a", "b"]);
         assert_eq!(state.rooms_offset, 2);
         assert!(state.rooms_has_more);
         assert!(!state.rooms_loading);
 
         // 第二页里重复的房间名不会覆盖已加载的条目，也不会让 offset 虚增。
-        state.apply_room_page(vec![room("b"), room("c")], false);
+        state.apply_room_page(vec![room("b"), room("c")], false, 2);
         assert_eq!(names(&state), vec!["a", "b", "c"]);
         assert_eq!(state.rooms_offset, 3);
         assert!(!state.rooms_has_more);
+    }
+
+    /// 首页加载完成后，服务端主动推送的 offset=0 刷新必须整体替换，否则
+    /// `can_manage`、`password_required` 的变更和被删除的频道永远到不了 UI。
+    #[test]
+    fn a_refresh_after_the_first_page_still_replaces_the_directory() {
+        let mut state = State::new(Edition::Lan, ConnectionForm::default());
+        state.apply_room_page(vec![room("a"), room("b")], false, 0);
+        assert_eq!(state.rooms_offset, 2);
+
+        state.apply_room_page(vec![room("b")], false, 0);
+        assert_eq!(names(&state), vec!["b"]);
+        assert_eq!(state.rooms_offset, 1);
     }
 }

@@ -1,6 +1,7 @@
 package dev.dusk1ng.lanchat;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
@@ -11,6 +12,7 @@ import android.content.Intent;
 
 import androidx.test.core.app.ApplicationProvider;
 
+import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.Robolectric;
@@ -32,6 +34,11 @@ public class NotificationRouteActivityTest {
                 .edit().putString(MessagePushService.ACCOUNT, account).commit();
     }
 
+    @Before
+    public void clearPendingRoute() {
+        NotificationRouteActivity.reset();
+    }
+
     @Test
     public void externalExplicitDeepLinkDoesNotClearUnread() {
         Context context = ApplicationProvider.getApplicationContext();
@@ -39,13 +46,33 @@ public class NotificationRouteActivityTest {
         MessagePushService.markUnread(context, "alice", "bob", "m1");
 
         // An external app can still launch the exported MainActivity, but a lanchat:// URI in the
-        // data slot is no longer a route: MainActivity only reads internal extras.
+        // data slot is no longer a route.
         Intent external = new Intent(context, MainActivity.class)
                 .setData(android.net.Uri.parse("lanchat://dm/alice/bob"));
         MainActivity activity = Robolectric.buildActivity(MainActivity.class).setup().get();
         activity.onNewIntent(external);
 
-        assertTrue(MessagePushService.unreadCount(context, "alice", "bob") == 1);
+        assertEquals(1, MessagePushService.unreadCount(context, "alice", "bob"));
+    }
+
+    /**
+     * The regression this guards: a route must not travel in Intent extras, because MainActivity is
+     * exported and any installed app could forge them. Extras on an external start are ignored.
+     */
+    @Test
+    public void forgedExtrasOnTheExportedActivityAreIgnored() {
+        Context context = ApplicationProvider.getApplicationContext();
+        registerAccount(context, "alice");
+        MessagePushService.markUnread(context, "alice", "bob", "m1");
+
+        Intent forged = route("alice", "bob", false)
+                .setClass(context, MainActivity.class);
+        MainActivity activity = Robolectric.buildActivity(MainActivity.class).setup().get();
+        activity.onNewIntent(forged);
+
+        assertNull("MainActivity must not read routes from an Intent",
+                NotificationRouteActivity.take());
+        assertEquals(1, MessagePushService.unreadCount(context, "alice", "bob"));
     }
 
     @Test
@@ -54,11 +81,11 @@ public class NotificationRouteActivityTest {
         registerAccount(context, "alice");
         Activity host = Robolectric.buildActivity(NotificationRouteActivity.class).setup().get();
 
-        Intent target = NotificationRouteActivity.route(host, route("alice", "bob", false));
+        MainActivity.Route target = NotificationRouteActivity.route(host, route("alice", "bob", false));
         assertNotNull(target);
-        assertEquals(MainActivity.class.getName(), target.getComponent().getClassName());
-        assertEquals("alice", target.getStringExtra(MainActivity.EXTRA_ROUTE_RECIPIENT));
-        assertEquals("bob", target.getStringExtra(MainActivity.EXTRA_ROUTE_CONVERSATION));
+        assertEquals("alice", target.recipient);
+        assertEquals("bob", target.conversation);
+        assertFalse(target.group);
     }
 
     @Test
@@ -80,8 +107,28 @@ public class NotificationRouteActivityTest {
         Activity host = Robolectric.buildActivity(NotificationRouteActivity.class).setup().get();
 
         String group = "6f1c2a83-9b44-4d61-8f2e-1d3c5b7a9e02";
-        Intent target = NotificationRouteActivity.route(host, route("alice", group, true));
+        MainActivity.Route target = NotificationRouteActivity.route(host, route("alice", group, true));
         assertNotNull(target);
-        assertTrue(target.getBooleanExtra(MainActivity.EXTRA_ROUTE_GROUP, false));
+        assertTrue(target.group);
+        assertEquals(group, target.conversation);
+    }
+
+    /** Taking the pending route clears it, so a rotation cannot replay the navigation. */
+    @Test
+    public void aRouteIsConsumedExactlyOnce() {
+        NotificationRouteActivity.dispatch(new MainActivity.Route("alice", "bob", false));
+
+        assertNotNull(NotificationRouteActivity.take());
+        assertNull(NotificationRouteActivity.take());
+    }
+
+    /** The notification tag must be per-conversation, otherwise every chat shares one slot. */
+    @Test
+    public void everyConversationGetsItsOwnNotificationTag() {
+        String direct = NotificationRouteActivity.tag("alice", "bob", false);
+        String other = NotificationRouteActivity.tag("alice", "carol", false);
+
+        assertFalse(direct.equals(other));
+        assertTrue(direct.contains("bob"));
     }
 }

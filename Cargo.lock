@@ -2740,6 +2740,7 @@ dependencies = [
  "lan-chat-transport",
  "mls-rs",
  "mls-rs-crypto-rustcrypto",
+ "rcgen",
  "ring",
  "rustls-pemfile",
  "serde",

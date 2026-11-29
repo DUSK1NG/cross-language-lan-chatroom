@@ -74,7 +74,9 @@ public final class MessagePushService extends FirebaseMessagingService {
 
     static void clearGroup(Context context, String recipient, String group) {
         markRead(context, recipient, group);
-        context.getSystemService(NotificationManager.class).cancel(route(recipient, group, true).toString(), 1);
+        // Must match the tag `show` used, or the notification survives opening the group.
+        context.getSystemService(NotificationManager.class)
+                .cancel(NotificationRouteActivity.tag(recipient, group, true), 1);
     }
 
     private static String unreadKey(String recipient, String sender) {
@@ -111,8 +113,8 @@ public final class MessagePushService extends FirebaseMessagingService {
                 .putExtra(MainActivity.EXTRA_ROUTE_GROUP, group);
         // One PendingIntent per conversation, so tapping two different notifications opens the
         // right chat; the previous shared request code collapsed them into one.
-        PendingIntent action = PendingIntent.getActivity(context,
-                route(recipient, conversation, group).toString().hashCode(), open,
+        String tag = route(recipient, conversation, group).toString();
+        PendingIntent action = PendingIntent.getActivity(context, tag.hashCode(), open,
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         Notification notification = new Notification.Builder(context, channel)
                 .setSmallIcon(android.R.drawable.ic_dialog_email)
@@ -123,6 +125,9 @@ public final class MessagePushService extends FirebaseMessagingService {
                 .setContentIntent(action)
                 .setAutoCancel(true)
                 .build();
-        manager.notify(open.getDataString(), 1, notification);
+        // The tag must be the route URI: an Intent without a data URI has a null tag, which
+        // collapses every conversation into one notification slot and makes `clearGroup`'s
+        // `cancel(route(...))` miss.
+        manager.notify(tag, 1, notification);
     }
 }

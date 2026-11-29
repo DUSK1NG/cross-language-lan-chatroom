@@ -282,6 +282,23 @@ public final class MainActivity extends Activity {
     static final String EXTRA_ROUTE_RECIPIENT = "dev.dusk1ng.lanchat.route.recipient";
     static final String EXTRA_ROUTE_CONVERSATION = "dev.dusk1ng.lanchat.route.conversation";
     static final String EXTRA_ROUTE_GROUP = "dev.dusk1ng.lanchat.route.group";
+
+    /**
+     * A validated notification route. It is handed over in-process by
+     * {@link NotificationRouteActivity} instead of through Intent extras, because this activity is
+     * exported and any extra it reads could also be forged by an installed app.
+     */
+    static final class Route {
+        final String recipient;
+        final String conversation;
+        final boolean group;
+
+        Route(String recipient, String conversation, boolean group) {
+            this.recipient = recipient;
+            this.conversation = conversation;
+            this.group = group;
+        }
+    }
     private String pendingImagePeer;
     private boolean pendingImageGroup;
     private Uri pendingImageUri;
@@ -701,40 +718,37 @@ public final class MainActivity extends Activity {
     }
 
     /** Clears unread state for the conversation a notification tap referred to. */
-    private void handleInternalNotificationRoute(Intent intent) {
-        String recipient = intent.getStringExtra(EXTRA_ROUTE_RECIPIENT);
-        String conversation = intent.getStringExtra(EXTRA_ROUTE_CONVERSATION);
-        if (recipient == null || conversation == null || conversation.isEmpty()) return;
+    private void handleInternalNotificationRoute(Route route) {
+        if (route == null) return;
         // Only the signed-in account can navigate: a stale notification from a previous login
         // must not move the current session around.
-        if (ownCode == null || !ownCode.equalsIgnoreCase(recipient)) return;
-        if (!intent.getBooleanExtra(EXTRA_ROUTE_GROUP, false)) {
-            if (!MessagePushService.validUserCode(conversation)) return;
-            Contact contact = contacts.get(key(conversation));
+        if (ownCode == null || !ownCode.equalsIgnoreCase(route.recipient)) return;
+        if (!route.group) {
+            if (!MessagePushService.validUserCode(route.conversation)) return;
+            Contact contact = contacts.get(key(route.conversation));
             if (contact != null) openChat(contact);
-            else send("dm_lookup", "target_user_code", conversation, "command_id", UUID.randomUUID().toString());
+            else send("dm_lookup", "target_user_code", route.conversation, "command_id", UUID.randomUUID().toString());
             return;
         }
-        if (!MessagePushService.validGroupId(conversation)) return;
-        MessagePushService.clearGroup(this, ownCode, conversation);
+        if (!MessagePushService.validGroupId(route.conversation)) return;
+        MessagePushService.clearGroup(this, ownCode, route.conversation);
         if (groupsAvailable) {
             socialRequest("group_detail", response -> {
                 Group group = readGroup(response.getJSONArray("groups").getJSONObject(0));
-                groupDirectory.put(key(conversation), group);
+                groupDirectory.put(key(route.conversation), group);
                 openChat(group.contact());
-            }, "group_id", conversation);
+            }, "group_id", route.conversation);
         }
     }
 
+    /**
+     * Consumes the route handed over in-process by {@link NotificationRouteActivity}. Taking it
+     * clears it, so a rotation or a later resume cannot replay the navigation.
+     */
     private void openNotificationChat() {
         if (connection == null) return;
-        handleInternalNotificationRoute(getIntent());
-        // Once consumed the intent is cleared so a rotation or a later resume does not replay it.
-        getIntent().removeExtra(EXTRA_ROUTE_RECIPIENT);
-        getIntent().removeExtra(EXTRA_ROUTE_CONVERSATION);
-        getIntent().removeExtra(EXTRA_ROUTE_GROUP);
+        handleInternalNotificationRoute(NotificationRouteActivity.take());
     }
-
     private void receive(JSONObject packet) throws JSONException, IOException {
         switch (packet.getString("type")) {
             case "dm_contacts" -> {

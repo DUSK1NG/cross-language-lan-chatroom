@@ -139,13 +139,14 @@ impl Client {
                 generated
             }
         };
+        let trusted = dir.join("trusted-hosts");
         Ok(Self {
             edition,
             dir,
             device_secret,
             host_dir,
             server_file,
-            state: Mutex::new(State::new(edition, saved)),
+            state: Mutex::new(State::new(edition, saved).with_trusted_dir(trusted)),
             lifecycle: tokio::sync::Mutex::new(()),
             ui,
         })
@@ -215,7 +216,7 @@ impl Client {
                         .lock()
                         .expect("client state")
                         .discovered
-                        .get(&payload.host_id)
+                        .find(&payload.host_id)
                         .cloned()
                         .filter(|host| host.recent())
                         .context("房主已离开，请重新搜索")?;
@@ -762,7 +763,7 @@ impl Client {
             }
             "rooms_response" => {
                 let page = std::mem::take(&mut message.room_details);
-                state.apply_room_page(page, message.has_more);
+                state.apply_room_page(page, message.has_more, message.rooms_offset);
             }
             "users_response" => state.members = std::mem::take(&mut message.user_details),
             "dm_contacts" => {
