@@ -2,3 +2,6 @@ overrides:
   # css-tree (via @tailwindcss/vite) still resolves 1.2.1, which is vulnerable.
   # pnpm 11 no longer reads package.json's `pnpm.overrides`, so they live here.
   source-map-js: 1.2.4
+  # OSV flags the transitive copies pulled in by the Vite/lint toolchain.
+  minimatch: 11.0.1
+  undici: 8.12.2
