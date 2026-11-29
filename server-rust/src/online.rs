@@ -62,6 +62,8 @@ pub struct OnlineLimits {
     pub image_budget_bytes: usize,
     pub file_budget_bytes: u64,
     pub file_max_count: usize,
+    /// 单账号未完成上传的上限，防止一个账号占满全局文件行数预算。
+    pub file_max_pending_per_owner: usize,
     pub storage_budget_bytes: u64,
     pub group_sender_budget_bytes: u64,
     pub min_disk_free_bytes: u64,
@@ -87,6 +89,7 @@ impl Default for OnlineLimits {
             image_budget_bytes: 2 * 1024 * 1024 * 1024,
             file_budget_bytes: 2 * 1024 * 1024 * 1024,
             file_max_count: 20000,
+            file_max_pending_per_owner: 4,
             storage_budget_bytes: 8 * 1024 * 1024 * 1024,
             group_sender_budget_bytes: 1024 * 1024 * 1024,
             min_disk_free_bytes: 2 * 1024 * 1024 * 1024,

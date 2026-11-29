@@ -72,6 +72,18 @@ pub(super) struct Quota {
 pub(super) struct FileLimits {
     pub(super) budget_bytes: u64,
     pub(super) max_count: usize,
+    /// 单账号未完成上传的上限；防止一个账号占满全局行数预算。
+    pub(super) max_pending_per_owner: usize,
+}
+
+impl FileLimits {
+    fn from_limits(limits: &OnlineLimits) -> Self {
+        Self {
+            budget_bytes: limits.file_budget_bytes,
+            max_count: limits.file_max_count,
+            max_pending_per_owner: limits.file_max_pending_per_owner,
+        }
+    }
 }
 
 pub(super) struct OnlineMessage<'a> {
@@ -460,10 +472,7 @@ impl Online {
                 request,
                 &mut reply,
                 self.limits.undelivered_quota(),
-                FileLimits {
-                    budget_bytes: self.limits.file_budget_bytes,
-                    max_count: self.limits.file_max_count,
-                },
+                FileLimits::from_limits(&self.limits),
             )?;
         } else {
             let invalid_id = Rejected("无效的附件编号");
@@ -1061,7 +1070,7 @@ impl Store {
             "INSERT INTO online_files(id,owner,recipient,name,size,expires,disk_backed,group_id)
              SELECT ?1,?2,?3,?4,?5,?6,1,NULLIF(?8,'') WHERE (SELECT COALESCE(SUM(size),0) FROM online_files)<=?9-?5
                AND (SELECT COUNT(*) FROM online_files)<?10
-               AND (SELECT COUNT(*) FROM online_files WHERE owner=?2 AND chat_id IS NULL AND expires>?7)<4",
+               AND (SELECT COUNT(*) FROM online_files WHERE owner=?2 AND chat_id IS NULL AND expires>?7)<?11",
             params![
                 id,
                 identity.code,
@@ -1077,7 +1086,8 @@ impl Store {
                 } else {
                     file_limits.budget_bytes.min(i64::MAX as u64) as i64
                 },
-                file_limits.max_count.min(i64::MAX as usize) as i64
+                file_limits.max_count.min(i64::MAX as usize) as i64,
+                file_limits.max_pending_per_owner.min(i64::MAX as usize) as i64
             ],
         )?;
         ensure!(
@@ -1618,8 +1628,8 @@ mod tests {
             &mut reply,
             Quota { limit: 0, bytes: 0 },
             FileLimits {
-                budget_bytes: OnlineLimits::default().file_budget_bytes,
-                max_count: OnlineLimits::default().file_max_count,
+                max_pending_per_owner: 4,
+                ..FileLimits::from_limits(&OnlineLimits::default())
             },
         )?;
         let _ = peer;
@@ -1658,6 +1668,7 @@ mod tests {
                 FileLimits {
                     budget_bytes: budget,
                     max_count: 20000,
+                    max_pending_per_owner: 4,
                 },
             )
         };
@@ -1802,6 +1813,41 @@ mod tests {
         assert_eq!(before, after, "idempotent commit must not insert twice");
         drop(online);
         fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn per_owner_pending_upload_cap_is_configurable() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("lan-chat-file-owner-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root)?;
+        let online = setup_accounts(&root.join("chat.db"), OnlineLimits::default())?;
+        let alice = test_identity("alice");
+        let init = |pending_cap: usize| {
+            online.store.begin_file(
+                &alice,
+                "bobby",
+                &Message {
+                    kind: "dm_file_init".into(),
+                    target_user_code: "bobby".into(),
+                    file_name: "a.bin".into(),
+                    logical_size: 1,
+                    ..Message::default()
+                },
+                &mut Message::default(),
+                Quota { limit: 0, bytes: 0 },
+                FileLimits {
+                    max_pending_per_owner: pending_cap,
+                    ..FileLimits::from_limits(&OnlineLimits::default())
+                },
+            )
+        };
+        // Two slots: the third upload is refused for this owner even though the global row
+        // budget is untouched.
+        init(2)?;
+        init(2)?;
+        assert!(init(2).is_err());
+        drop(online);
+        fs::remove_dir_all(root)?;
         Ok(())
     }
 
@@ -2109,6 +2155,7 @@ mod tests {
                 image_budget_bytes: 0,
                 file_budget_bytes: 0,
                 file_max_count: 20000,
+                file_max_pending_per_owner: 4,
                 storage_budget_bytes: i64::MAX as u64,
                 group_sender_budget_bytes: i64::MAX as u64,
                 min_disk_free_bytes: 0,
@@ -2395,6 +2442,7 @@ mod tests {
                 image_budget_bytes: 0,
                 file_budget_bytes: 0,
                 file_max_count: 20000,
+                file_max_pending_per_owner: 4,
                 storage_budget_bytes: i64::MAX as u64,
                 group_sender_budget_bytes: i64::MAX as u64,
                 min_disk_free_bytes: 0,

@@ -108,6 +108,8 @@ struct Args {
     file_budget_bytes: u64,
     #[arg(long, default_value_t = 20000)]
     file_max_count: usize,
+    #[arg(long, default_value_t = 4)]
+    file_max_pending_per_owner: usize,
     #[arg(long, default_value_t = 8 * 1024 * 1024 * 1024)]
     storage_budget_bytes: u64,
     #[arg(long, default_value_t = 1024 * 1024 * 1024)]
@@ -323,6 +325,7 @@ async fn main() -> Result<()> {
         image_budget_bytes: args.image_budget_bytes,
         file_budget_bytes: args.file_budget_bytes,
         file_max_count: args.file_max_count,
+        file_max_pending_per_owner: args.file_max_pending_per_owner,
         storage_budget_bytes: args.storage_budget_bytes,
         group_sender_budget_bytes: args.group_sender_budget_bytes,
         min_disk_free_bytes: args.min_disk_free_bytes,

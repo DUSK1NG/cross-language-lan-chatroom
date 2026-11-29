@@ -16,9 +16,9 @@ use ring::digest::{Context as Digest, SHA256, digest};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use uuid::Uuid;
 
-use super::{Hub, Server};
 #[cfg(test)]
 use super::RoomLimits;
+use super::{Hub, Server};
 use crate::store::Store;
 use crate::store::{Rejected, now};
 use tokio::sync::mpsc;

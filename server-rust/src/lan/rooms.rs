@@ -6,9 +6,9 @@ use lan_chat_protocol::{
 };
 use uuid::Uuid;
 
-use super::{Hub, LOBBY, Peer, Room, store::password_hash, validate_room_name};
 #[cfg(test)]
 use super::RoomLimits;
+use super::{Hub, LOBBY, Peer, Room, store::password_hash, validate_room_name};
 use crate::store::{Rejected, user_code};
 
 /// Page size for `rooms_response` when the client asks for the paged directory and does not
