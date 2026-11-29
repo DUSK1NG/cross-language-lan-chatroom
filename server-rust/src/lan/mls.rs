@@ -505,12 +505,13 @@ impl Store {
         let mut messages = Vec::new();
         while let Some(row) = rows.next()? {
             let group_id: String = row.get(0)?;
-            let epoch: u64 = row.get(2)?;
-            let current: Option<u64> = row.get(7)?;
+            let epoch: i64 = row.get(2)?;
+            let current: Option<i64> = row.get(7)?;
             ensure!(
                 current == Some(epoch),
                 "MLS pending welcome is stale: group={group_id}"
             );
+            let epoch = epoch as u64;
             messages.push(Message {
                 kind: "mls.group.welcome".into(),
                 group_id,

@@ -204,11 +204,11 @@ impl Online {
     }
 
     fn deliver(&mut self, id: Uuid, message: Message) {
-        if let Some(peer) = self.peers.get(&id) {
-            if let Err(error) = peer.sender.try_send(message) {
-                eprintln!("client {id}: {error}");
-                self.remove(id);
-            }
+        if let Some(peer) = self.peers.get(&id)
+            && let Err(error) = peer.sender.try_send(message)
+        {
+            eprintln!("client {id}: {error}");
+            self.remove(id);
         }
     }
 
@@ -1252,7 +1252,7 @@ mod tests {
         store.0.execute(
             "INSERT INTO online_files(id,owner,recipient,name,size,received,expires,chat_id)
                  VALUES (?1,'alice','bobby','fixture.txt',?2,?2,0,?3)",
-            params![legacy_id, original.len(), chat_id],
+            params![legacy_id, original.len() as i64, chat_id],
         )?;
         store.0.execute(
             "INSERT INTO online_file_chunks VALUES (?,0,?)",

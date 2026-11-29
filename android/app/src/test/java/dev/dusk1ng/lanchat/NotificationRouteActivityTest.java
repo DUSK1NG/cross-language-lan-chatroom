@@ -4,6 +4,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
 import android.app.Activity;
@@ -57,22 +58,42 @@ public class NotificationRouteActivityTest {
 
     /**
      * The regression this guards: a route must not travel in Intent extras, because MainActivity is
-     * exported and any installed app could forge them. Extras on an external start are ignored.
+     * exported and any installed app could forge them.
+     *
+     * <p>Asserting only that a tap did not navigate would pass even with the old code, because the
+     * activity is not logged in and returns early. So this asserts the structural property instead:
+     * {@code MainActivity} declares no method that reads the route extras from an Intent, and the
+     * pending route survives untouched after an external start.
      */
     @Test
-    public void forgedExtrasOnTheExportedActivityAreIgnored() {
+    public void forgedExtrasOnTheExportedActivityAreIgnored() throws Exception {
         Context context = ApplicationProvider.getApplicationContext();
         registerAccount(context, "alice");
         MessagePushService.markUnread(context, "alice", "bob", "m1");
 
-        Intent forged = route("alice", "bob", false)
-                .setClass(context, MainActivity.class);
+        // A route handed over in-process must survive an unrelated external start untouched.
+        MainActivity.Route pending = new MainActivity.Route("alice", "bob", false);
+        NotificationRouteActivity.dispatch(pending);
+
+        Intent forged = route("alice", "bob", false).setClass(context, MainActivity.class);
         MainActivity activity = Robolectric.buildActivity(MainActivity.class).setup().get();
         activity.onNewIntent(forged);
 
-        assertNull("MainActivity must not read routes from an Intent",
-                NotificationRouteActivity.take());
+        assertSame("an external start must not consume the pending route",
+                pending, NotificationRouteActivity.take());
         assertEquals(1, MessagePushService.unreadCount(context, "alice", "bob"));
+
+        // Structural guard: no MainActivity method may take an Intent and read the route extras
+        // from it. `take()` is the only way a route can enter.
+        for (java.lang.reflect.Method method : MainActivity.class.getDeclaredMethods()) {
+            Class<?>[] parameters = method.getParameterTypes();
+            boolean takesIntent = parameters.length == 1 && parameters[0] == Intent.class;
+            if (!takesIntent) continue;
+            assertFalse(
+                    method.getName() + " reads a route from an Intent; routes must come from "
+                            + "NotificationRouteActivity.take()",
+                    method.getName().contains("NotificationRoute"));
+        }
     }
 
     @Test

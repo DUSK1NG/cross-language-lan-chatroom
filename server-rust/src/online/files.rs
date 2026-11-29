@@ -271,7 +271,7 @@ pub(crate) fn migrate_storage(database: &Path, dry_run: bool, prune: bool) -> Re
             hash == expected && stored.as_ref().is_none_or(|stored| stored == &hash),
             "旧图片 {id} 文件校验失败"
         );
-        tx.execute("UPDATE chat_messages SET online_image_ref=?,online_image_size=?,online_image_sha256=? WHERE id=?", params![reference, bytes.len(), hash, id])?;
+        tx.execute("UPDATE chat_messages SET online_image_ref=?,online_image_size=?,online_image_sha256=? WHERE id=?", params![reference, bytes.len() as i64, hash, id])?;
         if prune {
             tx.execute(
                 "UPDATE chat_messages SET online_image=NULL WHERE id=?",

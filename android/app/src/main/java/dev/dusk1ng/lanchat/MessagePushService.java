@@ -9,7 +9,6 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
-import android.net.Uri;
 import android.os.Build;
 
 import java.util.Map;
@@ -66,12 +65,6 @@ public final class MessagePushService extends FirebaseMessagingService {
         return id != null && GROUP_ID.matcher(id).matches();
     }
 
-    private static Uri route(String recipient, String conversation, boolean group) {
-        return new Uri.Builder().scheme("lanchat").authority(group ? "group" : "dm")
-                .appendPath(recipient.toLowerCase(Locale.ROOT))
-                .appendPath(conversation.toLowerCase(Locale.ROOT)).build();
-    }
-
     static void clearGroup(Context context, String recipient, String group) {
         markRead(context, recipient, group);
         // Must match the tag `show` used, or the notification survives opening the group.
@@ -113,7 +106,7 @@ public final class MessagePushService extends FirebaseMessagingService {
                 .putExtra(MainActivity.EXTRA_ROUTE_GROUP, group);
         // One PendingIntent per conversation, so tapping two different notifications opens the
         // right chat; the previous shared request code collapsed them into one.
-        String tag = route(recipient, conversation, group).toString();
+        String tag = NotificationRouteActivity.tag(recipient, conversation, group);
         PendingIntent action = PendingIntent.getActivity(context, tag.hashCode(), open,
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         Notification notification = new Notification.Builder(context, channel)
@@ -125,9 +118,10 @@ public final class MessagePushService extends FirebaseMessagingService {
                 .setContentIntent(action)
                 .setAutoCancel(true)
                 .build();
-        // The tag must be the route URI: an Intent without a data URI has a null tag, which
-        // collapses every conversation into one notification slot and makes `clearGroup`'s
-        // `cancel(route(...))` miss.
+        // The tag must be per-conversation: the previous code used the null data URI of an Intent
+        // without a data slot, which collapsed every chat into one notification and made
+        // `clearGroup`'s cancel miss. `NotificationRouteActivity.tag` is the single source of truth
+        // for this string, so `show` and `clearGroup` cannot drift apart.
         manager.notify(tag, 1, notification);
     }
 }

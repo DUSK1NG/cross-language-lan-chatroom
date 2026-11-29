@@ -192,7 +192,7 @@ DROP TABLE IF EXISTS chat_messages_fts;
 
 fn migrate_search(tx: &Connection) -> Result<()> {
     let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    let objects: usize = tx.query_row(
+    let objects: i64 = tx.query_row(
         "SELECT count(*) FROM sqlite_schema
          WHERE (type='table' AND name='chat_messages_fts')
             OR (type='trigger' AND tbl_name='chat_messages' AND name IN
@@ -314,10 +314,8 @@ impl Store {
         db.busy_timeout(Duration::from_secs(5))?;
         // WAL 让读写分离、提交只追加 WAL，避免每次写都 fsync 整库；新库用
         // INCREMENTAL auto_vacuum，删行后可用 incremental_vacuum 归还磁盘页。
-        if fresh {
-            if let Err(error) = db.pragma_update(None, "auto_vacuum", "INCREMENTAL") {
-                eprintln!("无法为新数据库启用 incremental auto_vacuum: {error}");
-            }
+        if fresh && let Err(error) = db.pragma_update(None, "auto_vacuum", "INCREMENTAL") {
+            eprintln!("无法为新数据库启用 incremental auto_vacuum: {error}");
         }
         if let Err(error) =
             db.query_row("PRAGMA journal_mode=WAL", [], |row| row.get::<_, String>(0))
@@ -664,7 +662,7 @@ impl Store {
                     key,
                     request.before_message_id,
                     query,
-                    limit + 1,
+                    limit as i64 + 1,
                     after_id
                 ],
                 stored_message,
@@ -700,7 +698,7 @@ impl Store {
              ORDER BY chat_messages.id LIMIT ?",
         )?;
         Ok(statement
-            .query_map(params![code, ONLINE_BACKLOG_LIMIT], stored_message)?
+            .query_map(params![code, ONLINE_BACKLOG_LIMIT as i64], stored_message)?
             .map(|row| {
                 row.map(|(id, mut message)| {
                     message.kind = "offline_message".into();

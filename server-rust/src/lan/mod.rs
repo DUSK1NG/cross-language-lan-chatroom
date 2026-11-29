@@ -247,11 +247,11 @@ pub(crate) async fn run(args: Args) -> Result<()> {
             generation: Uuid::new_v4(),
         },
     );
-    let last_message = store.0.query_row(
+    let last_message: u64 = store.0.query_row(
         "SELECT COALESCE(MAX(id), 0) FROM chat_messages",
         [],
-        |row| row.get(0),
-    )?;
+        |row| row.get::<_, i64>(0),
+    )? as u64;
     let (history, jobs) = mpsc::channel(64);
     let (attachments, attachment_jobs) = mpsc::channel(64);
     let server = Arc::new(Server {
