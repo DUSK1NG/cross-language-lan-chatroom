@@ -1,0 +1,51 @@
+# LAN Chat 在线服务端。模板文件：真实路径由 scripts/render-systemd-unit.sh 注入。
+#
+# 单元里不出现任何秘密：TLS 证书与私钥通过 LoadCredential 从宿主机路径挂载，
+# FCM/bot-key 也走 credential 文件，绝不写进 Environment= 或 ExecStart=。
+
+[Unit]
+Description=LAN Chat online server
+Documentation=https://github.com/DUSK1NG/cross-language-lan-chatroom
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=lan-chat-online
+StateDirectoryMode=0700
+
+# 证书与密钥以只读方式挂载给服务账户，宿主文件权限保持 600 root:root。
+LoadCredential=tls-cert:/etc/lan-chat/tls.crt
+LoadCredential=tls-key:/etc/lan-chat/tls.key
+Environment=CHAT_TLS_CERT=/run/credentials/%n/tls-cert
+Environment=CHAT_TLS_KEY=/run/credentials/%n/tls-key
+
+ExecStart=/usr/local/bin/lan-chat-online \
+    --mode online \
+    --listen 0.0.0.0:8888 \
+    --db /var/lib/lan-chat-online/chat.db \
+    --health-listen 127.0.0.1:8889
+
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=30
+
+# 最小权限：只允许写自己的状态目录。
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+ReadWritePaths=/var/lib/lan-chat-online
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

@@ -278,6 +278,24 @@ pub struct RateLimitMetrics {
     pub rejected_account_capacity: usize,
 }
 
+impl RateLimitMetrics {
+    /// 所有被拒绝的认证尝试之和，用于健康指标。
+    pub fn rejected_total(&self) -> u64 {
+        [
+            self.rejected_source_login_limit,
+            self.rejected_source_login_capacity,
+            self.rejected_source_register_limit,
+            self.rejected_source_register_capacity,
+            self.rejected_account_cooldown,
+            self.rejected_account_in_flight,
+            self.rejected_account_capacity,
+        ]
+        .into_iter()
+        .map(|value| value as u64)
+        .sum()
+    }
+}
+
 impl RateLimiter {
     pub fn new(config: &AuthConfig) -> Self {
         Self {

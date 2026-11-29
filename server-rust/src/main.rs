@@ -1,5 +1,6 @@
 mod admission;
 mod archive;
+mod health;
 mod lan;
 mod online;
 mod push;
@@ -11,7 +12,7 @@ use std::{
     io::{self, BufReader},
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -96,6 +97,9 @@ struct Args {
     /// 归档前要求所在磁盘保留的可用空间。
     #[arg(long, default_value_t = 512 * 1024 * 1024)]
     archive_min_disk_free_bytes: u64,
+    /// 健康/指标端点监听地址。默认关闭，只允许 loopback。
+    #[arg(long)]
+    health_listen: Option<String>,
     #[arg(long)]
     cert: Option<PathBuf>,
     #[arg(long)]
@@ -320,6 +324,23 @@ async fn main() -> Result<()> {
         args.archive_budget_bytes,
         args.archive_min_disk_free_bytes,
     ));
+    // 健康端点默认关闭；给出地址时只允许 loopback，并立即绑定以便启动失败可见。
+    let health_state = Arc::new(health::HealthState::default());
+    if let Some(listen) = args.health_listen.as_deref() {
+        let wal = args.db.with_extension("db-wal");
+        health_state.refresh_storage(&args.db, &wal);
+        let (health_listener, address) = health::bind(listen).await?;
+        let server = health::HealthServer {
+            state: health_state.clone(),
+            database: args.db.clone(),
+        };
+        tokio::spawn(async move {
+            if let Err(error) = server.serve(health_listener).await {
+                eprintln!("health endpoint stopped: {error:#}");
+            }
+        });
+        eprintln!("health endpoint listening on {address}");
+    }
     let push = args
         .fcm_service_account
         .as_deref()
@@ -385,6 +406,7 @@ async fn main() -> Result<()> {
     let maintenance = online.clone();
     let maintenance_auth = auth.clone();
     let maintenance_db = database.clone();
+    let maintenance_health = health_state.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(3600));
         tick.tick().await;
@@ -393,8 +415,17 @@ async fn main() -> Result<()> {
             let state = maintenance.clone();
             let auth_state = maintenance_auth.clone();
             let db_path = maintenance_db.clone();
-            let result =
-                spawn_blocking(move || online::cleanup_maintenance(&db_path, &state)).await;
+            let health = maintenance_health.clone();
+            let result = spawn_blocking(move || {
+                let outcome = online::cleanup_maintenance(&db_path, &state);
+                if outcome.is_ok() {
+                    health.mark_maintenance();
+                }
+                let wal = db_path.with_extension("db-wal");
+                health.refresh_storage(&db_path, &wal);
+                outcome
+            })
+            .await;
             let metrics = auth_state.metrics();
             if metrics.rejected_source_login_limit > 0
                 || metrics.rejected_source_login_capacity > 0
@@ -420,6 +451,9 @@ async fn main() -> Result<()> {
             }
             match result {
                 Ok(Ok(stats)) => {
+                    health_state
+                        .rejected_authentications
+                        .fetch_add(metrics.rejected_total(), Ordering::Relaxed);
                     if stats.deleted_messages > 0
                         || stats.deleted_file_rows > 0
                         || stats.deleted_orphan_files > 0
