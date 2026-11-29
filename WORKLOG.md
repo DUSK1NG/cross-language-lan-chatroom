@@ -56,6 +56,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 
 ## 日志
 
+## 2026-11-29 23:56 · 修复 Supply chain 的 OSV 扫描失败
+
+- **执行者** gpt-6.2-sol 实施与记录，gpt-6-astra 只读复核依赖链和豁免依据。Luna 记录任务未完成，由主代理接手。
+- **做了什么** `Cargo.lock` 将 `serde_with` 从 3.17.0 升到 3.21.0，`frontend/package.json` 和 `frontend/pnpm-lock.yaml` 将 Vitest / `@vitest/mocker` 从 4.1.11 升到 4.1.12。`osv-scanner.toml` 逐条登记六项维护告警和一项 Linux 桌面依赖中的 `glib` 告警，OSV 自动加载文件。修复提交 `b65680e` 已推送到 `master`。
+- **OSV 验证** `osv-scanner scan source --lockfile=Cargo.lock --lockfile=android/transport-rust/Cargo.lock --lockfile=frontend/pnpm-lock.yaml --lockfile=tools/release-signing/pnpm-lock.yaml` 扫描四个锁文件（668 / 31 / 386 / 12 个包），输出 `No issues found`，退出码 0。临时配置把 `glib` 和 `chrono` 的豁免日期改到过去后重现这两项告警，退出码 1。
+- **本地回归** `TEMP` 和 `TMP` 指向工作树内临时目录。`cargo clippy --workspace --exclude lan-chat-desktop --all-targets --locked -- -D warnings` 与 `cargo test --workspace --exclude lan-chat-desktop --locked` 均退出 0，Rust 139 项通过。使用缓存的 pnpm 11.19.0，`pnpm.cmd --dir ./frontend install --offline --frozen-lockfile` 和 `pnpm.cmd --dir ./frontend run build` 成功，`pnpm.cmd --dir ./frontend exec vitest run` 197/197。`node --test scripts/tests/dependency-gates.test.mjs` 9/9。`git diff --check` 通过，工作树原有未跟踪文件 `CON` 留在本地。
+- **远端 CI** 修复提交 6/6 通过，含 Supply chain、Windows 桌面打包与 TLS 验收、Android 严格依赖校验。 [运行 46280193941](https://github.com/DUSK1NG/cross-language-lan-chatroom/actions/runs/46280193941)
+- **下一步** 在 `rustls-pemfile`（2027-01-31）、`glib` 和 `chrono`（2027-02-28）、`proc-macro-error` 和三个 zbus 相关依赖（2027-05-29）的豁免到期前复查，依据见 [osv-scanner.toml](osv-scanner.toml)。
+- **验收边界** 本机桌面安装包和 Android 真机未验收。
+
 ## 2026-11-27 19:05 · 让局域网验收客户端携带设备密钥，并补 vacuum 与限流收尾
 
 - **执行者**：DSH lead（主代理）。
