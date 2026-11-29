@@ -105,8 +105,11 @@ struct Payload {
     revision: i64,
 }
 
-/// 在线版首次启动预置的公共服务器；用户保存过的地址始终优先。
-const ONLINE_DEFAULT_SERVER: &str = "<host>";
+/// 在线版首次启动预置的服务器地址。
+///
+/// 刻意留空：把生产地址写进安装包等于把它公开给每个下载者，也让自建部署的连接页默认连到
+/// 别人的服务器。用户保存过的地址始终优先；首次启动时由连接页要求填写。
+const ONLINE_DEFAULT_SERVER: &str = "";
 
 impl Client {
     pub fn new(
@@ -122,8 +125,8 @@ impl Client {
             Ok(bytes) => serde_json::from_slice(&bytes).context("读取连接设置")?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let mut form = ConnectionForm::default();
-                if edition == Edition::Online {
-                    // Ship the public server so a fresh install can log in without typing an address.
+                // 只在确实配置了默认地址时才预置；否则连接页会要求用户填写。
+                if edition == Edition::Online && !ONLINE_DEFAULT_SERVER.is_empty() {
                     form.server_ip = ONLINE_DEFAULT_SERVER.into();
                 }
                 form

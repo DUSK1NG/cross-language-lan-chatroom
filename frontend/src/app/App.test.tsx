@@ -42,14 +42,14 @@ describe('App', () => {
   it('shows the saved server instead of asking for it again', () => {
     const state: BridgeState = {
       ...disconnectedState, edition: 'online',
-      savedConnection: { ...disconnectedState.savedConnection, serverIp: '<host>' }
+      savedConnection: { ...disconnectedState.savedConnection, serverIp: 'chat.example.com' }
     };
     render(<App bridge={createFakeBridge(state)} />);
 
     expect(screen.queryByLabelText('服务器地址')).not.toBeInTheDocument();
-    expect(screen.getByText('<host>:8888')).toBeInTheDocument();
+    expect(screen.getByText('chat.example.com:8888')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '更改服务器' }));
-    expect(screen.getByLabelText('服务器地址')).toHaveValue('<host>');
+    expect(screen.getByLabelText('服务器地址')).toHaveValue('chat.example.com');
   });
 
   it('explains why a short online password cannot be submitted', () => {

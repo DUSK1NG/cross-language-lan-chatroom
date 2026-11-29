@@ -32,7 +32,8 @@ import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
 
 final class ChatConnection implements Closeable {
-    static final String HOST = "<host>";
+    // 服务器地址在运行时由用户填写；不把生产地址编译进 APK。
+    static final String HOST = "";
     static final int PORT = 8888;
     private static final int MAX_FRAME_BYTES = 65536;
     static final int MAX_TEXT_BYTES = MAX_FRAME_BYTES - 2048;
