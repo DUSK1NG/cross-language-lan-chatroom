@@ -224,6 +224,23 @@ impl Online {
         });
     }
 
+    /// Clears a connection's in-progress image upload after any failed write phase.
+    ///
+    /// `peer.image` is connection state, so a failure that leaves it set wedges the client:
+    /// index zero is refused ("已有进行中的图片上传") and every later index fails the offset
+    /// check, with no way back short of reconnecting. Dropping the reservation lets the
+    /// client restart the same message from index zero. Disk leftovers are the upload's
+    /// staging/final file; they are unreferenced once the reservation is gone and are
+    /// reclaimed by `files::cleanup_orphans`.
+    pub(super) fn fail_file_put(&mut self, id: Uuid, request: &Message) {
+        if request.kind != "dm_image_chunk" {
+            return;
+        }
+        if let Some(peer) = self.peers.get_mut(&id) {
+            peer.image = None;
+        }
+    }
+
     pub fn reply_error(&mut self, id: Uuid, request: &Message, content: &str) {
         self.deliver(
             id,
@@ -313,6 +330,7 @@ impl Online {
         };
         let identity = peer.identity.clone();
         if let Err(error) = self.handle_command(id, &identity, &request) {
+            self.fail_file_put(id, &request);
             self.reply_error(id, &request, reason(&error, "在线命令处理失败"));
         }
     }

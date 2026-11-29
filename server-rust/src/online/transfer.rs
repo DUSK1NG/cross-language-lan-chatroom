@@ -486,7 +486,17 @@ impl Online {
                     let (outcome, reply) = self.io.read_blocking(prepared)?;
                     return self.finish_file_read(id, identity, request, outcome, reply);
                 }
-                "dm_file_cancel" => self.store.cancel_file(identity, &request.attachment_id)?,
+                "dm_file_cancel" => {
+                    // The caller's write phase holds the file lock while it touches disk, and
+                    // `command` runs under the state lock only. Without this, a cancel can delete
+                    // the row and the staging file in the middle of an append, leaving a `.partial`
+                    // with no row. Same contract as chunking: refuse and let the client retry.
+                    let _lock = self
+                        .io
+                        .try_lock(&request.attachment_id)
+                        .ok_or(Rejected("该附件正在处理上一个分块，请稍后重试"))?;
+                    self.store.cancel_file(identity, &request.attachment_id)?;
+                }
                 _ => unreachable!(),
             }
         }
@@ -1146,7 +1156,7 @@ impl Store {
 
     /// Decides what a commit needs: nothing if already published, otherwise the file to seal.
     pub(super) fn commit_plan(
-        &self,
+        &mut self,
         identity: &Identity,
         id: &str,
         quota: Quota,
@@ -1191,13 +1201,16 @@ impl Store {
         })
     }
 
-    fn discard_upload(&self, identity: &Identity, id: &str, disk: bool) -> Result<()> {
-        self.0.execute(
+    fn discard_upload(&mut self, identity: &Identity, id: &str, disk: bool) -> Result<()> {
+        // Both deletes must land together: a file row without its chunks (or the reverse) would
+        // be a leak that no later path reclaims.
+        let tx = self.0.transaction()?;
+        tx.execute(
             "DELETE FROM online_files WHERE id=? AND owner=? AND chat_id IS NULL",
             params![id, identity.code],
         )?;
-        self.0
-            .execute("DELETE FROM online_file_chunks WHERE file_id=?", [id])?;
+        tx.execute("DELETE FROM online_file_chunks WHERE file_id=?", [id])?;
+        tx.commit()?;
         if disk {
             remove_if_exists(
                 &files::file_path(&files::root(&self.0)?, id)?.with_extension("partial"),
@@ -1240,17 +1253,33 @@ impl Store {
         if published.is_some() {
             return Ok(None);
         }
-        ensure!(size == received, Rejected("文件尚未完整上传"));
-        let digest = if disk {
+        // `commit_plan` already checked these before the disk phase sealed the file, so a
+        // failure here means the row changed underneath us. Either way the sealed file is
+        // unreferenced once the row is gone, so both are dropped together instead of
+        // leaving `file-<id>` behind for the orphan sweep to find.
+        let validated = (|| -> Result<Option<String>> {
+            ensure!(size == received, Rejected("文件尚未完整上传"));
+            if !disk {
+                return Ok(None);
+            }
             let (digest, generation) = sealed.ok_or(Rejected("文件尚未完成校验"))?;
             let path = files::file_path(&files::root(&tx)?, id)?;
             ensure!(
                 super::io::generation(&path)? == generation && generation.0 == size as u64,
                 Rejected("附件在提交过程中发生变化")
             );
-            Some(digest)
-        } else {
-            None
+            Ok(Some(digest))
+        })();
+        let digest = match validated {
+            Ok(digest) => digest,
+            Err(error) => {
+                tx.rollback()?;
+                self.discard_upload(identity, id, disk)?;
+                if disk {
+                    remove_if_exists(&files::file_path(&files::root(&self.0)?, id)?);
+                }
+                return Err(error);
+            }
         };
         let verdict = if group.is_none() {
             Self::check_undelivered_quota(&tx, &recipient, quota)
@@ -1376,13 +1405,16 @@ impl Store {
         id: &str,
         index: i64,
     ) -> Result<()> {
-        let mut scratch = Message {
-            attachment_id: id.to_owned(),
-            ..Message::default()
-        };
-        self.file_read_plan(identity, index, scratch.clone())?;
-        scratch.file_name.clear();
-        Ok(())
+        // Reuses the plan call purely for its checks; the returned read is discarded.
+        self.file_read_plan(
+            identity,
+            index,
+            Message {
+                attachment_id: id.to_owned(),
+                ..Message::default()
+            },
+        )
+        .map(|_| ())
     }
 
     fn cancel_file(&mut self, identity: &Identity, id: &str) -> Result<()> {
@@ -2145,6 +2177,65 @@ mod tests {
                 ..Message::default()
             },
         )?;
+
+        drop(online);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn failed_final_image_chunk_releases_the_connection_reservation() -> Result<()> {
+        // `peer.image` is per-connection state: a failure on the final chunk used to leave it
+        // set, so index zero was refused ("已有进行中的图片上传") and every later index failed the
+        // offset check — the client could never resend, only reconnect.
+        let dir = std::env::temp_dir().join(format!("lan-chat-p01-image-reset-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir)?;
+        let mut online = setup_accounts(&dir.join("chat.db"), OnlineLimits::default())?;
+        let (alice_id, _receiver) = connect_peer(&mut online, "alice")?;
+        let alice = test_identity("alice");
+        let chunk = |message_id: &str, index: i64, data: &str, size: i64| Message {
+            kind: "dm_image_chunk".into(),
+            target_user_code: "bobby".into(),
+            message_id: message_id.into(),
+            image_size: size,
+            chunk_index: Some(index),
+            image_data: data.into(),
+            ..Message::default()
+        };
+
+        let two_chunks = ONLINE_CHUNK_BYTES * 2;
+        let garbage = BASE64.encode(vec![0u8; ONLINE_CHUNK_BYTES as usize]);
+        let broken_id = Uuid::new_v4().to_string();
+        online.handle_command(
+            alice_id,
+            &alice,
+            &chunk(&broken_id, 0, &garbage, two_chunks),
+        )?;
+        // The final chunk seals a non-image payload, so `inspect_image` rejects it.
+        assert!(
+            online
+                .handle_command(
+                    alice_id,
+                    &alice,
+                    &chunk(&broken_id, 1, &garbage, two_chunks)
+                )
+                .is_err()
+        );
+        online.fail_file_put(alice_id, &chunk(&broken_id, 1, &garbage, two_chunks));
+        assert!(
+            online.peers[&alice_id].image.is_none(),
+            "failed final chunk must release the connection reservation"
+        );
+
+        // The same connection can start over from index zero with a real image.
+        let ok_id = Uuid::new_v4().to_string();
+        let png = BASE64.decode(PNG_1X1_BASE64)?;
+        online.handle_command(
+            alice_id,
+            &alice,
+            &chunk(&ok_id, 0, PNG_1X1_BASE64, png.len() as i64),
+        )?;
+        assert!(online.peers[&alice_id].image.is_none());
 
         drop(online);
         fs::remove_dir_all(dir)?;

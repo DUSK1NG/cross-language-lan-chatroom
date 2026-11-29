@@ -888,6 +888,7 @@ async fn serve_file(online: &Arc<Mutex<Online>>, id: Uuid, request: Message) -> 
             Outcome::Put(outcome) => state.finish_file_put(id, &request, outcome),
         });
         if let Err(error) = finished {
+            state.fail_file_put(id, &request);
             state.reply_error(id, &request, reason(&error, "在线命令处理失败"));
         }
     })

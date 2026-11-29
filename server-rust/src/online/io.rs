@@ -15,6 +15,10 @@ use super::files;
 
 pub(crate) const DEFAULT_FILE_IO_CONCURRENCY: usize = 4;
 
+/// How long a command may wait for a pool slot. Bounded so a queued connection keeps answering
+/// heartbeats instead of looking dead; a rejected command is retried by the client.
+const ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// File size and modification time in nanoseconds, as observed on disk.
 pub(super) type Generation = (u64, u64);
 
@@ -124,12 +128,12 @@ impl BlockingPool {
     {
         // Callers queue for a slot instead of failing: each connection runs one command at a
         // time, so the queue is bounded by the session limit, and rejecting here would break
-        // ordinary transfers as soon as a few users are active.
-        let permit = self
-            .slots
-            .clone()
-            .acquire_owned()
+        // ordinary transfers as soon as a few users are active. The wait is bounded anyway:
+        // while it queues, the connection cannot answer a heartbeat, so an unbounded wait
+        // would look like a dead client to the peer and to the idle reaper.
+        let permit = tokio::time::timeout(ACQUIRE_TIMEOUT, self.slots.clone().acquire_owned())
             .await
+            .map_err(|_| anyhow!("文件处理池忙，请稍后重试"))?
             .map_err(|_| anyhow!("文件处理池已关闭"))?;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -188,11 +192,17 @@ impl Drop for FileLock {
 }
 
 // One digest per file id, and a hard ceiling so the cache cannot grow without bound.
+// Eviction drops the oldest insertions rather than clearing the whole map: a `clear()` at the
+// ceiling throws away up to 4096 valid entries, so every later read would re-hash a whole file.
 fn remember(digests: &Digests, key: DigestCacheKey, digest: String) {
     let mut digests = digests.lock().unwrap_or_else(PoisonError::into_inner);
     digests.retain(|cached, _| cached.id != key.id);
     if digests.len() >= MAX_CACHED_DIGESTS {
-        digests.clear();
+        let excess = digests.len() - MAX_CACHED_DIGESTS / 2;
+        let victims: Vec<_> = digests.keys().take(excess).cloned().collect();
+        for victim in victims {
+            digests.remove(&victim);
+        }
     }
     digests.insert(key, digest);
 }
