@@ -12,7 +12,11 @@
 5. 超过约 300 行时，把最早的条目移到 `docs/archive/worklog-YYYY.md`，本文件保留链接。
 6. 每次完成一项项目修改后，主代理把改动范围与验证结果交给 gpt-6-luna 子代理，由其在日志顶部记录，主代理核对；工作日志写入本身无需递归触发。
 
-## 接手摘要（更新：2026-11-27 16:53）
+## 接手摘要（更新：2026-11-29 23:20，仅追加了下面两条「11-29 补记」，其余沿用 11-27 的描述）
+
+- **11-29 补记**：1.4.1 安全整改与运维工具已合并。原先 CI 唯一失败的 `Supply chain`（OSV 扫描）已在 `b65680e` 修复，该提交 CI 6/6 通过（见 11-29 23:56 条目）。1.4.1 尚未发版，最新 tag 仍是 `v1.4.0`。
+- **11-30 补记**：已做一次生产库迁移前备份并校验；生产服务器计划更换；旧构建产物已清理（见最上一条）。
+- **11-29 补记**：下面「Git」「待办」「构建与测试状态」三条写于 11-27，已过时，以日志最上一条为准。
 
 - **项目**：Windows 聊天程序。局域网版 = 房主本机开房（TLS/TCP 8888 + UDP 38888 发现 + SQLite）；在线版 = 独立 Rust 服务器（账号、私信、离线消息、Android APK、FCM 推送）。桌面 = Tauri 2 + WebView2 + React；服务端、协议、桌面核心、Android JNI 传输均为 Rust。
 - **版本**：源码版本 `1.4.1`（Cargo workspace / 前端 / Android 0.4.1）；最新发布 `v1.4.0`（2026-11-26），1.4.1 的群解散、撤回灰字提示已完成验收，尚未发版。
@@ -56,6 +60,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 
 ## 日志
 
+## 2026-11-30 00:20 · 生产迁移前备份并校验，清理旧构建产物
+
+- **执行者**：Sonnet 5.5（OpenCode）。
+- **做了什么**：
+  1. 在线生产库做了一次一致性备份并校验。工具是用 `origin/master`（`4ddd6f5`）源码在服务器上现编的 `lan-chat-backup`（Release 与 CI 当时都没有 Linux 备份二进制），备份用 SQLite 在线备份接口，服务未停。备份含 `chat.db` 与 `chat.db.files/`，共 6 个文件、20,615,069 字节。TLS 证书、FCM 凭据来自 systemd `LoadCredential`，不在备份内，迁移时需单独搬。
+  2. 清理服务器旧构建目录、旧同步包、3 个旧服务端二进制与 `/tmp` 残留，释放约 1.7 GB；保留当前运行的二进制、Rust 工具链、备份目录和备份工具。
+  3. 清理本机已被 git 忽略的旧产物（`out/`、`.tmp-android-build/`、`.worktrees/1.4.1-security/`、`release/` 下三项、`frontend/dist/`），移除一个已并入 master 的 worktree 和已合并的本地分支 `stage/1.4.1-security`。
+- **验证**：备份 `verify` 输出“校验通过，6 个文件，数据库完整，外键无违规”；清理后 `lan-chat-online` 及同机其他三个服务均为 `active`，备份目录与工具仍在；本机清理后 `git worktree list` 不再含已移除项。本条未跑构建或测试。
+- **仍未做**：备份仍只在服务器本机，没有异地副本；没有做过恢复演练；线上仍是 11-26 的旧二进制，1.4.1 加固未部署；分支保护、凭据轮换未做。
+- **下一步**：计划更换服务器，届时在新机部署 1.4.1 并用该备份恢复；先把备份拷出旧机，并单独迁移 TLS 证书与 FCM 凭据。
+- **阻塞与需要拍板**：旧 Rust 工具链是否现在删除；一个旧 worktree（含 4 个未提交的脱敏改动）是否放弃。
+
 ## 2026-11-29 23:56 · 修复 Supply chain 的 OSV 扫描失败
 
 - **执行者** gpt-6.2-sol 实施与记录，gpt-6-astra 只读复核依赖链和豁免依据。Luna 记录任务未完成，由主代理接手。
@@ -65,6 +81,30 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 - **远端 CI** 修复提交 6/6 通过，含 Supply chain、Windows 桌面打包与 TLS 验收、Android 严格依赖校验。 [运行 46280193941](https://github.com/DUSK1NG/cross-language-lan-chatroom/actions/runs/46280193941)
 - **下一步** 在 `rustls-pemfile`（2027-01-31）、`glib` 和 `chrono`（2027-02-28）、`proc-macro-error` 和三个 zbus 相关依赖（2027-05-29）的豁免到期前复查，依据见 [osv-scanner.toml](osv-scanner.toml)。
 - **验收边界** 本机桌面安装包和 Android 真机未验收。
+
+## 2026-11-29 23:20 · 补记 11-28 至 11-29 的 1.4.1 安全整改与运维工具（只补日志，未改代码）
+
+- **执行者**：Sonnet 5.5（OpenCode，只读 git 与 CI 后补记；本条是对 11-27 19:05 之后空白的追认，内容取自提交标题、`--stat` 与 CI 结果，未逐行复核代码）。
+- **范围**：`be2d2e3`（11-28 18:51）至 `4ddd6f5`（11-29 22:57），共 46 个非合并提交，已合并进 `master`，`master` 与 `origin/master` 均为 `4ddd6f5`。
+- **做了什么（按主题归并）**：
+  1. **局域网加固**：设备绑定在多次批准间原子化（`4530600`）；移除成员时避免 hub 中毒（`9045d8a`）；预认证许可与已批准会话分离（`6118ef9`）；每用户附件预留有上界且可释放（`29e65e1`）；房间目录分页并保持旧客户端兼容，协议新增 `rooms_offset` 与 `lan-directory-page` capability（`ef93ca4`、`322bb36`），客户端追加分页目录（`ea81c09`）。
+  2. **在线服务端存储与 IO**：事务性存储预算与按字节的 keyset 校准（`16fd281`、`24b1293`）；群与全局磁盘预算（`5ef3a0e`）；文件 IO 与分块读取移出在线状态锁，已验证摘要缓存（`b35e814`、`a285f88`、`b2f1e6c`）；文件数预算、说明文字计入预算、文件字节计入收件人配额、写失败释放图片预留（`2f45b3a`、`631c6d5`、`63f4dda`、`5570d11`）；每账号待完成上传设上限（`a0a6af1`）。11-27 日志列的“在线 IO 出锁”与“附件按人份额”已由这批提交覆盖。
+  3. **历史归档**：裁剪前先归档而非删除（`0c33f91`），归档崩溃安全且无损（`1816b02`），后续审查修复（`06cc8c2`，改动 `server-rust/src/archive.rs`、`health.rs`、`tools/backup`）。
+  4. **运维工具**：`tools/backup`（一致性备份、校验、恢复，`6bd9376`）；`scripts/backup-lan-host.ps1`（`e575e01`）；健康指标与托管服务，含 `deploy/systemd/lan-chat-online.service`、`scripts/install-online-service.ps1`、`scripts/render-systemd-unit.sh`、`server-rust/src/health.rs`（`4662f95`）；`docs/operations.md`。
+  5. **发布链与供应链**：发布签名 CLI 固定并独立验签（`39125be`，`tools/release-signing`）；两个版本的签名密钥按环境隔离（`de6bc1a`）；每个发布资产签名并校验（`29d08c3`，`scripts/verify-release-assets.mjs`、`scripts/create-release.mjs`）；固定 Android 证书并发布 Linux 服务端产物（`bdd2932`）；Android 升到 AGP 9.5.3，依赖锁定并带校验和（`842a2d0`）；CI 加依赖与 Action 门禁及 dependabot（`f787104`）；更新受审计依赖、补回脚本可执行位、修正 cargo-audit 参数、固定 aapt2 与 Gradle 校验和（`5c18ba5`、`584fbc2`、`e35ecce`、`8eab302`、`4ddd6f5`）。
+  6. **客户端与文档**：Android 通知路由隔离并清理旧推送令牌（`1a2aa29`、`0a78953`）；README 改为通俗写法并补准入控制与存储预算；`docs/release-acceptance.md`、`release-checklist.md`、`release-runbook.md` 更新；运维文档脱敏并加入 MIT `LICENSE`（`978e8db`）。
+- **验证**（本条只读，没有跑任何构建或测试）：
+  - `gh run list --branch master`：`4ddd6f5` 的 CI run `46275668879` 整体为 **failure**。
+  - 该 run 内 `Windows desktop host`、`Rust LAN and online server`、`Android debug and Rust JNI`、`React frontend`、`Windows source launcher` 均 success，仅 `Supply chain` 失败。
+  - 失败步骤是 `Scan every lockfile with OSV`（osv-scanner-action v2.7.1）：共 9 个包 10 条已知漏洞（0 Critical / 0 High / 4 Medium / 6 Unknown），其中 4 条有可用修复版本。
+    - `Cargo.lock`：`chrono 0.4.45`（RUSTSEC-2026-0543，无修复版）、`glib 0.18.5`（RUSTSEC-2024-0429，修复 0.20.0，CVSS 6.9）、`proc-macro-error 1.0.4`（RUSTSEC-2024-0370）、`rustls-pemfile 2.2.0`（RUSTSEC-2025-0134）、`serde_with 3.17.0`（GHSA-7gcf-g7xr-8hxj，修复 3.21.0，CVSS 5.1）、`zbus_names 4.3.1`、`zvariant 5.9.2`、`zvariant_derive 5.9.2`（RUSTSEC-2026-0371 / 0370 / 0372，均无修复版）。
+    - `frontend/pnpm-lock.yaml`：`@vitest/mocker 4.1.11`（GHSA-qxg6-89mg-rqv8 与 GHSA-xp26-3454-mjgp，修复 4.1.12）。
+- **仓库状态**：本 worktree 的 HEAD 为游离状态，停在 `1d574cb`（与 `stage/1.4.1-security` 同点），落后 `master` 4 个提交（`584fbc2`、`e35ecce`、`8eab302`、`4ddd6f5`）；`git status` 在补记前为空。本条改动只涉及 `WORKLOG.md`，**未提交**。
+- **下一步**：
+  1. 让 `Supply chain` job 转绿：能升的升（`serde_with`、`@vitest/mocker`、`glib` 若不是 Tauri 传递依赖），无修复版或来自传递依赖的，评估后写入有理由、有到期日的 OSV 忽略清单，不要整体关闭扫描。
+  2. 绿灯后再决定是否发 1.4.1（当前最新 tag 仍是 `v1.4.0`）。
+  3. 11-27 起未做的线上项仍在：多 `/64` 真实网络测试、压测、生产库升级前备份与回滚演练；MLS 身份绑定与更新器防回滚是否已做，本条没有核对。
+- **阻塞与需要拍板**：OSV 无修复版的告警是升级、替换依赖还是登记豁免，需要人定；本机仍无法跑 Windows 桌面包与 Android 真机用例。
 
 ## 2026-11-27 19:05 · 让局域网验收客户端携带设备密钥，并补 vacuum 与限流收尾
 
