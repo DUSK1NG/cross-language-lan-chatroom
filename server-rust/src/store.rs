@@ -537,14 +537,20 @@ impl Store {
 
     pub(crate) fn prune_conversation(db: &Connection, kind: &str, key: &str) -> Result<()> {
         // 先归档再删除：超出活跃窗口的行进入 `message_archive`，可恢复。
-        // 归档容量不足时返回错误并保留活跃消息，绝不静默丢弃。
-        crate::archive::prune_conversation(
+        // 归档预算或磁盘余量不足时不报错，只跳过本次裁剪——聊天可用性优先于裁剪进度。
+        let stats = crate::archive::prune_conversation(
             db,
             kind,
             key,
             ACTIVE_HISTORY_LIMIT,
-            &crate::archive::ArchiveConfig::default(),
+            &crate::archive::config(),
         )?;
+        if stats.skipped_bytes > 0 {
+            eprintln!(
+                "归档预算不足，跳过 {kind}/{key} 的裁剪：{} 字节无法归档",
+                stats.skipped_bytes
+            );
+        }
         Ok(())
     }
 

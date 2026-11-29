@@ -314,13 +314,12 @@ async fn main() -> Result<()> {
         .await
         .context("绑定 TCP 地址")?;
     let store = Store::open(&args.db).context("打开在线 SQLite 数据库")?;
-    let archive = archive::ArchiveConfig::new(
+    // 归档配置只安装一次，裁剪与 TTL 清理都读它，三个 --archive-* 参数才真正生效。
+    archive::configure(archive::ArchiveConfig::new(
         args.archive_retention_days,
         args.archive_budget_bytes,
         args.archive_min_disk_free_bytes,
-    );
-    let _ = &archive;
-    let _ = archive::root(&store.0).ok();
+    ));
     let push = args
         .fcm_service_account
         .as_deref()
@@ -426,15 +425,21 @@ async fn main() -> Result<()> {
                         || stats.deleted_orphan_files > 0
                         || stats.skipped_invalid_timestamps > 0
                         || stats.calibrated_rows > 0
+                        || stats.deleted_archived_messages > 0
+                        || stats.deleted_archived_files > 0
+                        || stats.deleted_archived_files_on_disk > 0
                     {
                         eprintln!(
-                            "online maintenance completed: deleted_messages={}, deleted_file_rows={}, deleted_chunks={}, deleted_orphan_files={}, skipped_invalid_timestamps={}, calibrated_rows={}",
+                            "online maintenance completed: deleted_messages={}, deleted_file_rows={}, deleted_chunks={}, deleted_orphan_files={}, skipped_invalid_timestamps={}, calibrated_rows={}, archived_messages={}, archived_files={}, archived_files_on_disk={}",
                             stats.deleted_messages,
                             stats.deleted_file_rows,
                             stats.deleted_chunks,
                             stats.deleted_orphan_files,
                             stats.skipped_invalid_timestamps,
-                            stats.calibrated_rows
+                            stats.calibrated_rows,
+                            stats.deleted_archived_messages,
+                            stats.deleted_archived_files,
+                            stats.deleted_archived_files_on_disk
                         );
                     }
                 }

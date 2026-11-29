@@ -76,7 +76,7 @@ pub(crate) fn file_path(root: &Path, id: &str) -> Result<PathBuf> {
     Ok(root.join(format!("file-{id}")))
 }
 
-pub(super) fn image_path(root: &Path, reference: &str) -> Result<PathBuf> {
+pub(crate) fn image_path(root: &Path, reference: &str) -> Result<PathBuf> {
     let valid = reference.strip_prefix("image-").is_some_and(|id| {
         Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id)
             || id

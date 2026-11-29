@@ -105,9 +105,11 @@ pub struct CleanupStats {
     pub deleted_orphan_files: usize,
     pub skipped_invalid_timestamps: usize,
     pub calibrated_rows: usize,
-    /// 归档过期清理删除的消息与附件行数。
+    /// 归档过期清理删除的消息与附件登记行数。
     pub deleted_archived_messages: u64,
     pub deleted_archived_files: u64,
+    /// 归档目录里实际从磁盘删除的文件数（含回滚残留的孤儿）。
+    pub deleted_archived_files_on_disk: u64,
 }
 
 const CALIBRATION_BATCH: i64 = 1000;
@@ -726,20 +728,11 @@ pub fn cleanup_maintenance(
         Err(error) => eprintln!("storage calibration failed: {error:#}"),
     }
     // 归档数据按保留期过期。与其它维护项一样，每次只处理一个有界批次。
-    match crate::archive::cleanup(
-        &db,
-        &crate::archive::ArchiveConfig::default(),
-        Utc::now().timestamp(),
-    ) {
+    match crate::archive::cleanup(&db, &crate::archive::config(), Utc::now().timestamp()) {
         Ok(archive) => {
             stats.deleted_archived_messages = archive.deleted_messages;
             stats.deleted_archived_files = archive.deleted_files;
-            if archive.skipped_invalid_timestamps > 0 {
-                eprintln!(
-                    "archive cleanup skipped {} rows with unparseable timestamps",
-                    archive.skipped_invalid_timestamps
-                );
-            }
+            stats.deleted_archived_files_on_disk = archive.deleted_files_on_disk;
         }
         Err(error) => eprintln!("archive cleanup failed: {error:#}"),
     }
