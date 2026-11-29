@@ -1,0 +1,16 @@
+[package]
+name = "lan-chat-release-verify"
+version = "1.4.1"
+edition.workspace = true
+rust-version.workspace = true
+description = "Verifies signed release assets independently of the Tauri CLI."
+
+[[bin]]
+name = "lan-chat-release-verify"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+base64 = "=0.22.1"
+clap = { version = "4", features = ["derive"] }
+minisign-verify = "=0.3.0"

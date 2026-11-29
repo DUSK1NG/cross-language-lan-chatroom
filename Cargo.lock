@@ -2787,6 +2787,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lan-chat-release-verify"
+version = "1.4.1"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "clap",
+ "minisign-verify",
+]
+
+[[package]]
 name = "lan-chat-server"
 version = "1.4.1"
 dependencies = [

@@ -1,5 +1,5 @@
 [workspace]
-members = ["protocol-rust", "server-rust", "desktop-rust", "crates/client-core", "apps/desktop/src-tauri", "tools/bootstrap"]
+members = ["protocol-rust", "server-rust", "desktop-rust", "crates/client-core", "apps/desktop/src-tauri", "tools/bootstrap", "tools/release-signing"]
 exclude = ["android/transport-rust"]
 resolver = "3"
 
