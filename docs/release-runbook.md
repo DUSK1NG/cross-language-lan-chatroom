@@ -42,7 +42,7 @@ npm exec --no-install tauri signer generate --ci -p "<私钥口令>" -w "<私钥
 
 | Environment | 机密 | 用途 |
 | --- | --- | --- |
-| `release-lan` | `UPDATER_PRIVATE_KEY`、`UPDATER_PRIVATE_KEY_PASSWORD` | LAN 版签名 |
+| `release` | `LANCHAT_UPDATER_PRIVATE_KEY`、`LANCHAT_UPDATER_PRIVATE_KEY_PASSWORD` | LAN 版签名。LAN 私钥只存在于这个环境，GitHub 不允许读回或复制 secret，所以 LAN 沿用原环境名与原 secret 名；该环境里**只能**保留这两项，否则 LAN 作业会拿到别的密钥 |
 | `release-online` | 同名机密，值为 Online 私钥 | Online 版签名 |
 | `release-android` | keystore、FCM 配置、预期证书 SHA-256 | APK 签名 |
 | `release-publish` | 无签名私钥 | 只创建草稿与上传资产 |

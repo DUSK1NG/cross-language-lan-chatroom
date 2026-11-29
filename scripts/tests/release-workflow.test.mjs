@@ -27,33 +27,55 @@ function job(name) {
 
 describe('release workflow edition isolation', () => {
   it('gives the desktop matrix job a per-edition Environment', () => {
+    const desktop = job('desktop');
     assert.match(
-      job('desktop'),
-      /environment: release-\$\{\{ matrix\.edition \}\}/,
-      'the desktop job must resolve its Environment from the matrix edition'
+      desktop,
+      /environment: \$\{\{ matrix\.environment \}\}/,
+      'the desktop job must resolve its Environment from the matrix entry'
     );
+    // LAN keeps the original `release` Environment (its key cannot be copied out of GitHub);
+    // Online has its own. They must stay distinct or one job would see both keys.
+    assert.match(desktop, /edition: lan\s+environment: release\s/);
+    assert.match(desktop, /edition: online\s+environment: release-online\s/);
   });
 
-  it('never names edition-specific private key secrets', () => {
+  it('never names the online key or legacy combined signing variables outside the online job', () => {
     for (const banned of [
-      'LANCHAT_UPDATER_PRIVATE_KEY',
       'LANCHAT_ONLINE_UPDATER_PRIVATE_KEY',
-      'LANCHAT_UPDATER_PRIVATE_KEY_PASSWORD',
       'LANCHAT_ONLINE_UPDATER_PRIVATE_KEY_PASSWORD',
       'LAN_SIGNING_KEY',
       'ONLINE_SIGNING_KEY'
     ]) {
       assert.ok(
         !workflow.includes(banned),
-        `${banned} must not appear: each edition owns a generic UPDATER_PRIVATE_KEY in its own Environment`
+        `${banned} must not appear: the online edition owns a generic UPDATER_PRIVATE_KEY in release-online`
       );
     }
   });
 
-  it('signs through the generic secret names only', () => {
+  it('only lets the LAN legs fall back to the original LAN secret names', () => {
+    const online = job('sign-sums-online');
+    assert.ok(
+      !online.includes('LANCHAT_UPDATER_PRIVATE_KEY'),
+      'the online checksum job must not name the LAN key'
+    );
+    assert.match(job('sign-sums-lan'), /secrets\.LANCHAT_UPDATER_PRIVATE_KEY\b/);
+  });
+
+  it('signs through the generic secret names first', () => {
     const desktop = job('desktop');
     assert.match(desktop, /secrets\.UPDATER_PRIVATE_KEY\b/);
     assert.match(desktop, /secrets\.UPDATER_PRIVATE_KEY_PASSWORD\b/);
+  });
+
+  it('writes the signing key to a file because sign.mjs reads a path, not a value', () => {
+    assert.ok(
+      !workflow.includes('UPDATER_PRIVATE_KEY_PATH'),
+      'a secret named *_KEY_PATH cannot exist on the runner; the key must be materialised from its value'
+    );
+    assert.match(job('desktop'), /updater-signing\.key/);
+    assert.match(job('sign-sums-lan'), /updater-signing\.key/);
+    assert.match(job('sign-sums-online'), /updater-signing\.key/);
   });
 
   it('never inherits secrets wholesale', () => {
@@ -99,7 +121,7 @@ describe('release workflow edition isolation', () => {
   it('signs the checksum manifest in one job per edition', () => {
     const lan = job('sign-sums-lan');
     const online = job('sign-sums-online');
-    assert.match(lan, /environment: release-lan/);
+    assert.match(lan, /environment: release\r?\n/);
     assert.match(online, /environment: release-online/);
     // Each job may only see its own edition's key path.
     assert.match(lan, /RELEASE_LAN_PRIVATE_KEY_PATH/);

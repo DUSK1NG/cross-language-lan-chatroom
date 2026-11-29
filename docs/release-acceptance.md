@@ -31,7 +31,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\package-installer.
 
 | 环境 | 内容 | 审批 |
 | --- | --- | --- |
-| `release-lan` | 通用机密 `UPDATER_PRIVATE_KEY` / `UPDATER_PRIVATE_KEY_PASSWORD`，值为 LAN 私钥 | 必需 |
+| `release` | `LANCHAT_UPDATER_PRIVATE_KEY` / `LANCHAT_UPDATER_PRIVATE_KEY_PASSWORD`，值为 LAN 私钥（沿用原名，GitHub 无法复制 secret）；此环境只能保留这两项 | 必需 |
 | `release-online` | 同名机密，值为 Online 私钥 | 必需 |
 | `release-android` | keystore、FCM 配置、预期证书 SHA-256 | 必需 |
 | `release-publish` | 无签名私钥 | 必需 |

@@ -49,11 +49,17 @@ jobs:
     needs: validate
     runs-on: windows-latest
     # Each matrix job resolves only its own Environment, so GitHub injects exactly one edition's
-    # signing key. A single shared `release` Environment would expose both keys to both jobs.
-    environment: release-${{ matrix.edition }}
+    # signing key. A single shared Environment would expose both keys to both jobs. The LAN key
+    # cannot be copied out of GitHub, so LAN keeps the original `release` Environment, which must
+    # hold the LAN key and nothing else.
+    environment: ${{ matrix.environment }}
     strategy:
       matrix:
-        edition: [lan, online]
+        include:
+          - edition: lan
+            environment: release
+          - edition: online
+            environment: release-online
     env:
       EDITION: ${{ matrix.edition }}
       RELEASE_VERSION: ${{ needs.validate.outputs.version }}
@@ -90,14 +96,19 @@ jobs:
       - run: ./scripts/package-installer.ps1 -Edition $env:EDITION -Version $env:RELEASE_VERSION
       - name: Sign installer, zip, Linux server and create edition manifest
         env:
-          # Generic names: the Environment for this matrix leg decides which key material arrives,
-          # so the workflow never names a specific edition's key.
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.UPDATER_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.UPDATER_PRIVATE_KEY_PASSWORD }}
-          RELEASE_LAN_PRIVATE_KEY_PATH: ${{ secrets.UPDATER_PRIVATE_KEY_PATH }}
-          RELEASE_ONLINE_PRIVATE_KEY_PATH: ${{ secrets.UPDATER_PRIVATE_KEY_PATH }}
+          # Generic names: the Environment for this matrix leg decides which key material arrives.
+          # The LANCHAT_* names are the LAN key's original names in the `release` Environment; in
+          # `release-online` they resolve to nothing, so a leg only ever sees its own key.
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.UPDATER_PRIVATE_KEY || secrets.LANCHAT_UPDATER_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.UPDATER_PRIVATE_KEY_PASSWORD || secrets.LANCHAT_UPDATER_PRIVATE_KEY_PASSWORD }}
         run: |
           if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) { throw 'Update private key is missing' }
+          # tools/release-signing/sign.mjs reads the key from a file, so materialise it for this
+          # job only. The runner is ephemeral and the file is removed below as well.
+          $keyFile = Join-Path $env:RUNNER_TEMP 'updater-signing.key'
+          [System.IO.File]::WriteAllText($keyFile, $env:TAURI_SIGNING_PRIVATE_KEY)
+          $env:RELEASE_LAN_PRIVATE_KEY_PATH = $keyFile
+          $env:RELEASE_ONLINE_PRIVATE_KEY_PATH = $keyFile
           $installer = if ($env:EDITION -eq 'online') { 'LANChat-Online-Setup-x64.exe' } else { 'LANChat-Setup-x64.exe' }
           $zip = if ($env:EDITION -eq 'online') { 'LANChat-Online-Windows-x64.zip' } else { 'LANChat-Desktop-Windows-x64.zip' }
           # Both the installer and the portable zip are signed, so a user downloading either form
@@ -117,6 +128,7 @@ jobs:
           }
           node scripts/make-updater-manifest.mjs $env:RELEASE_TAG release "docs/release-notes/v$env:RELEASE_VERSION.md" $env:EDITION
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Remove-Item -LiteralPath $keyFile -Force
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: desktop-${{ matrix.edition }}
@@ -245,7 +257,8 @@ jobs:
   sign-sums-lan:
     needs: [validate, checksums]
     runs-on: ubuntu-latest
-    environment: release-lan
+    # The LAN key keeps its original Environment; see the note on the desktop job.
+    environment: release
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
@@ -261,9 +274,14 @@ jobs:
       - run: pnpm --dir tools/release-signing install --frozen-lockfile
       - name: Sign the checksum manifest
         env:
-          RELEASE_LAN_PRIVATE_KEY_PATH: ${{ secrets.UPDATER_PRIVATE_KEY_PATH }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.UPDATER_PRIVATE_KEY_PASSWORD }}
+          LAN_KEY: ${{ secrets.UPDATER_PRIVATE_KEY || secrets.LANCHAT_UPDATER_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.UPDATER_PRIVATE_KEY_PASSWORD || secrets.LANCHAT_UPDATER_PRIVATE_KEY_PASSWORD }}
         run: |
+          test -n "$LAN_KEY"
+          umask 077
+          printf '%s' "$LAN_KEY" > "$RUNNER_TEMP/updater-signing.key"
+          export RELEASE_LAN_PRIVATE_KEY_PATH="$RUNNER_TEMP/updater-signing.key"
+          trap 'rm -f "$RUNNER_TEMP/updater-signing.key"' EXIT
           node tools/release-signing/sign.mjs --file release/SHA256SUMS --version "${{ needs.validate.outputs.version }}" --edition lan
           mv release/SHA256SUMS.sig "release/SHA256SUMS.lan.sig"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -291,9 +309,14 @@ jobs:
       - run: pnpm --dir tools/release-signing install --frozen-lockfile
       - name: Sign the checksum manifest
         env:
-          RELEASE_ONLINE_PRIVATE_KEY_PATH: ${{ secrets.UPDATER_PRIVATE_KEY_PATH }}
+          ONLINE_KEY: ${{ secrets.UPDATER_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.UPDATER_PRIVATE_KEY_PASSWORD }}
         run: |
+          test -n "$ONLINE_KEY"
+          umask 077
+          printf '%s' "$ONLINE_KEY" > "$RUNNER_TEMP/updater-signing.key"
+          export RELEASE_ONLINE_PRIVATE_KEY_PATH="$RUNNER_TEMP/updater-signing.key"
+          trap 'rm -f "$RUNNER_TEMP/updater-signing.key"' EXIT
           node tools/release-signing/sign.mjs --file release/SHA256SUMS --version "${{ needs.validate.outputs.version }}" --edition online
           mv release/SHA256SUMS.sig "release/SHA256SUMS.online.sig"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
