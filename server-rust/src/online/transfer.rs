@@ -733,6 +733,12 @@ pub fn cleanup_maintenance(
             stats.deleted_archived_messages = archive.deleted_messages;
             stats.deleted_archived_files = archive.deleted_files;
             stats.deleted_archived_files_on_disk = archive.deleted_files_on_disk;
+            if archive.failed_files > 0 {
+                eprintln!(
+                    "archive cleanup could not remove {} files; will retry next run",
+                    archive.failed_files
+                );
+            }
         }
         Err(error) => eprintln!("archive cleanup failed: {error:#}"),
     }

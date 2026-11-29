@@ -170,3 +170,37 @@ git push origin vX.Y.Z
 在 AstrBot 管理面板新增 LAN Chat 消息平台，填写服务器地址 `host`、端口 `port`、证书对应的主机名 `tls_name`、账号名 `username` 和用户代码 `user_code`。使用私有 CA 或局域网自签证书时，在 `certificate` 填写 AstrBot 所在机器可读的证书路径。在线模式需开启 `online`，填写已注册账号的密码和 `allowed_user_codes` 白名单。
 
 保存后在管理面板手动启用适配器。线上服务器已有配置时，运行 `sudo systemctl start lan-chat-astrbot.service` 手动启动，使用 `systemctl is-active lan-chat-astrbot.service` 检查状态。
+
+## 备份与恢复
+
+`lan-chat-backup` 随 Release 一起发布（`lan-chat-backup-linux-x86_64`），不需要在服务器上编译。它用 SQLite 在线备份 API 读取一致快照，所以**服务运行时**也能安全备份——WAL 里尚未 checkpoint 的提交会一起进备份，直接复制 `chat.db` 则会丢。
+
+先验证下载到的二进制签名，再执行：
+
+```bash
+# 在线备份：每次在备份根下创建一个带时间戳的目录
+/tmp/lan-chat-backup backup \
+  --db /var/lib/lan-chat \
+  --out /var/backups/lan-chat \
+  --bot-key-file /etc/lan-chat/bot-key \
+  --keep 30
+
+# 独立校验（只读，任何不一致都以非零退出）
+/tmp/lan-chat-backup verify --backup /var/backups/lan-chat/2026-11-29T10-20-30Z
+```
+
+备份目录固定包含 `chat.db`、`attachments/`、`certs/`、`device-secret`，以及可选的 `bot-key.json` 和 `manifest.json` 清单。清单记录每个文件的 SHA-256；`verify` 会拒绝路径穿越、符号链接、清单外文件和摘要不符。
+
+**恢复前必须先停住服务**，再执行：
+
+```bash
+sudo systemctl stop lan-chat-online.service
+/tmp/lan-chat-backup restore \
+  --backup /var/backups/lan-chat/2026-11-29T10-20-30Z \
+  --target-root /var/lib/lan-chat \
+  --replace-stopped
+```
+
+恢复会把现有数据改名为 `<目录名>.previous-<时间戳>` 保留，先写 `.restore-partial-*` 暂存目录、校验通过后才原子替换。任何一步失败都保留原目标。恢复完成后先跑一次 `verify --backup <恢复后的目录>` 确认，再启动服务。
+
+备份含私钥与设备绑定密钥，必须加密存放并限制 ACL（例如 `chown root:root` + `chmod 600`，或放在 LUKS/受控的备份存储上）。保留期清理（`--keep N`）只删除目录名符合本工具时间戳格式、且清单校验通过的旧备份，最新一份永不删除。

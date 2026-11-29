@@ -67,6 +67,7 @@ node scripts/check-version.mjs
 | `LANChat-Online-Setup-x64.exe` | `.sig` |
 | `LANChat-Online-Windows-x64.zip` | `.sig` |
 | `lan-chat-server-linux-x86_64` | `.sig` |
+| `lan-chat-backup-linux-x86_64` | `.sig` |
 | `SHA256SUMS` | `SHA256SUMS.lan.sig` 与 `SHA256SUMS.online.sig` |
 
 `LANChat-Android-arm64.apk` 由固定证书指纹校验，并与上述资产一起纳入 `SHA256SUMS`。

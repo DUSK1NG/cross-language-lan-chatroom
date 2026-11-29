@@ -2733,6 +2733,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "lan-chat-backup"
+version = "1.4.1"
+dependencies = [
+ "anyhow",
+ "clap",
+ "fs2",
+ "ring",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
 name = "lan-chat-client-core"
 version = "0.1.0"
 dependencies = [

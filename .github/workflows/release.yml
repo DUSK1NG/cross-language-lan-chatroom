@@ -110,6 +110,11 @@ jobs:
             node tools/release-signing/sign.mjs --file "release/lan-chat-server-linux-x86_64" --version $env:RELEASE_VERSION --edition $env:EDITION
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
+          # 备份工具与服务器同版发布：运维必须能验证下载到的二进制。
+          if (Test-Path "release/lan-chat-backup-linux-x86_64") {
+            node tools/release-signing/sign.mjs --file "release/lan-chat-backup-linux-x86_64" --version $env:RELEASE_VERSION --edition $env:EDITION
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
           node scripts/make-updater-manifest.mjs $env:RELEASE_TAG release "docs/release-notes/v$env:RELEASE_VERSION.md" $env:EDITION
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -189,15 +194,18 @@ jobs:
       - name: Build the server once, publish the binary
         run: |
           # Deployments consume this artifact; nothing compiles on the production host.
-          cargo build --locked --release -p lan-chat-server
+          cargo build --locked --release -p lan-chat-server -p lan-chat-backup
           mkdir -p release
           cp target/release/lan-chat-server release/lan-chat-server-linux-x86_64
-          chmod +x release/lan-chat-server-linux-x86_64
-          sha256sum release/lan-chat-server-linux-x86_64
+          cp target/release/lan-chat-backup release/lan-chat-backup-linux-x86_64
+          chmod +x release/lan-chat-server-linux-x86_64 release/lan-chat-backup-linux-x86_64
+          sha256sum release/lan-chat-server-linux-x86_64 release/lan-chat-backup-linux-x86_64
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: linux-server
-          path: release/lan-chat-server-linux-x86_64
+          path: |
+            release/lan-chat-server-linux-x86_64
+            release/lan-chat-backup-linux-x86_64
           if-no-files-found: error
 
   checksums:
@@ -223,7 +231,8 @@ jobs:
             latest-lan.json \
             latest-online.json \
             LANChat-Android-arm64.apk \
-            lan-chat-server-linux-x86_64 > SHA256SUMS
+            lan-chat-server-linux-x86_64 \
+            lan-chat-backup-linux-x86_64 > SHA256SUMS
           cat SHA256SUMS
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

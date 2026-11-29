@@ -82,8 +82,12 @@ export function verifyReleaseAssets({ releaseDir, edition, verifier, publicKey, 
   const present = new Set(readdirSync(releaseDir));
 
   const required = [DESKTOP[edition].installer, DESKTOP[edition].zip];
-  // Linux server and Android APK ship in every edition's release.
-  for (const name of ['lan-chat-server-x86_64-unknown-linux-gnu', 'LANChat-Android-arm64.apk']) {
+  // Linux server, backup tool and Android APK ship in every edition's release.
+  for (const name of [
+    'lan-chat-server-linux-x86_64',
+    'lan-chat-backup-linux-x86_64',
+    'LANChat-Android-arm64.apk'
+  ]) {
     if (present.has(name)) required.push(name);
   }
 

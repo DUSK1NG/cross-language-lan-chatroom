@@ -2,24 +2,27 @@
 //!
 //! 设计约束：归档是**先复制、后删除**的两阶段操作。
 //!
-//! 1. 附件与图片先**复制**到归档目录（临时文件 + 校验 + 原子重命名），此时活跃数据完全不动。
+//! 1. 附件与图片先**复制**到归档目录的暂存区（`.staging/`），校验长度与摘要后原子重命名到
+//!    正式路径。此时活跃数据完全不动。
 //! 2. 同一个事务里登记 `file_archive` / `message_archive` 并删除活跃行，然后由调用方提交。
 //! 3. 提交之后源文件才成为孤儿，由 `online` 的维护任务回收。
 //!
 //! 这样任何一步失败（写盘错误、事务回滚、进程崩溃）都只会留下**多余的归档副本**，不会出现
 //! 「活跃行还在但文件已被搬走」的坏状态。回滚留下的归档孤儿由 [`cleanup`] 的核对阶段回收。
 //!
-//! 预算语义：归档预算或磁盘余量不足时**不报错、不裁剪**，活跃表暂时超过窗口上限，统计里记
-//! `skipped_bytes`。聊天可用性优先于裁剪进度。
+//! 任何一条消息只要**无法完整归档**（源文件缺失、摘要不符），就整条跳过、留在活跃表里，
+//! 绝不删除。归档是尽力而为的：宁可活跃表超限，也不丢数据、不阻塞发送。
 
 use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::OnceLock,
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{Context, Result, ensure};
+use lan_chat_protocol::ONLINE_CHUNK_BYTES;
 use ring::digest::{Context as Digest, SHA256};
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -69,6 +72,8 @@ pub fn config() -> ArchiveConfig {
 pub struct ArchiveStats {
     pub archived_messages: u64,
     pub archived_files: u64,
+    /// 因无法完整归档（源文件缺失、摘要不符）而**跳过**的消息数；这些行仍在活跃表里。
+    pub skipped_messages: u64,
     /// 因归档预算或磁盘余量不足而**未**归档的字节数；非零表示本次没有裁剪。
     pub skipped_bytes: u64,
 }
@@ -77,7 +82,7 @@ pub struct ArchiveStats {
 ///
 /// 列与 `chat_messages` 一一对齐（含 `crypto_json`、`room`、`target_code` 与图片元数据），
 /// 保证归档行是可完整恢复的，而不只是一段可读文本。
-const SCHEMA: &str = "
+const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS message_archive (
     source_id INTEGER PRIMARY KEY,
     kind TEXT NOT NULL,
@@ -100,14 +105,10 @@ CREATE TABLE IF NOT EXISTS message_archive (
     online_file_size INTEGER NOT NULL DEFAULT 0,
     storage_counted INTEGER NOT NULL DEFAULT 0,
     archived_at TEXT NOT NULL,
-    archived_at_secs INTEGER NOT NULL,
+    archived_at_secs INTEGER NOT NULL DEFAULT 0,
     archive_reason TEXT NOT NULL DEFAULT 'conversation-limit',
     archive_state TEXT NOT NULL DEFAULT 'ready'
 );
-CREATE INDEX IF NOT EXISTS message_archive_conversation
-    ON message_archive(conversation_key, source_id);
-CREATE INDEX IF NOT EXISTS message_archive_ttl
-    ON message_archive(archived_at_secs);
 CREATE TABLE IF NOT EXISTS file_archive (
     message_source_id INTEGER NOT NULL,
     kind TEXT NOT NULL,
@@ -117,25 +118,79 @@ CREATE TABLE IF NOT EXISTS file_archive (
     sha256 TEXT NOT NULL,
     path TEXT NOT NULL,
     archived_at TEXT NOT NULL,
-    archived_at_secs INTEGER NOT NULL,
+    archived_at_secs INTEGER NOT NULL DEFAULT 0,
     archive_state TEXT NOT NULL DEFAULT 'ready',
     PRIMARY KEY (message_source_id, kind)
 );
+";
+
+const INDEXES: &str = "
+CREATE INDEX IF NOT EXISTS message_archive_conversation
+    ON message_archive(conversation_key, source_id);
+CREATE INDEX IF NOT EXISTS message_archive_ttl
+    ON message_archive(archived_at_secs);
 CREATE INDEX IF NOT EXISTS file_archive_ttl
     ON file_archive(archived_at_secs);
 CREATE INDEX IF NOT EXISTS file_archive_path
     ON file_archive(path);
 ";
 
-/// 建表。重复执行是安全的（`IF NOT EXISTS`）。
+/// 归档表在 1.4.1 开发期迭代过列集合。`CREATE TABLE IF NOT EXISTS` 不会补列，所以对已存在的
+/// 旧表逐列 `ALTER TABLE`，避免升级后启动直接失败。
+const MESSAGE_ARCHIVE_COLUMNS: &[(&str, &str)] = &[
+    ("room", "TEXT"),
+    ("target_code", "TEXT"),
+    ("crypto_json", "TEXT"),
+    ("online_image_ref", "TEXT"),
+    ("online_image_size", "INTEGER"),
+    ("online_image_sha256", "TEXT"),
+    ("online_file_size", "INTEGER NOT NULL DEFAULT 0"),
+    ("storage_counted", "INTEGER NOT NULL DEFAULT 0"),
+    ("archived_at_secs", "INTEGER NOT NULL DEFAULT 0"),
+];
+
+const FILE_ARCHIVE_COLUMNS: &[(&str, &str)] = &[("archived_at_secs", "INTEGER NOT NULL DEFAULT 0")];
+
+fn ensure_columns(db: &Connection, table: &str, columns: &[(&str, &str)]) -> Result<()> {
+    let existing: Vec<String> = {
+        let mut statement = db.prepare(&format!(
+            "SELECT name FROM pragma_table_info('{}')",
+            table.replace('\'', "''")
+        ))?;
+        statement
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (column, kind) in columns {
+        if existing.iter().any(|name| name == column) {
+            continue;
+        }
+        db.execute_batch(&format!(
+            "ALTER TABLE {} ADD COLUMN {column} {kind}",
+            table.replace('\'', "''")
+        ))
+        .with_context(|| format!("为 {table} 补列 {column}"))?;
+    }
+    Ok(())
+}
+
+fn migrate_with(db: &Connection) -> Result<()> {
+    db.execute_batch(TABLES).context("创建归档表")?;
+    ensure_columns(db, "message_archive", MESSAGE_ARCHIVE_COLUMNS)?;
+    ensure_columns(db, "file_archive", FILE_ARCHIVE_COLUMNS)?;
+    db.execute_batch(INDEXES).context("创建归档索引")?;
+    Ok(())
+}
+
+/// 建表。重复执行是安全的。
 #[cfg(test)]
 pub fn migrate(db: &Connection) -> Result<()> {
-    db.execute_batch(SCHEMA).context("创建归档表")
+    migrate_with(db)
 }
 
 /// 同上，用于已经开启事务的调用点（`Store::open_mode`）。
 pub(crate) fn migrate_tx(tx: &Connection) -> Result<()> {
-    tx.execute_batch(SCHEMA).context("创建归档表")
+    migrate_with(tx)
 }
 
 /// 归档根目录：`<数据库目录>/archive`。
@@ -149,6 +204,12 @@ pub fn root(db: &Connection) -> Result<PathBuf> {
         .and_then(|value| value.parent().map(Path::to_path_buf))
         .context("无法确定归档目录：数据库是内存库")?;
     Ok(base.join("archive"))
+}
+
+/// 暂存区。放在独立子目录里，正式路径永远不会与暂存文件同名——
+/// 否则一个叫 `report.partial` 的附件会和它自己的暂存文件撞名，被当成「已归档」而删掉。
+fn staging_root(archive_root: &Path) -> PathBuf {
+    archive_root.join(".staging")
 }
 
 /// 累计已归档字节：附件与图片的 `size` 加上消息正文的字节数。
@@ -166,32 +227,47 @@ pub fn used_bytes(db: &Connection) -> Result<u64> {
     Ok(files.saturating_add(messages).max(0) as u64)
 }
 
-/// 在**删除任何活跃行之前**确认本次归档放得下。
+/// 在**删除任何活跃行之前**确认本次归档放得下。不足时返回 `Err`。
 ///
-/// 与 `online::storage` 的预算检查同构：先比归档预算，再看磁盘余量。返回 `Err` 时调用方必须
-/// 放弃本次裁剪，保留活跃消息。
+/// 生产路径用 [`capacity_shortfall`] 区分「放不下」与「真故障」；这里只保留给测试断言用。
+#[cfg(test)]
 pub fn ensure_capacity(tx: &Connection, add_bytes: i64, config: &ArchiveConfig) -> Result<()> {
     ensure!(add_bytes >= 0, "归档字节数不能为负");
+    match capacity_shortfall(tx, add_bytes as u64, config)? {
+        None => Ok(()),
+        Some(bytes) => {
+            let used = used_bytes(tx)?;
+            anyhow::bail!(
+                "归档预算不足：已用 {used} 字节，本次需要 {bytes} 字节，预算 {} 字节",
+                config.budget_bytes
+            )
+        }
+    }
+}
+
+/// 容量预检。`Some(bytes)` 表示放不下（业务上的「跳过」），`Err` 表示真正的故障。
+///
+/// 分开这两种情况，才不会把数据库错误当成「预算不足」静默吞掉。
+fn capacity_shortfall(
+    tx: &Connection,
+    add_bytes: u64,
+    config: &ArchiveConfig,
+) -> Result<Option<u64>> {
     let used = used_bytes(tx)?;
-    let total = used.saturating_add(add_bytes as u64);
-    ensure!(
-        total <= config.budget_bytes,
-        "归档预算不足：已用 {used} 字节，本次需要 {add_bytes} 字节，预算 {} 字节",
-        config.budget_bytes
-    );
+    if used.saturating_add(add_bytes) > config.budget_bytes {
+        return Ok(Some(add_bytes));
+    }
     if config.min_disk_free_bytes > 0 {
         let root = root(tx)?;
-        // 先建目录再探测：否则相对数据库路径下 `Path::new(\"\")` 会让余量检查被静默跳过。
+        // 先建目录再探测：否则相对数据库路径下余量检查会被静默跳过。
         fs::create_dir_all(&root).with_context(|| format!("创建归档目录 {}", root.display()))?;
         let free = fs2::available_space(&root)
             .with_context(|| format!("读取归档所在卷余量 {}", root.display()))?;
-        ensure!(
-            free >= config.min_disk_free_bytes.saturating_add(add_bytes as u64),
-            "归档所在磁盘余量不足：剩余 {free} 字节，需要保留 {} 字节",
-            config.min_disk_free_bytes
-        );
+        if free < config.min_disk_free_bytes.saturating_add(add_bytes) {
+            return Ok(Some(add_bytes));
+        }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// 归档一条消息：写入 `message_archive` 后从 `chat_messages` 删除。
@@ -223,11 +299,9 @@ pub fn archive_message(tx: &Connection, source_id: i64, archived_at: &str) -> Re
             |row| row.get(0),
         )?;
         ensure!(archived, "归档行 {source_id} 写入失败但未报错");
-        tx.execute("DELETE FROM chat_messages WHERE id=?1", [source_id])?;
-        return Ok(false);
     }
     tx.execute("DELETE FROM chat_messages WHERE id=?1", [source_id])?;
-    Ok(true)
+    Ok(inserted != 0)
 }
 
 /// 校验归档文件路径落在归档根目录内，拒绝 `..` 与绝对路径穿越。
@@ -270,24 +344,6 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// 把临时文件原子地放到目标位置。目标已存在时先校验内容，一致就复用，不一致才覆盖。
-fn commit_staged(staging: &Path, target: &Path, size: u64, sha256: &str) -> Result<()> {
-    if target.exists() {
-        let existing =
-            fs::metadata(target).with_context(|| format!("读取归档文件 {}", target.display()))?;
-        if existing.len() == size && file_sha256(target)? == sha256 {
-            fs::remove_file(staging).ok();
-            return Ok(());
-        }
-        // 截断或损坏的旧副本：删掉再放新的，不能因为「文件存在」就当成已归档。
-        fs::remove_file(target)
-            .with_context(|| format!("删除损坏的归档文件 {}", target.display()))?;
-    }
-    fs::rename(staging, target)
-        .with_context(|| format!("重命名归档文件到 {}", target.display()))?;
-    Ok(())
-}
-
 fn file_sha256(path: &Path) -> Result<String> {
     let mut file = fs::File::open(path).with_context(|| format!("打开 {}", path.display()))?;
     let mut hasher = Digest::new(&SHA256);
@@ -304,10 +360,53 @@ fn file_sha256(path: &Path) -> Result<String> {
     Ok(hex(hasher.finish().as_ref()))
 }
 
+/// 把暂存文件原子地放到目标位置。目标已存在时先校验内容，一致就复用并刷新修改时间，
+/// 不一致才覆盖——不能因为「文件存在」就当成已归档，否则截断的旧副本会被永久保留。
+fn commit_staged(staging: &Path, target: &Path) -> Result<()> {
+    if target.exists() {
+        let (staged_size, staged_sha) = (file_size(staging)?, file_sha256(staging)?);
+        let existing_size = file_size(target)?;
+        if existing_size == staged_size && file_sha256(target)? == staged_sha {
+            // 复用已有副本时刷新 mtime：否则它看起来「很旧」，孤儿回收会立刻把它当成残留删掉。
+            touch(target)?;
+            fs::remove_file(staging).ok();
+            return Ok(());
+        }
+        fs::remove_file(target)
+            .with_context(|| format!("删除损坏的归档文件 {}", target.display()))?;
+    }
+    fs::rename(staging, target)
+        .with_context(|| format!("重命名归档文件到 {}", target.display()))?;
+    Ok(())
+}
+
+fn file_size(path: &Path) -> Result<u64> {
+    Ok(fs::metadata(path)
+        .with_context(|| format!("读取 {}", path.display()))?
+        .len())
+}
+
+fn touch(path: &Path) -> Result<()> {
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .with_context(|| format!("打开 {}", path.display()))?;
+    file.set_modified(SystemTime::now())
+        .with_context(|| format!("刷新 {} 的修改时间", path.display()))?;
+    Ok(())
+}
+
 /// 一次归档写入磁盘的结果。
 struct Staged {
     size: u64,
     sha256: String,
+}
+
+fn new_staging_path(archive_root: &Path) -> Result<PathBuf> {
+    let directory = staging_root(archive_root);
+    fs::create_dir_all(&directory)
+        .with_context(|| format!("创建归档暂存目录 {}", directory.display()))?;
+    Ok(directory.join(format!("{}.tmp", uuid::Uuid::new_v4())))
 }
 
 /// 把源文件复制到 `staging`，边写边算摘要。
@@ -342,16 +441,24 @@ fn stage_from_file(source: &Path, staging: &Path) -> Result<Staged> {
 }
 
 /// 把旧版分块附件（数据在 `online_file_chunks`）写成归档文件。
-fn stage_from_chunks(db: &Connection, file_id: &str, staging: &Path) -> Result<Staged> {
+///
+/// 逐块校验偏移连续：缺块时宁可整条跳过，也不要归档一段拼接错误的内容。
+fn stage_from_chunks(db: &Connection, file_id: &str, staging: &Path) -> Result<Option<Staged>> {
     let mut writer = fs::File::create(staging)
         .with_context(|| format!("创建归档临时文件 {}", staging.display()))?;
     let mut hasher = Digest::new(&SHA256);
     let mut size = 0u64;
-    let mut statement =
-        db.prepare("SELECT data FROM online_file_chunks WHERE file_id=?1 ORDER BY chunk_index")?;
+    let mut statement = db.prepare(
+        "SELECT chunk_index,data FROM online_file_chunks WHERE file_id=?1 ORDER BY chunk_index",
+    )?;
     let mut rows = statement.query([file_id])?;
     while let Some(row) = rows.next()? {
-        let bytes: Vec<u8> = row.get(0)?;
+        let index: i64 = row.get(0)?;
+        let bytes: Vec<u8> = row.get(1)?;
+        if index * ONLINE_CHUNK_BYTES != size as i64 {
+            eprintln!("旧版附件 {file_id} 分块不连续，跳过归档");
+            return Ok(None);
+        }
         hasher.update(&bytes);
         writer
             .write_all(&bytes)
@@ -361,15 +468,13 @@ fn stage_from_chunks(db: &Connection, file_id: &str, staging: &Path) -> Result<S
     writer
         .sync_all()
         .with_context(|| format!("同步归档临时文件 {}", staging.display()))?;
-    Ok(Staged {
+    Ok(Some(Staged {
         size,
         sha256: hex(hasher.finish().as_ref()),
-    })
+    }))
 }
 
-/// 归档一个附件。返回 `true` 表示写了归档文件。
-///
-/// 源数据已经不存在时只告警并返回 `false`——此时已经没有可丢的数据，不能因此让裁剪永久卡住。
+/// 归档一个附件。`None` 表示源数据不可用，调用方必须整条跳过这条消息。
 fn archive_attachment(
     db: &Connection,
     archive_root: &Path,
@@ -378,7 +483,7 @@ fn archive_attachment(
     name: &str,
     archived_at: &str,
     archived_at_secs: i64,
-) -> Result<bool> {
+) -> Result<Option<()>> {
     let (expected_size, expected_sha256): (i64, Option<String>) = db
         .query_row(
             "SELECT size,disk_sha256 FROM online_files WHERE id=?1",
@@ -393,31 +498,32 @@ fn archive_attachment(
     let target = safe_path(archive_root, &relative)?;
     let parent = target.parent().context("归档文件路径缺少父目录")?;
     fs::create_dir_all(parent).with_context(|| format!("创建归档目录 {}", parent.display()))?;
-    let staging = target.with_extension("partial");
+    let staging = new_staging_path(archive_root)?;
 
     let staged = if source.is_file() {
         stage_from_file(&source, &staging)?
     } else {
-        // 旧版分块附件：`disk_backed=0` 时数据只在 `online_file_chunks` 里。
-        stage_from_chunks(db, file_id, &staging)?
+        match stage_from_chunks(db, file_id, &staging)? {
+            Some(staged) => staged,
+            None => {
+                fs::remove_file(&staging).ok();
+                return Ok(None);
+            }
+        }
     };
-    if staged.size == 0 && expected_size != 0 {
+    let mismatch = staged.size != expected_size.max(0) as u64
+        || expected_sha256
+            .as_ref()
+            .is_some_and(|expected| expected != &staged.sha256);
+    if mismatch {
         fs::remove_file(&staging).ok();
-        anyhow::bail!("附件 {file_id} 源数据缺失（期望 {expected_size} 字节），保留活跃消息");
-    }
-    ensure!(
-        staged.size == expected_size as u64,
-        "附件 {file_id} 长度不一致：归档 {} 字节，数据库 {expected_size} 字节",
-        staged.size
-    );
-    if let Some(expected) = &expected_sha256 {
-        ensure!(
-            &staged.sha256 == expected,
-            "附件 {file_id} 摘要不一致：归档 {} 数据库 {expected}",
-            staged.sha256
+        eprintln!(
+            "附件 {file_id} 归档内容与数据库记录不一致（归档 {} 字节 / 期望 {expected_size} 字节），跳过消息 {message_id}",
+            staged.size
         );
+        return Ok(None);
     }
-    commit_staged(&staging, &target, staged.size, &staged.sha256)?;
+    commit_staged(&staging, &target)?;
     db.execute(
         "INSERT OR REPLACE INTO file_archive
             (message_source_id,kind,source_ref,name,size,sha256,path,archived_at,archived_at_secs,
@@ -434,10 +540,10 @@ fn archive_attachment(
             archived_at_secs
         ],
     )?;
-    Ok(true)
+    Ok(Some(()))
 }
 
-/// 归档一条消息的图片。返回 `true` 表示写了归档文件。
+/// 归档一条消息的图片。`None` 表示源文件不可用，调用方必须整条跳过这条消息。
 fn archive_image(
     db: &Connection,
     archive_root: &Path,
@@ -445,21 +551,20 @@ fn archive_image(
     reference: &str,
     archived_at: &str,
     archived_at_secs: i64,
-) -> Result<bool> {
+) -> Result<Option<()>> {
     let source_root = crate::online::files::root(db)?;
     let source = crate::online::files::image_path(&source_root, reference)?;
     if !source.is_file() {
-        // 图片文件已经不在：没有可丢的数据，但要留痕，避免静默。
-        eprintln!("归档图片 {reference} 时源文件缺失，仅归档消息行");
-        return Ok(false);
+        eprintln!("归档图片 {reference} 时源文件缺失，跳过消息 {message_id}");
+        return Ok(None);
     }
     let relative = format!("images/{message_id}-{}", sanitize(reference));
     let target = safe_path(archive_root, &relative)?;
     let parent = target.parent().context("归档图片路径缺少父目录")?;
     fs::create_dir_all(parent).with_context(|| format!("创建归档目录 {}", parent.display()))?;
-    let staging = target.with_extension("partial");
+    let staging = new_staging_path(archive_root)?;
     let staged = stage_from_file(&source, &staging)?;
-    commit_staged(&staging, &target, staged.size, &staged.sha256)?;
+    commit_staged(&staging, &target)?;
     db.execute(
         "INSERT OR REPLACE INTO file_archive
             (message_source_id,kind,source_ref,name,size,sha256,path,archived_at,archived_at_secs,
@@ -475,7 +580,7 @@ fn archive_image(
             archived_at_secs
         ],
     )?;
-    Ok(true)
+    Ok(Some(()))
 }
 
 /// 一次裁剪最多归档多少条消息。
@@ -483,6 +588,15 @@ fn archive_image(
 /// 裁剪跑在发送请求的写事务里，必须有上界，否则升级后第一次裁剪会长时间持锁。
 /// 超出的部分在后续发送中逐步追平。
 const PRUNE_BATCH: i64 = 512;
+
+/// 裁剪候选的 WHERE 子句（含 `keep` 参数占位）。
+const CANDIDATE_PREDICATE: &str = "
+    kind=?1 AND conversation_key=?2
+      AND (kind='online_group' OR delivery_state<>'sent' OR recalled=1
+           OR EXISTS (SELECT 1 FROM server_mode WHERE mode='lan'))
+      AND id NOT IN (
+          SELECT id FROM chat_messages WHERE kind=?1 AND conversation_key=?2
+          ORDER BY id DESC LIMIT ?3)";
 
 /// 会话裁剪：保留最新 `keep` 条，其余先归档再删除。
 ///
@@ -520,32 +634,25 @@ fn prune_in(
 ) -> Result<ArchiveStats> {
     // 一次取出有界批次，同时拿到正文字节数——不需要再拼 `IN (...)` 占位符，避免超出
     // SQLite 的变量上限让裁剪永久失败。
-    let candidates: Vec<(i64, i64)> = {
-        let mut statement = db.prepare(
-            "SELECT id, length(CAST(content AS BLOB)) FROM chat_messages
-             WHERE kind=?1 AND conversation_key=?2
-               AND (kind='online_group' OR delivery_state<>'sent' OR recalled=1
-                    OR EXISTS (SELECT 1 FROM server_mode WHERE mode='lan'))
-               AND id NOT IN (
-                   SELECT id FROM chat_messages WHERE kind=?1 AND conversation_key=?2
-                   ORDER BY id DESC LIMIT ?3)
-             ORDER BY id ASC LIMIT ?4",
-        )?;
+    let candidates: Vec<i64> = {
+        let sql = format!(
+            "SELECT id FROM chat_messages WHERE {CANDIDATE_PREDICATE} ORDER BY id ASC LIMIT ?4"
+        );
+        let mut statement = db.prepare(&sql)?;
         statement
-            .query_map(params![kind, key, keep, PRUNE_BATCH], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })?
+            .query_map(params![kind, key, keep, PRUNE_BATCH], |row| row.get(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
     if candidates.is_empty() {
         return Ok(ArchiveStats::default());
     }
 
-    let bytes: i64 = candidates.iter().map(|(_, size)| *size).sum();
-    if ensure_capacity(db, bytes, config).is_err() {
+    // 预检必须把附件与图片也算进去，否则一个大附件就能绕过预算与磁盘余量保护。
+    let bytes = candidate_bytes(db, kind, key, keep)?;
+    if let Some(skipped) = capacity_shortfall(db, bytes, config)? {
         // 预算不足：本次不裁剪，活跃消息一条不动，等运维调大预算或清理归档。
         return Ok(ArchiveStats {
-            skipped_bytes: bytes.max(0) as u64,
+            skipped_bytes: skipped,
             ..ArchiveStats::default()
         });
     }
@@ -554,8 +661,9 @@ fn prune_in(
     let archived_at_secs = parse_rfc3339_secs(&archived_at).context("归档时间戳无法解析")?;
     let mut stats = ArchiveStats::default();
     let archive_root = root(db)?;
-    for (id, _) in &candidates {
-        // 先把附件和图片复制进归档目录。这一步失败会向上传播并回滚事务，活跃行原封不动。
+    for id in &candidates {
+        // 先把附件和图片复制进归档目录。任何一步无法完成都整条跳过，活跃行保留。
+        let mut archivable = true;
         if let Some(file_id) = attachment_for(db, *id)? {
             let name: String = db.query_row(
                 "SELECT name FROM online_files WHERE id=?1",
@@ -570,29 +678,43 @@ fn prune_in(
                 &name,
                 &archived_at,
                 archived_at_secs,
-            )? {
+            )?
+            .is_some()
+            {
                 stats.archived_files += 1;
+            } else {
+                archivable = false;
             }
         }
-        let reference: Option<String> = db
-            .query_row(
-                "SELECT online_image_ref FROM chat_messages WHERE id=?1",
-                [*id],
-                |row| row.get(0),
-            )
-            .optional()?
-            .flatten();
-        if let Some(reference) = reference
-            && archive_image(
-                db,
-                &archive_root,
-                *id,
-                &reference,
-                &archived_at,
-                archived_at_secs,
-            )?
-        {
-            stats.archived_files += 1;
+        if archivable {
+            let reference: Option<String> = db
+                .query_row(
+                    "SELECT online_image_ref FROM chat_messages WHERE id=?1",
+                    [*id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            if let Some(reference) = reference.as_deref() {
+                if archive_image(
+                    db,
+                    &archive_root,
+                    *id,
+                    reference,
+                    &archived_at,
+                    archived_at_secs,
+                )?
+                .is_some()
+                {
+                    stats.archived_files += 1;
+                } else {
+                    archivable = false;
+                }
+            }
+        }
+        if !archivable {
+            stats.skipped_messages += 1;
+            continue;
         }
         if archive_message(db, *id, &archived_at)? {
             stats.archived_messages += 1;
@@ -612,18 +734,43 @@ fn attachment_for(db: &Connection, message_id: i64) -> Result<Option<String>> {
     .map_err(Into::into)
 }
 
+/// 这批候选归档后会占用多少字节：正文 + 附件 + 图片。
+fn candidate_bytes(db: &Connection, kind: &str, key: &str, keep: i64) -> Result<u64> {
+    let sql = format!(
+        "SELECT COALESCE(SUM(length(CAST(m.content AS BLOB))),0)
+                + COALESCE(SUM(COALESCE(m.online_image_size,
+                      length(CAST(m.online_image AS BLOB)), 0)),0)
+           FROM chat_messages m WHERE m.id IN (SELECT id FROM chat_messages WHERE {CANDIDATE_PREDICATE})"
+    );
+    let text: i64 = db.query_row(&sql, params![kind, key, keep], |row| row.get(0))?;
+    let files: i64 = db.query_row(
+        "SELECT COALESCE(SUM(f.size),0) FROM online_files f
+          WHERE f.chat_id IN (SELECT id FROM chat_messages WHERE kind=?1 AND conversation_key=?2
+                                AND id NOT IN (SELECT id FROM chat_messages WHERE kind=?1
+                                                AND conversation_key=?2 ORDER BY id DESC LIMIT ?3))",
+        params![kind, key, keep],
+        |row| row.get(0),
+    )?;
+    Ok(text.max(0) as u64 + files.max(0) as u64)
+}
+
 /// 一次 TTL 清理的结果。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ArchiveCleanupStats {
     pub deleted_messages: u64,
     /// 删除的归档文件登记行数。
     pub deleted_files: u64,
-    /// 实际从磁盘删除的归档文件数（含回滚残留的孤儿）。
+    /// 实际从磁盘删除的文件数（含回滚残留的孤儿与暂存残留）。
     pub deleted_files_on_disk: u64,
+    /// 因权限或占用而删除失败的文件数；这些行保持登记，下次重试。
+    pub failed_files: u64,
 }
 
 /// 每次清理最多处理的批次大小。有界批次保证清理不会长时间独占写锁。
 const CLEANUP_BATCH: i64 = 100;
+
+/// 暂存目录里超过这个时长仍未发布的文件视为崩溃残留。
+const STAGING_GRACE: Duration = Duration::from_secs(3600);
 
 /// 按保留期清理归档数据，并回收归档目录里的孤儿文件。
 ///
@@ -634,6 +781,30 @@ pub fn cleanup(
     now_secs: i64,
 ) -> Result<ArchiveCleanupStats> {
     ensure!(config.retention_days >= 1, "归档保留天数须 >= 1");
+    // 整个清理过程拿写锁：否则会看到「还没提交的归档事务」看不到、却已经把文件放到正式路径
+    // 的状态，进而在核对时把那批文件当孤儿删掉。
+    if !db.is_autocommit() {
+        return cleanup_locked(db, config, now_secs);
+    }
+    db.execute_batch("BEGIN IMMEDIATE")?;
+    let result = cleanup_locked(db, config, now_secs);
+    match result {
+        Ok(stats) => {
+            db.execute_batch("COMMIT")?;
+            Ok(stats)
+        }
+        Err(error) => {
+            let _ = db.execute_batch("ROLLBACK");
+            Err(error)
+        }
+    }
+}
+
+fn cleanup_locked(
+    db: &Connection,
+    config: &ArchiveConfig,
+    now_secs: i64,
+) -> Result<ArchiveCleanupStats> {
     let cutoff_secs = now_secs.saturating_sub(i64::from(config.retention_days) * 86_400);
     let mut stats = ArchiveCleanupStats::default();
     let archive_root = root(db).ok();
@@ -654,9 +825,20 @@ pub fn cleanup(
     for (source_id, kind, relative) in file_rows {
         if let Some(root) = archive_root.as_deref()
             && let Ok(path) = safe_path(root, &relative)
-            && remove_archived_file(&path)?
         {
-            stats.deleted_files_on_disk += 1;
+            match remove_archived_file(&path) {
+                Ok(removed) => {
+                    if removed {
+                        stats.deleted_files_on_disk += 1;
+                    }
+                }
+                Err(error) => {
+                    // 单个文件删不掉（权限、占用）不能卡住整轮清理，否则它后面的行永远轮不到。
+                    eprintln!("删除归档文件 {} 失败：{error:#}", path.display());
+                    stats.failed_files += 1;
+                    continue;
+                }
+            }
         }
         db.execute(
             "DELETE FROM file_archive WHERE message_source_id=?1 AND kind=?2",
@@ -702,15 +884,14 @@ fn remove_archived_file(path: &Path) -> Result<bool> {
 }
 
 /// 清理归档目录里没有登记行的文件。每次最多 `limit` 个。
+///
+/// 调用方必须持有写锁，这样不会读到「文件已放好、登记行还没提交」的中间状态。
 fn collect_orphans(db: &Connection, root: &Path, limit: i64) -> Result<u64> {
     if !root.try_exists()? {
         return Ok(0);
     }
-    // 一分钟内的文件可能是正在写入的 `.partial`，跳过以免和归档操作抢文件。
-    let cutoff = std::time::SystemTime::now()
-        .checked_sub(std::time::Duration::from_secs(60))
-        .unwrap_or(std::time::UNIX_EPOCH);
     let mut removed = 0u64;
+    // 正式目录：没有登记行的文件都是孤儿。
     for directory in ["files", "images"] {
         if removed as i64 >= limit {
             break;
@@ -730,17 +911,6 @@ fn collect_orphans(db: &Connection, root: &Path, limit: i64) -> Result<u64> {
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
             };
-            if name.ends_with(".partial") {
-                continue;
-            }
-            if entry
-                .metadata()
-                .ok()
-                .and_then(|metadata| metadata.modified().ok())
-                .is_some_and(|modified| modified > cutoff)
-            {
-                continue;
-            }
             let relative = format!("{directory}/{name}");
             let registered: bool = db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM file_archive WHERE path=?1)",
@@ -751,6 +921,32 @@ fn collect_orphans(db: &Connection, root: &Path, limit: i64) -> Result<u64> {
                 continue;
             }
             if remove_archived_file(&entry.path())? {
+                removed += 1;
+            }
+        }
+    }
+    // 暂存区：只回收明显陈旧的残留，避免和正在写的归档抢文件。
+    let staging = staging_root(root);
+    if (removed as i64) < limit
+        && staging.try_exists()?
+        && let Ok(entries) = fs::read_dir(&staging)
+    {
+        for entry in entries.flatten() {
+            if removed as i64 >= limit {
+                break;
+            }
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            if !metadata.is_file() {
+                continue;
+            }
+            let stale = metadata
+                .modified()
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age > STAGING_GRACE);
+            if stale && remove_archived_file(&entry.path())? {
                 removed += 1;
             }
         }
@@ -774,60 +970,76 @@ fn now() -> String {
 mod tests {
     use super::*;
 
+    const CHAT_TABLE: &str = "
+        CREATE TABLE chat_messages(
+            id INTEGER PRIMARY KEY, kind TEXT, conversation_key TEXT, room TEXT,
+            message_id TEXT, sender_username TEXT, sender_code TEXT, target_code TEXT,
+            content TEXT, crypto_json TEXT, delivery_state TEXT, created_at TEXT,
+            recalled INTEGER DEFAULT 0, revision INTEGER DEFAULT 0, online_image BLOB,
+            online_image_ref TEXT, online_image_size INTEGER, online_image_sha256 TEXT,
+            online_file_size INTEGER NOT NULL DEFAULT 0,
+            storage_counted INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE online_files(id TEXT PRIMARY KEY, chat_id INTEGER, name TEXT,
+            size INTEGER NOT NULL DEFAULT 0, disk_sha256 TEXT);
+        CREATE TABLE online_file_chunks(file_id TEXT, chunk_index INTEGER, data BLOB);
+        CREATE TABLE storage_usage(scope TEXT, sender_code TEXT, used_bytes INTEGER);";
+
     fn setup() -> Connection {
         let db = Connection::open_in_memory().expect("内存库");
-        db.execute_batch(
-            "CREATE TABLE chat_messages(
-                id INTEGER PRIMARY KEY, kind TEXT, conversation_key TEXT, room TEXT,
-                message_id TEXT, sender_username TEXT, sender_code TEXT, target_code TEXT,
-                content TEXT, crypto_json TEXT, delivery_state TEXT, created_at TEXT,
-                recalled INTEGER DEFAULT 0, revision INTEGER DEFAULT 0, online_image BLOB,
-                online_image_ref TEXT, online_image_size INTEGER, online_image_sha256 TEXT,
-                online_file_size INTEGER NOT NULL DEFAULT 0,
-                storage_counted INTEGER NOT NULL DEFAULT 0);
-             CREATE TABLE online_files(id TEXT PRIMARY KEY, chat_id INTEGER, name TEXT,
-                size INTEGER NOT NULL DEFAULT 0, disk_sha256 TEXT);
-             CREATE TABLE online_file_chunks(file_id TEXT, chunk_index INTEGER, data BLOB);
-             CREATE TABLE storage_usage(scope TEXT, sender_code TEXT, used_bytes INTEGER);",
-        )
-        .expect("夹具表");
+        db.execute_batch(CHAT_TABLE).expect("夹具表");
         migrate(&db).expect("建归档表");
         db
     }
 
+    /// 测试用临时目录。drop 时递归删除。
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let path =
+                std::env::temp_dir().join(format!("lan-chat-archive-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&path).expect("临时目录");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
     /// 建一个临时数据库文件，让归档目录真实存在。
-    fn file_db(name: &str) -> (std::path::PathBuf, Connection) {
-        let base =
-            std::env::temp_dir().join(format!("lan-chat-archive-{name}-{}", uuid::Uuid::new_v4()));
+    fn file_db(name: &str) -> (TempDir, Connection) {
+        let guard = TempDir::new();
+        let base = guard.path().join(name);
         fs::create_dir_all(&base).expect("临时目录");
-        let path = base.join("chat.db");
-        let db = Connection::open(&path).expect("文件库");
-        db.execute_batch(
-            "CREATE TABLE chat_messages(
-                id INTEGER PRIMARY KEY, kind TEXT, conversation_key TEXT, room TEXT,
-                message_id TEXT, sender_username TEXT, sender_code TEXT, target_code TEXT,
-                content TEXT, crypto_json TEXT, delivery_state TEXT, created_at TEXT,
-                recalled INTEGER DEFAULT 0, revision INTEGER DEFAULT 0, online_image BLOB,
-                online_image_ref TEXT, online_image_size INTEGER, online_image_sha256 TEXT,
-                online_file_size INTEGER NOT NULL DEFAULT 0,
-                storage_counted INTEGER NOT NULL DEFAULT 0);
-             CREATE TABLE online_files(id TEXT PRIMARY KEY, chat_id INTEGER, name TEXT,
-                size INTEGER NOT NULL DEFAULT 0, disk_sha256 TEXT);
-             CREATE TABLE online_file_chunks(file_id TEXT, chunk_index INTEGER, data BLOB);
-             CREATE TABLE server_mode(id INTEGER PRIMARY KEY, mode TEXT);",
-        )
-        .expect("夹具表");
+        let db = Connection::open(base.join("chat.db")).expect("文件库");
+        db.execute_batch(CHAT_TABLE).expect("夹具表");
+        db.execute_batch("CREATE TABLE server_mode(id INTEGER PRIMARY KEY, mode TEXT);")
+            .expect("模式表");
         migrate(&db).expect("建归档表");
-        (base, db)
+        (guard, db)
+    }
+
+    fn insert_message(db: &Connection, id: i64, state: &str, content: &str) -> Result<()> {
+        db.execute(
+            "INSERT INTO chat_messages(id,kind,conversation_key,message_id,sender_code,content,
+                 created_at,delivery_state)
+             VALUES (?1,'private','peer',?2,'a',?3,'2026-01-01T00:00:00Z',?4)",
+            params![id, format!("m{id}"), content, state],
+        )?;
+        Ok(())
     }
 
     #[test]
     fn archive_capacity_rejection_preserves_active_messages() -> Result<()> {
         let mut db = setup();
-        db.execute_batch(
-            "INSERT INTO chat_messages(id,kind,conversation_key,message_id,sender_code,content,created_at)
-             VALUES (1,'private','peer','m1','a','hello','now')",
-        )?;
+        insert_message(&db, 1, "delivered", "hello")?;
         // 归档已用 900 字节，再归档 200 字节会超过 1024 预算。
         let tx = db.transaction()?;
         tx.execute(
@@ -841,11 +1053,11 @@ mod tests {
             min_disk_free_bytes: 0,
             ..ArchiveConfig::default()
         };
-        let rejected = ensure_capacity(&tx, 200, &config);
-        assert!(rejected.is_err(), "预算不足必须拒绝");
+        assert!(
+            ensure_capacity(&tx, 200, &config).is_err(),
+            "预算不足必须拒绝"
+        );
         drop(tx);
-
-        // 拒绝之后，活跃消息一条不少。
         let active: i64 =
             db.query_row("SELECT COUNT(*) FROM chat_messages", [], |row| row.get(0))?;
         assert_eq!(active, 1);
@@ -861,7 +1073,6 @@ mod tests {
             ..ArchiveConfig::default()
         };
         let tx = db.transaction()?;
-        // 已用 1000 字节，本次再加 24 字节，正好等于预算，必须接受。
         tx.execute(
             "INSERT INTO file_archive(message_source_id,kind,source_ref,name,size,sha256,path,
                  archived_at,archived_at_secs)
@@ -869,7 +1080,6 @@ mod tests {
             [],
         )?;
         ensure_capacity(&tx, 24, &config)?;
-        // 再加 25 字节就越界，必须拒绝。
         assert!(ensure_capacity(&tx, 25, &config).is_err());
         tx.commit()?;
         Ok(())
@@ -877,16 +1087,10 @@ mod tests {
 
     #[test]
     fn budget_shortfall_skips_pruning_without_failing() -> Result<()> {
-        let (base, db) = file_db("budget-skip");
+        let (_guard, db) = file_db("budget-skip");
         for id in 1..=3 {
-            db.execute(
-                "INSERT INTO chat_messages(id,kind,conversation_key,message_id,sender_code,content,
-                     created_at,delivery_state)
-                 VALUES (?1,'private','peer',?2,'a','hello','2026-01-01T00:00:00Z','delivered')",
-                params![id, format!("m{id}")],
-            )?;
+            insert_message(&db, id, "delivered", "hello")?;
         }
-        // 预算 1 字节，任何归档都放不下：不报错，只是不裁剪。
         let config = ArchiveConfig {
             budget_bytes: 1,
             min_disk_free_bytes: 0,
@@ -898,7 +1102,6 @@ mod tests {
         let active: i64 =
             db.query_row("SELECT COUNT(*) FROM chat_messages", [], |row| row.get(0))?;
         assert_eq!(active, 3, "预算不足时活跃消息一条不动，也不让发送失败");
-        fs::remove_dir_all(&base).ok();
         Ok(())
     }
 
@@ -906,9 +1109,10 @@ mod tests {
     fn archiving_moves_the_row_and_is_idempotent() -> Result<()> {
         let mut db = setup();
         db.execute_batch(
-            "INSERT INTO chat_messages(id,kind,conversation_key,message_id,sender_code,content,
-                 created_at,crypto_json,room,target_code)
-             VALUES (7,'private','peer','m7','a','hello','2026-01-01T00:00:00Z','{\"k\":1}','room','peer')",
+            "INSERT INTO chat_messages(id,kind,conversation_key,room,message_id,sender_username,
+                 sender_code,target_code,content,crypto_json,delivery_state,created_at)
+             VALUES (7,'private','peer','room','m7','a','a','peer','hello','{\"k\":1}','delivered',
+                     '2026-01-01T00:00:00Z')",
         )?;
         let tx = db.transaction()?;
         assert!(archive_message(&tx, 7, "2026-01-01T00:00:00Z")?);
@@ -929,7 +1133,6 @@ mod tests {
         assert_eq!(crypto.as_deref(), Some("{\"k\":1}"));
         assert_eq!(room_target, "room/peer");
 
-        // 再归档一次不会产生第二行（崩溃恢复路径）。
         let tx = db.transaction()?;
         assert!(!archive_message(&tx, 7, "2026-01-02T00:00:00Z")?);
         tx.commit()?;
@@ -941,19 +1144,14 @@ mod tests {
 
     #[test]
     fn attachment_is_copied_and_survives_rollback() -> Result<()> {
-        let (base, mut db) = file_db("attach-rollback");
+        let (_guard, mut db) = file_db("attach-rollback");
         let files_root = crate::online::files::root(&db)?;
         fs::create_dir_all(&files_root)?;
         let file_id = uuid::Uuid::new_v4();
         let stored = crate::online::files::file_path(&files_root, &file_id.to_string())?;
         fs::write(&stored, b"payload-bytes")?;
         let digest = file_sha256(&stored)?;
-        db.execute(
-            "INSERT INTO chat_messages(id,kind,conversation_key,message_id,sender_code,content,
-                 created_at,delivery_state)
-             VALUES (1,'private','peer','m1','a','[文件] a.bin','2026-01-01T00:00:00Z','delivered')",
-            [],
-        )?;
+        insert_message(&db, 1, "delivered", "[文件] a.bin")?;
         db.execute(
             "INSERT INTO online_files(id,chat_id,name,size,disk_sha256) VALUES (?1,1,'a.bin',13,?2)",
             params![file_id.to_string(), digest],
@@ -985,37 +1183,65 @@ mod tests {
         let archived = safe_path(&root(&db)?, &path)?;
         assert_eq!(fs::read(&archived)?, b"payload-bytes");
         assert_eq!(sha, digest);
-        fs::remove_dir_all(&base).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn attachment_named_like_a_staging_file_is_not_lost() -> Result<()> {
+        // 回归：暂存文件曾与正式路径同名，归档时会被自己删掉。
+        let (_guard, db) = file_db("attach-partial-name");
+        let files_root = crate::online::files::root(&db)?;
+        fs::create_dir_all(&files_root)?;
+        let file_id = uuid::Uuid::new_v4();
+        let stored = crate::online::files::file_path(&files_root, &file_id.to_string())?;
+        fs::write(&stored, b"report-bytes")?;
+        let digest = file_sha256(&stored)?;
+        insert_message(&db, 1, "delivered", "[文件] report.partial")?;
+        db.execute(
+            "INSERT INTO online_files(id,chat_id,name,size,disk_sha256)
+             VALUES (?1,1,'report.partial',12,?2)",
+            params![file_id.to_string(), digest],
+        )?;
+
+        prune_conversation(&db, "private", "peer", 0, &ArchiveConfig::default())?;
+
+        let path: String = db.query_row(
+            "SELECT path FROM file_archive WHERE message_source_id=1 AND kind='file'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert!(path.ends_with("report.partial"), "归档路径：{path}");
+        let archived = safe_path(&root(&db)?, &path)?;
+        assert_eq!(
+            fs::read(&archived)?,
+            b"report-bytes",
+            "名字以 .partial 结尾的附件不能被当成暂存文件删除"
+        );
         Ok(())
     }
 
     #[test]
     fn legacy_chunked_attachment_is_materialized() -> Result<()> {
-        let (base, mut db) = file_db("attach-chunks");
+        let (_guard, db) = file_db("attach-chunks");
         let file_id = uuid::Uuid::new_v4();
+        // 旧版分块是固定 40 KiB 一块，最后一块可以短。
+        let chunk = vec![b'x'; ONLINE_CHUNK_BYTES as usize];
+        let tail = [b'y'; 7];
+        let size = (chunk.len() * 2 + tail.len()) as i64;
+        insert_message(&db, 1, "delivered", "[文件] a.bin")?;
         db.execute(
-            "INSERT INTO chat_messages(id,kind,conversation_key,message_id,sender_code,content,
-                 created_at,delivery_state)
-             VALUES (1,'private','peer','m1','a','[文件] a.bin','2026-01-01T00:00:00Z','delivered')",
-            [],
+            "INSERT INTO online_files(id,chat_id,name,size,disk_sha256)
+             VALUES (?1,1,'a.bin',?2,NULL)",
+            params![file_id.to_string(), size],
         )?;
-        db.execute(
-            "INSERT INTO online_files(id,chat_id,name,size,disk_sha256) VALUES (?1,1,'a.bin',11,NULL)",
-            [file_id.to_string()],
-        )?;
-        for (index, chunk) in [&b"abcde"[..], &b"fghij"[..], &b"k"[..]]
-            .into_iter()
-            .enumerate()
-        {
+        for (index, bytes) in [&chunk[..], &chunk[..], &tail[..]].into_iter().enumerate() {
             db.execute(
                 "INSERT INTO online_file_chunks(file_id,chunk_index,data) VALUES (?1,?2,?3)",
-                params![file_id.to_string(), index as i64, chunk],
+                params![file_id.to_string(), index as i64, bytes],
             )?;
         }
 
-        let tx = db.transaction()?;
-        prune_conversation(&tx, "private", "peer", 0, &ArchiveConfig::default())?;
-        tx.commit()?;
+        prune_conversation(&db, "private", "peer", 0, &ArchiveConfig::default())?;
 
         let path: String = db.query_row(
             "SELECT path FROM file_archive WHERE message_source_id=1 AND kind='file'",
@@ -1023,18 +1249,89 @@ mod tests {
             |row| row.get(0),
         )?;
         let archived = safe_path(&root(&db)?, &path)?;
-        assert_eq!(
-            fs::read(&archived)?,
-            b"abcdefghijk",
-            "旧版分块附件必须完整归档"
-        );
-        fs::remove_dir_all(&base).ok();
+        let content = fs::read(&archived)?;
+        assert_eq!(content.len() as i64, size, "旧版分块附件必须完整归档");
+        assert!(content[..chunk.len()].iter().all(|byte| *byte == b'x'));
+        assert!(content[chunk.len() * 2..].iter().all(|byte| *byte == b'y'));
+        Ok(())
+    }
+
+    #[test]
+    fn discontinuous_chunks_keep_the_message_active() -> Result<()> {
+        // 缺块时不能归档一段拼接错误的内容，整条消息留在活跃表。
+        let (_guard, db) = file_db("attach-gap");
+        let file_id = uuid::Uuid::new_v4();
+        insert_message(&db, 1, "delivered", "[文件] a.bin")?;
+        db.execute(
+            "INSERT INTO online_files(id,chat_id,name,size,disk_sha256)
+             VALUES (?1,1,'a.bin',?2,NULL)",
+            params![file_id.to_string(), ONLINE_CHUNK_BYTES * 2],
+        )?;
+        // 只插入第 0 块和第 2 块，中间缺一块。
+        for index in [0i64, 2] {
+            db.execute(
+                "INSERT INTO online_file_chunks(file_id,chunk_index,data) VALUES (?1,?2,?3)",
+                params![
+                    file_id.to_string(),
+                    index,
+                    vec![b'z'; ONLINE_CHUNK_BYTES as usize]
+                ],
+            )?;
+        }
+
+        let stats = prune_conversation(&db, "private", "peer", 0, &ArchiveConfig::default())?;
+        assert_eq!(stats.archived_messages, 0);
+        assert_eq!(stats.skipped_messages, 1);
+        let active: i64 =
+            db.query_row("SELECT COUNT(*) FROM chat_messages", [], |row| row.get(0))?;
+        assert_eq!(active, 1, "分块不连续时消息必须保留");
+        Ok(())
+    }
+
+    #[test]
+    fn missing_attachment_source_keeps_the_message_active() -> Result<()> {
+        // 源文件丢了绝不能删消息：归档不可完整恢复时整条留在活跃表。
+        let (_guard, db) = file_db("attach-missing");
+        insert_message(&db, 1, "delivered", "[文件] gone.bin")?;
+        db.execute(
+            "INSERT INTO online_files(id,chat_id,name,size,disk_sha256)
+             VALUES ('11111111-1111-4111-8111-111111111111',1,'gone.bin',99,NULL)",
+            [],
+        )?;
+
+        let stats = prune_conversation(&db, "private", "peer", 0, &ArchiveConfig::default())?;
+        assert_eq!(stats.archived_messages, 0);
+        assert_eq!(stats.skipped_messages, 1);
+        let active: i64 =
+            db.query_row("SELECT COUNT(*) FROM chat_messages", [], |row| row.get(0))?;
+        assert_eq!(active, 1, "源文件缺失时消息必须保留");
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_attachment_digest_keeps_the_message_active() -> Result<()> {
+        let (_guard, db) = file_db("attach-digest");
+        let files_root = crate::online::files::root(&db)?;
+        fs::create_dir_all(&files_root)?;
+        let file_id = uuid::Uuid::new_v4();
+        let stored = crate::online::files::file_path(&files_root, &file_id.to_string())?;
+        fs::write(&stored, b"payload")?;
+        insert_message(&db, 1, "delivered", "[文件] a.bin")?;
+        db.execute(
+            "INSERT INTO online_files(id,chat_id,name,size,disk_sha256)
+             VALUES (?1,1,'a.bin',7,?2)",
+            params![file_id.to_string(), "0".repeat(64)],
+        )?;
+
+        let stats = prune_conversation(&db, "private", "peer", 0, &ArchiveConfig::default())?;
+        assert_eq!(stats.archived_messages, 0);
+        assert_eq!(stats.skipped_messages, 1);
         Ok(())
     }
 
     #[test]
     fn image_file_is_archived_with_the_message() -> Result<()> {
-        let (base, mut db) = file_db("image");
+        let (_guard, db) = file_db("image");
         let files_root = crate::online::files::root(&db)?;
         fs::create_dir_all(&files_root)?;
         let reference = format!("image-{}", uuid::Uuid::new_v4());
@@ -1042,17 +1339,14 @@ mod tests {
             crate::online::files::image_path(&files_root, &reference)?,
             b"png-bytes",
         )?;
+        insert_message(&db, 1, "delivered", "[图片]")?;
         db.execute(
-            "INSERT INTO chat_messages(id,kind,conversation_key,message_id,sender_code,content,
-                 created_at,delivery_state,online_image_ref)
-             VALUES (1,'private','peer','m1','a','[图片]','2026-01-01T00:00:00Z','delivered',?1)",
+            "UPDATE chat_messages SET online_image_ref=?1 WHERE id=1",
             [&reference],
         )?;
 
-        let tx = db.transaction()?;
-        let stats = prune_conversation(&tx, "private", "peer", 0, &ArchiveConfig::default())?;
+        let stats = prune_conversation(&db, "private", "peer", 0, &ArchiveConfig::default())?;
         assert_eq!(stats.archived_files, 1);
-        tx.commit()?;
 
         let path: String = db.query_row(
             "SELECT path FROM file_archive WHERE message_source_id=1 AND kind='image'",
@@ -1061,13 +1355,12 @@ mod tests {
         )?;
         let archived = safe_path(&root(&db)?, &path)?;
         assert_eq!(fs::read(&archived)?, b"png-bytes", "图片必须随消息归档");
-        fs::remove_dir_all(&base).ok();
         Ok(())
     }
 
     #[test]
     fn cleanup_removes_expired_archive_files_from_disk() -> Result<()> {
-        let (base, db) = file_db("cleanup-files");
+        let (_guard, db) = file_db("cleanup-files");
         let root = root(&db)?;
         fs::create_dir_all(root.join("files"))?;
         let archived = root.join("files/1-a.bin");
@@ -1083,23 +1376,36 @@ mod tests {
         assert_eq!(stats.deleted_files, 1);
         assert_eq!(stats.deleted_files_on_disk, 1);
         assert!(!archived.exists(), "归档文件必须从磁盘删除，不能只删登记行");
-        fs::remove_dir_all(&base).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_keeps_files_that_are_still_registered() -> Result<()> {
+        let (_guard, db) = file_db("cleanup-keep");
+        let root = root(&db)?;
+        fs::create_dir_all(root.join("files"))?;
+        let kept = root.join("files/1-a.bin");
+        fs::write(&kept, b"x")?;
+        let now = chrono::Utc::now().timestamp();
+        db.execute(
+            "INSERT INTO file_archive(message_source_id,kind,source_ref,name,size,sha256,path,
+                 archived_at,archived_at_secs)
+             VALUES (1,'file','f','a.bin',1,'0','files/1-a.bin','2026-01-01T00:00:00Z',?1)",
+            [now],
+        )?;
+        let stats = cleanup(&db, &ArchiveConfig::default(), now)?;
+        assert_eq!(stats.deleted_files, 0);
+        assert!(kept.is_file(), "未过期的归档文件不能被当成孤儿删掉");
         Ok(())
     }
 
     #[test]
     fn cleanup_collects_orphans_left_by_rollback() -> Result<()> {
-        let (base, db) = file_db("cleanup-orphan");
+        let (_guard, db) = file_db("cleanup-orphan");
         let root = root(&db)?;
         fs::create_dir_all(root.join("files"))?;
         let orphan = root.join("files/9-stray.bin");
         fs::write(&orphan, b"stray")?;
-        // 让文件的修改时间早于孤儿回收的一分钟保护窗口。
-        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-        let handle = fs::File::options().write(true).open(&orphan)?;
-        handle.set_modified(old)?;
-        drop(handle);
-
         let stats = cleanup(
             &db,
             &ArchiveConfig::default(),
@@ -1107,7 +1413,27 @@ mod tests {
         )?;
         assert_eq!(stats.deleted_files_on_disk, 1);
         assert!(!orphan.exists());
-        fs::remove_dir_all(&base).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_collects_stale_staging_files() -> Result<()> {
+        let (_guard, db) = file_db("cleanup-staging");
+        let root = root(&db)?;
+        let staging = staging_root(&root);
+        fs::create_dir_all(&staging)?;
+        let stale = staging.join("crashed.tmp");
+        fs::write(&stale, b"partial")?;
+        // 把修改时间推到一个小时之前。
+        let handle = fs::OpenOptions::new().write(true).open(&stale)?;
+        handle.set_modified(SystemTime::now() - Duration::from_secs(7200))?;
+        drop(handle);
+        cleanup(
+            &db,
+            &ArchiveConfig::default(),
+            chrono::Utc::now().timestamp(),
+        )?;
+        assert!(!stale.exists(), "崩溃残留的暂存文件必须被回收");
         Ok(())
     }
 
@@ -1140,7 +1466,6 @@ mod tests {
                  content,created_at,archived_at,archived_at_secs)
              VALUES (3,'online_group','g','m3','alice','hello','now','now',0);",
         )?;
-        // 附件 350 字节 + 正文 5 字节。
         assert_eq!(used_bytes(&db)?, 355);
         Ok(())
     }
@@ -1213,6 +1538,50 @@ mod tests {
             stats.deleted_messages as i64, CLEANUP_BATCH,
             "单次清理有上界"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn migrate_adds_columns_to_an_older_archive_table() -> Result<()> {
+        // 回归：1.4.1 开发期的旧归档表没有 archived_at_secs 等列，升级必须能补上。
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE message_archive (
+                 source_id INTEGER PRIMARY KEY, kind TEXT NOT NULL,
+                 conversation_key TEXT NOT NULL, message_id TEXT NOT NULL,
+                 sender_code TEXT NOT NULL, content TEXT NOT NULL,
+                 delivery_state TEXT NOT NULL DEFAULT 'sent', created_at TEXT NOT NULL,
+                 recalled INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 0,
+                 online_image BLOB, archived_at TEXT NOT NULL,
+                 archive_reason TEXT NOT NULL DEFAULT 'conversation-limit',
+                 archive_state TEXT NOT NULL DEFAULT 'ready');
+             CREATE TABLE file_archive (
+                 source_id INTEGER PRIMARY KEY, chat_id INTEGER, name TEXT NOT NULL,
+                 size INTEGER NOT NULL, sha256 TEXT, path TEXT NOT NULL,
+                 archived_at TEXT NOT NULL, archive_state TEXT NOT NULL DEFAULT 'ready');",
+        )?;
+        migrate(&db)?;
+        let columns: Vec<String> = {
+            let mut statement =
+                db.prepare("SELECT name FROM pragma_table_info('message_archive')")?;
+            statement
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for expected in ["archived_at_secs", "crypto_json", "room", "target_code"] {
+            assert!(
+                columns.iter().any(|name| name == expected),
+                "缺少列 {expected}: {columns:?}"
+            );
+        }
+        // 索引也必须建成功。
+        db.execute(
+            "INSERT INTO message_archive(source_id,kind,conversation_key,message_id,sender_code,
+                 content,created_at,archived_at)
+             VALUES (1,'online_group','g','m1','alice','x','2020-01-01T00:00:00Z',
+                     '2020-01-01T00:00:00Z')",
+            [],
+        )?;
         Ok(())
     }
 }
