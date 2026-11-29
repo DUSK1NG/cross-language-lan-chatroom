@@ -183,6 +183,7 @@ impl Online {
                         &self.store.0,
                         &target,
                         self.limits.undelivered_quota(),
+                        request.image_size,
                     )?;
                 }
             }
@@ -941,6 +942,7 @@ impl Store {
         db: &Connection,
         target: &str,
         quota: Quota,
+        incoming_bytes: i64,
     ) -> Result<()> {
         if quota.limit == 0 && quota.bytes == 0 {
             return Ok(());
@@ -956,7 +958,12 @@ impl Store {
             ensure!(count < quota.limit as i64, UNDELIVERED_FULL);
         }
         if quota.bytes > 0 {
-            ensure!(bytes < quota.bytes as i64, UNDELIVERED_BYTES_FULL);
+            // The message being sent counts too: checking only the existing sum would let a
+            // large file land while the inbox sits just below the limit.
+            ensure!(
+                bytes.saturating_add(incoming_bytes) <= quota.bytes as i64,
+                UNDELIVERED_BYTES_FULL
+            );
         }
         Ok(())
     }
@@ -980,14 +987,14 @@ impl Store {
         {
             return Ok(InsertOutcome::Duplicate { delivery_state });
         }
-        if spec.kind == "private" {
-            Self::check_undelivered_quota(&tx, spec.target, spec.undelivered)?;
-        }
         // The idempotent resend above is answered even when the budget is full; only a new
         // row is charged, using the logical size of everything it will store.
         let incoming = (spec.message.content.len() as i64)
             .saturating_add(spec.image.map_or(0, |image| image.size))
             .saturating_add(spec.file_size);
+        if spec.kind == "private" {
+            Self::check_undelivered_quota(&tx, spec.target, spec.undelivered, incoming)?;
+        }
         super::storage::check_budget(&tx, spec.author, spec.kind, incoming, limits)?;
         let changed = Self::persist_chat(
             &tx,
@@ -1043,7 +1050,9 @@ impl Store {
         );
         if request.group_id.is_empty() {
             self.account(target)?;
-            Self::check_undelivered_quota(&self.0, target, quota)?;
+            // Pre-check with the declared size so an oversized file is refused before any row
+            // or staging file exists; `commit_file` re-checks with the actual size.
+            Self::check_undelivered_quota(&self.0, target, quota, size)?;
         }
         let id = Uuid::new_v4().to_string();
         let now = Utc::now().timestamp();
@@ -1189,7 +1198,7 @@ impl Store {
         }
         ensure!(size == received, Rejected("文件尚未完整上传"));
         if group.is_none()
-            && let Err(error) = Self::check_undelivered_quota(&self.0, &recipient, quota)
+            && let Err(error) = Self::check_undelivered_quota(&self.0, &recipient, quota, size)
         {
             self.discard_upload(identity, id, disk)?;
             return Err(error);
@@ -1281,8 +1290,16 @@ impl Store {
                 return Err(error);
             }
         };
+        let caption_bytes = format!("[文件] {name}").len() as i64;
         let verdict = if group.is_none() {
-            Self::check_undelivered_quota(&tx, &recipient, quota)
+            // Re-check with the actual size inside the same IMMEDIATE transaction so two
+            // concurrent commits cannot both pass a pre-check taken before they wrote.
+            Self::check_undelivered_quota(
+                &tx,
+                &recipient,
+                quota,
+                size.saturating_add(caption_bytes),
+            )
         } else {
             Ok(())
         }
@@ -1296,7 +1313,7 @@ impl Store {
                     "private"
                 },
                 // Charge exactly what the insert trigger will count: the file plus its caption.
-                size.saturating_add(format!("[文件] {name}").len() as i64),
+                size.saturating_add(caption_bytes),
                 limits,
             )
         });
@@ -1662,11 +1679,129 @@ mod tests {
                 limit: 0,
                 bytes: 1000,
             },
+            1,
         )
         .unwrap_err();
         assert!(format!("{error:#}").contains("待接收的消息数据已达上限"));
         drop(online);
         fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn online_file_bytes_count_toward_undelivered_quota() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("lan-chat-file-quota-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir)?;
+        let online = setup_accounts(
+            &dir.join("chat.db"),
+            OnlineLimits {
+                undelivered_per_target: 10,
+                undelivered_bytes_per_target: 64 * 1024 * 1024,
+                ..OnlineLimits::default()
+            },
+        )?;
+        online.store.0.execute(
+            "INSERT INTO chat_messages(message_id,kind,conversation_key,sender_username,sender_code,target_code,content,delivery_state,created_at,online_file_size)
+             VALUES ('file-1','private','fixture','Alice','alice','bob','[文件] a','sent','2026-11-28T00:00:00Z',?1)",
+            [40 * 1024 * 1024],
+        )?;
+        // 40 MiB already pending plus a 32 MiB file exceeds the 64 MiB inbox budget; the
+        // declared size must be counted, not just the bytes already stored.
+        let error = Store::check_undelivered_quota(
+            &online.store.0,
+            "bob",
+            Quota {
+                limit: 10,
+                bytes: 64 * 1024 * 1024,
+            },
+            32 * 1024 * 1024,
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("待接收的消息数据已达上限"));
+
+        // A file that fits (40 + 20 MiB) still passes.
+        Store::check_undelivered_quota(
+            &online.store.0,
+            "bob",
+            Quota {
+                limit: 10,
+                bytes: 64 * 1024 * 1024,
+            },
+            20 * 1024 * 1024,
+        )?;
+        drop(online);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn online_file_commit_idempotent_at_budget_boundary() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("lan-chat-file-idem-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir)?;
+        let mut online = setup_accounts(
+            &dir.join("chat.db"),
+            OnlineLimits {
+                undelivered_per_target: 10,
+                undelivered_bytes_per_target: 64 * 1024 * 1024,
+                ..OnlineLimits::default()
+            },
+        )?;
+        let (alice_id, mut alice_rx) = connect_peer(&mut online, "alice")?;
+        let alice = test_identity("alice");
+        online.handle_command(
+            alice_id,
+            &alice,
+            &Message {
+                kind: "dm_file_init".into(),
+                target_user_code: "bobby".into(),
+                file_name: "big.bin".into(),
+                logical_size: 4,
+                ..Message::default()
+            },
+        )?;
+        let file_id = alice_rx.try_recv()?.attachment_id;
+        online.handle_command(alice_id, &alice, &chunk_request(&file_id, 0, b"data"))?;
+        // Fill bobby's inbox to exactly the byte limit including the file and its caption,
+        // then resend the already published file: the idempotent path must answer without a
+        // second quota charge.
+        let fill = 64 * 1024 * 1024 - 4 - "[文件] big.bin".len() as i64 - 1;
+        online.store.0.execute(
+            "INSERT INTO chat_messages(message_id,kind,conversation_key,sender_username,sender_code,target_code,content,delivery_state,created_at,online_file_size)
+             VALUES ('fill','private','fixture','Alice','alice','bobby','x','sent','2026-11-28T00:00:01Z',?1)",
+            [fill],
+        )?;
+        online.handle_command(
+            alice_id,
+            &alice,
+            &Message {
+                kind: "dm_file_commit".into(),
+                attachment_id: file_id.clone(),
+                ..Message::default()
+            },
+        )?;
+        // Repeating the commit is a no-op: the row is already published.
+        let before: i64 =
+            online
+                .store
+                .0
+                .query_row("SELECT COUNT(*) FROM chat_messages", [], |row| row.get(0))?;
+        online.handle_command(
+            alice_id,
+            &alice,
+            &Message {
+                kind: "dm_file_commit".into(),
+                attachment_id: file_id,
+                ..Message::default()
+            },
+        )?;
+        let after: i64 =
+            online
+                .store
+                .0
+                .query_row("SELECT COUNT(*) FROM chat_messages", [], |row| row.get(0))?;
+        assert_eq!(before, after, "idempotent commit must not insert twice");
+        drop(online);
+        fs::remove_dir_all(dir)?;
         Ok(())
     }
 
@@ -1888,6 +2023,7 @@ mod tests {
                     limit: 0,
                     bytes: 11,
                 },
+                1,
             )
             .is_err()
         );
@@ -1898,6 +2034,7 @@ mod tests {
                 limit: 0,
                 bytes: 12,
             },
+            1,
         )?;
         drop(online);
         fs::remove_dir_all(dir)?;
