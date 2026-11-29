@@ -277,6 +277,11 @@ public final class MainActivity extends Activity {
     private Contact active;
     private String ownCode;
     private String username;
+
+    /** Internal extras set by {@link NotificationRouteActivity}; never read from external links. */
+    static final String EXTRA_ROUTE_RECIPIENT = "dev.dusk1ng.lanchat.route.recipient";
+    static final String EXTRA_ROUTE_CONVERSATION = "dev.dusk1ng.lanchat.route.conversation";
+    static final String EXTRA_ROUTE_GROUP = "dev.dusk1ng.lanchat.route.group";
     private String pendingImagePeer;
     private boolean pendingImageGroup;
     private Uri pendingImageUri;
@@ -530,7 +535,10 @@ public final class MainActivity extends Activity {
                 toast("请填写账号信息");
                 return;
             }
-            if (savedAccount != null && !savedAccount.username().equalsIgnoreCase(name)) {
+            if (AccountSwitchPolicy.shouldClean(savedAccount == null ? null : savedAccount.username(), name)) {
+                // Stop the old account's push registration and drop its session before the new
+                // login starts, so a failed login cannot keep receiving the previous account.
+                syncNotificationsBeforeLogout();
                 clearSession();
                 forgetAccount();
             }
@@ -692,29 +700,39 @@ public final class MainActivity extends Activity {
         openNotificationChat();
     }
 
-    private void openNotificationChat() {
-        if (connection == null) return;
-        Uri route = getIntent().getData();
-        if (route == null || !"lanchat".equals(route.getScheme())) return;
-        getIntent().setData(null);
-        List<String> parts = route.getPathSegments();
-        if (parts.size() != 2 || !ownCode.equalsIgnoreCase(parts.get(0))) return;
-        String peer = parts.get(1);
-        if ("group".equals(route.getAuthority()) && MessagePushService.validGroupId(peer)) {
-            MessagePushService.clearGroup(this, ownCode, peer);
-            if (groupsAvailable) {
-                socialRequest("group_detail", response -> {
-                    Group group = readGroup(response.getJSONArray("groups").getJSONObject(0));
-                    groupDirectory.put(key(peer), group);
-                    openChat(group.contact());
-                }, "group_id", peer);
-            }
+    /** Clears unread state for the conversation a notification tap referred to. */
+    private void handleInternalNotificationRoute(Intent intent) {
+        String recipient = intent.getStringExtra(EXTRA_ROUTE_RECIPIENT);
+        String conversation = intent.getStringExtra(EXTRA_ROUTE_CONVERSATION);
+        if (recipient == null || conversation == null || conversation.isEmpty()) return;
+        // Only the signed-in account can navigate: a stale notification from a previous login
+        // must not move the current session around.
+        if (ownCode == null || !ownCode.equalsIgnoreCase(recipient)) return;
+        if (!intent.getBooleanExtra(EXTRA_ROUTE_GROUP, false)) {
+            if (!MessagePushService.validUserCode(conversation)) return;
+            Contact contact = contacts.get(key(conversation));
+            if (contact != null) openChat(contact);
+            else send("dm_lookup", "target_user_code", conversation, "command_id", UUID.randomUUID().toString());
             return;
         }
-        if (!"dm".equals(route.getAuthority()) || !MessagePushService.validUserCode(peer)) return;
-        Contact contact = contacts.get(key(peer));
-        if (contact != null) openChat(contact);
-        else send("dm_lookup", "target_user_code", peer, "command_id", UUID.randomUUID().toString());
+        if (!MessagePushService.validGroupId(conversation)) return;
+        MessagePushService.clearGroup(this, ownCode, conversation);
+        if (groupsAvailable) {
+            socialRequest("group_detail", response -> {
+                Group group = readGroup(response.getJSONArray("groups").getJSONObject(0));
+                groupDirectory.put(key(conversation), group);
+                openChat(group.contact());
+            }, "group_id", conversation);
+        }
+    }
+
+    private void openNotificationChat() {
+        if (connection == null) return;
+        handleInternalNotificationRoute(getIntent());
+        // Once consumed the intent is cleared so a rotation or a later resume does not replay it.
+        getIntent().removeExtra(EXTRA_ROUTE_RECIPIENT);
+        getIntent().removeExtra(EXTRA_ROUTE_CONVERSATION);
+        getIntent().removeExtra(EXTRA_ROUTE_GROUP);
     }
 
     private void receive(JSONObject packet) throws JSONException, IOException {

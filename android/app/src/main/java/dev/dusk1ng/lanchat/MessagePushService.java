@@ -105,10 +105,15 @@ public final class MessagePushService extends FirebaseMessagingService {
         String channel = group ? "group-messages" : "direct-messages";
         manager.createNotificationChannel(new NotificationChannel(channel, group ? "群聊" : "私信",
                 NotificationManager.IMPORTANCE_HIGH));
-        Intent open = new Intent(context, MainActivity.class)
-                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                .setData(route(recipient, conversation, group));
-        PendingIntent action = PendingIntent.getActivity(context, 0, open, PendingIntent.FLAG_IMMUTABLE);
+        Intent open = new Intent(context, NotificationRouteActivity.class)
+                .putExtra(MainActivity.EXTRA_ROUTE_RECIPIENT, recipient.toLowerCase(Locale.ROOT))
+                .putExtra(MainActivity.EXTRA_ROUTE_CONVERSATION, conversation.toLowerCase(Locale.ROOT))
+                .putExtra(MainActivity.EXTRA_ROUTE_GROUP, group);
+        // One PendingIntent per conversation, so tapping two different notifications opens the
+        // right chat; the previous shared request code collapsed them into one.
+        PendingIntent action = PendingIntent.getActivity(context,
+                route(recipient, conversation, group).toString().hashCode(), open,
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         Notification notification = new Notification.Builder(context, channel)
                 .setSmallIcon(android.R.drawable.ic_dialog_email)
                 .setContentTitle("LAN Chat")

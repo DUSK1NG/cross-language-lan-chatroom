@@ -15,6 +15,8 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- 通知路由 trampoline：只允许通知 PendingIntent 的显式启动，外部应用无法启动。 -->
+        <activity android:name=".NotificationRouteActivity" android:exported="false" />
         <provider android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.files"
             android:exported="false"

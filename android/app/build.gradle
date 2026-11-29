@@ -48,6 +48,11 @@ android {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
     }
+    testOptions {
+        unitTests {
+            includeAndroidResources = true
+        }
+    }
     sourceSets.main.assets.srcDir '../../frontend/src/assets/fonts'
     sourceSets.main.java.srcDir 'src/rustTransport/java'
     ndkVersion '30.0.16248370'
@@ -56,6 +61,9 @@ android {
 
 dependencies {
     implementation 'com.google.firebase:firebase-messaging:25.0.1'
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.robolectric:robolectric:4.18.1'
+    testImplementation 'androidx.test:core:1.6.1'
 }
 
 tasks.withType(JavaCompile).configureEach {
