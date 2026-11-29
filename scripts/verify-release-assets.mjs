@@ -46,8 +46,10 @@ export function sumsLine(directory, name) {
 }
 
 export function buildSums(directory, names) {
+  // 必须与 `sha256sum` 的默认排序（C 字节序）一致：`localeCompare` 会把
+  // `lan-chat-backup` 排在 `LANChat-...` 前面，导致逐字节比对永远失败。
   return [...names]
-    .sort((left, right) => left.localeCompare(right, 'en'))
+    .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
     .map((name) => sumsLine(directory, name))
     .join('\n')
     .concat('\n');

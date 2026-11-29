@@ -130,6 +130,9 @@ fn backup(host: &Path, out: &Path, bot_key_file: Option<&Path>, keep: Option<usi
 /// 按保留次数清理旧备份。
 ///
 /// 只删目录名符合本工具时间戳格式、且能通过清单校验的备份；最新一份永远保留。
+///
+/// 保留名额只按**可删除**的备份计算：较新的无效备份或非时间戳目录不能占掉名额，
+/// 否则 `--keep 1` 会把唯一有效的那份删掉。
 fn prune_old_backups(out: &Path, keep: usize) -> Result<()> {
     ensure!(keep >= 1, "--keep 必须 >= 1，否则会删掉刚做的备份");
     let mut backups = lock::list_backups(out)?;
@@ -138,25 +141,33 @@ fn prune_old_backups(out: &Path, keep: usize) -> Result<()> {
     }
     // 目录名是固定格式的时间戳，字典序即时间序。
     backups.sort();
-    let removable = backups.len() - keep;
-    for path in backups.into_iter().take(removable) {
+
+    // 先筛出「确实可以删」的候选，再按名额裁剪。
+    let mut deletable = Vec::new();
+    for path in &backups {
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or_default()
             .to_string();
-        // 只删本工具生成的目录名，避免误删用户手工放进来的数据。
         if !is_timestamp_name(&name) {
             eprintln!("跳过不是本工具生成的备份目录：{}", path.display());
             continue;
         }
-        if manifest::Manifest::read(&path)
-            .and_then(|manifest| manifest.verify(&path))
+        if manifest::Manifest::read(path)
+            .and_then(|manifest| manifest.verify(path))
             .is_err()
         {
             eprintln!("跳过校验失败的旧备份（请人工确认）：{}", path.display());
             continue;
         }
+        deletable.push(path.clone());
+    }
+    if deletable.len() <= keep {
+        return Ok(());
+    }
+    let removable = deletable.len() - keep;
+    for path in deletable.into_iter().take(removable) {
         fs::remove_dir_all(&path).with_context(|| format!("删除旧备份 {}", path.display()))?;
         println!("已删除旧备份：{}", path.display());
     }
@@ -178,8 +189,10 @@ fn is_timestamp_name(name: &str) -> bool {
 }
 
 fn write_backup(sources: &layout::Sources, root: &Path, host: &Path) -> Result<()> {
-    layout::stage(sources, root)?;
-    // 在线备份 API 读到的是一个一致快照；即使服务在运行、WAL 里有未 checkpoint 的提交也安全。
+    // 顺序很重要：**先取数据库快照，再复制文件树**。
+    //
+    // 反过来的话，两步之间提交的附件会出现在数据库快照里，却不在备份的文件树中——
+    // 备份、验证、恢复全部成功，恢复后却缺文件。
     let source = Connection::open_with_flags(
         host.join(layout::DATABASE),
         OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -200,6 +213,15 @@ fn write_backup(sources: &layout::Sources, root: &Path, host: &Path) -> Result<(
         .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
         .ok();
     drop(target);
+    drop(source);
+
+    // 快照已落盘，现在复制目录树。`layout::stage` 会覆盖 `chat.db`，所以先把快照挪开。
+    let snapshot = root.join(".snapshot-chat.db");
+    fs::rename(&target_path, &snapshot).context("暂存数据库快照")?;
+    let staged = layout::stage(sources, root);
+    // 无论 stage 成败都放回快照，避免留下半成品。
+    fs::rename(&snapshot, &target_path).context("放回数据库快照")?;
+    staged?;
     // 复制过来的 -wal/-shm 已经被在线备份取代，删掉以免恢复时与新库不匹配。
     for name in ["chat.db-wal", "chat.db-shm"] {
         fs::remove_file(root.join(name)).ok();
@@ -217,7 +239,17 @@ fn verify(backup_dir: &Path) -> Result<()> {
     manifest.verify(backup_dir).context("备份文件校验失败")?;
 
     let database = manifest::safe_relative_path(backup_dir, &manifest.database)?;
-    let connection = Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+    verify_database(&database)?;
+    println!(
+        "校验通过：{} 个文件，数据库完整，外键无违规",
+        manifest.files.len()
+    );
+    Ok(())
+}
+
+/// 确认一个 SQLite 文件真的可用：`integrity_check` 通过、没有外键违规。
+fn verify_database(database: &Path) -> Result<()> {
+    let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| format!("打开备份数据库 {}", database.display()))?;
     let integrity: String = connection
         .query_row("PRAGMA integrity_check", [], |row| row.get(0))
@@ -233,10 +265,6 @@ fn verify(backup_dir: &Path) -> Result<()> {
         count
     };
     ensure!(violations == 0, "备份数据库存在 {violations} 处外键违规");
-    println!(
-        "校验通过：{} 个文件，数据库完整，外键无违规",
-        manifest.files.len()
-    );
     Ok(())
 }
 
@@ -248,6 +276,16 @@ fn restore(
 ) -> Result<()> {
     let manifest = manifest::Manifest::read(backup_dir)?;
     manifest.verify(backup_dir).context("恢复前校验备份失败")?;
+    // 清单自洽不代表布局可用：必须确认 `database` 就是 `chat.db`，且暂存库能通过
+    // `integrity_check` / `foreign_key_check`。否则一份自洽但无用的清单也能替换正常目标。
+    ensure!(
+        manifest.database == layout::DATABASE,
+        "备份清单的 database 必须是 {}，实际为 {}",
+        layout::DATABASE,
+        manifest.database
+    );
+    let source_database = manifest::safe_relative_path(backup_dir, &manifest.database)?;
+    verify_database(&source_database).context("恢复前数据库校验失败")?;
 
     let target = target_root.to_path_buf();
     if target.exists() {
@@ -274,6 +312,19 @@ fn restore(
     fs::create_dir_all(&parent)?;
     let _lock = lock::BackupLock::acquire(&parent)?;
 
+    // 拿锁之后重新检查：目标可能在暂存期间由空变为非空。
+    if target.exists() && !replace_stopped {
+        let empty = fs::read_dir(&target)
+            .with_context(|| format!("读取目标目录 {}", target.display()))?
+            .next()
+            .is_none();
+        ensure!(
+            empty,
+            "目标目录在恢复过程中变为非空：{}；确认服务已停止后加 --replace-stopped",
+            target.display()
+        );
+    }
+
     let staging = parent.join(format!(
         "{}{}",
         layout::RESTORE_PREFIX,
@@ -294,6 +345,9 @@ fn restore(
         // 恢复出来的文件必须与清单逐字节一致，否则不替换目标。
         let restored = manifest.clone();
         restored.verify(&staging).context("恢复暂存校验失败")?;
+        // 暂存库也要真的能打开：不能只信字节一致。
+        verify_database(&manifest::safe_relative_path(&staging, &manifest.database)?)
+            .context("恢复暂存数据库校验失败")?;
         // 清单本身也写进目标目录：恢复结果应当是一个可再次 `verify` 的完整备份。
         restored.write_atomic(&staging)?;
 

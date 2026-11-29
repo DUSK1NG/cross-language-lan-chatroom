@@ -79,10 +79,10 @@ for pair in "binary:$binary" "db:$db" "cert:$cert" "key:$key" "extra:$extra"; do
     esac
 done
 
-# 健康端点必须是 loopback。
+# 健康端点必须是 loopback。服务端只解析数字 SocketAddr，`localhost:` 会在启动时被拒绝。
 case "$health" in
-    127.*|\[::1\]:*|localhost:*) : ;;
-    *) fail "健康端点只允许 loopback 地址: $health" ;;
+    127.*|\[::1\]:*) : ;;
+    *) fail "健康端点只允许 127.0.0.0/8 或 [::1] 地址: $health" ;;
 esac
 
 [ -f "$cert" ] || echo "警告: 证书源 $cert 尚不存在（安装前必须就位）" >&2

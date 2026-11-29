@@ -1,0 +1,21 @@
+{
+  "$schema": "./developer-transfer-allowlist.schema.json",
+  "description": "只允许「规则 + 精确路径」的组合。条目必须是明确的占位示例，不得登记真实凭据。",
+  "rules": [
+    {
+      "rule": "private-ipv4",
+      "path": "LANChat-Source/docs/operations.md",
+      "reason": "占位示例使用 192.168.1.10，不指向任何真实主机"
+    },
+    {
+      "rule": "jwt",
+      "path": "LANChat-Source/docs/operations.md",
+      "reason": "占位 token 使用 eyJhbGciOiJIUzI1NiJ9 之类无法解析的示例载荷"
+    },
+    {
+      "rule": "database-file",
+      "path": "LANChat-Source/docs/operations.md",
+      "reason": "文档说明备份文件名 chat.db，不是真实数据库"
+    }
+  ]
+}

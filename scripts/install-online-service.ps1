@@ -11,6 +11,9 @@ param(
     [string]$Listen = '0.0.0.0:8888',
     [string]$Account = '',
     [string]$Password = '',
+    # 服务端是普通控制台程序，没有 `StartServiceCtrlDispatcher` 入口。SCM 无法直接启动它，
+    # 必须用 NSSM / WinSW 之类的包装器，或改用「计划任务 + 启动时运行」。
+    [string]$ServiceWrapper = '',
     [switch]$Uninstall
 )
 
@@ -30,7 +33,9 @@ function Resolve-FullPath {
 
 function Test-Loopback {
     param([string]$Value)
-    return $Value -match '^(127\.|\[::1\]:|localhost:)'
+    # 服务端只解析数字 SocketAddr（`health::parse_health_listen`），`localhost:` 会在启动时
+    # 被拒绝，所以这里也不能放行。
+    return $Value -match '^(127\.|\[::1\]:)'
 }
 
 if (!$Uninstall) {
@@ -67,21 +72,26 @@ if (!$Uninstall) {
     }
 }
 
+# 服务名必须是字母数字、点和横线。
+if ($ServiceName -match '[^\w\.\-]') {
+    throw "服务名只能包含字母、数字、点和横线：$ServiceName"
+}
+$arguments = @()
+$binaryArgument = '"' + (Resolve-FullPath $BinaryPath 'BinaryPath').Replace('"', '""') + '"'
 if (!$Uninstall) {
     $arguments = @(
         '--mode', 'online',
         '--listen', $Listen,
-        '--db', $database,
+        '--db', ('"' + $database.Replace('"', '""') + '"'),
         '--health-listen', $HealthListen
     )
     if (![string]::IsNullOrWhiteSpace($CertificatePath)) {
-        $arguments += @('--cert', (Resolve-FullPath $CertificatePath 'CertificatePath'))
+        $arguments += @('--cert', ('"' + (Resolve-FullPath $CertificatePath 'CertificatePath').Replace('"', '""') + '"'))
     }
     if (![string]::IsNullOrWhiteSpace($KeyPath)) {
-        $arguments += @('--key', (Resolve-FullPath $KeyPath 'KeyPath'))
+        $arguments += @('--key', ('"' + (Resolve-FullPath $KeyPath 'KeyPath').Replace('"', '""') + '"'))
     }
 }
-$binaryArg = '"' + (Resolve-FullPath $BinaryPath 'BinaryPath') + '"'
 
 if ($Uninstall) {
     if ($PSCmdlet.ShouldProcess($ServiceName, '删除 Windows 服务')) {
@@ -94,9 +104,22 @@ if ($Uninstall) {
 }
 
 if ($PSCmdlet.ShouldProcess($ServiceName, '创建 Windows 服务')) {
+    # 没有包装器就不要创建：`sc.exe create` 会成功，但 `sc.exe start` 必然超时失败
+    # （0x4201D4 无法响应启动请求），留下一个永远起不来的服务。
+    if ([string]::IsNullOrWhiteSpace($ServiceWrapper)) {
+        throw @'
+服务端是普通控制台程序，没有 Windows 服务入口；SCM 不能直接启动它。
+请用 -ServiceWrapper 指定一个包装器（NSSM / WinSW），或改用「计划任务 → 启动时运行」：
+  schtasks /create /tn "LAN Chat Online" /tr "<binary> --mode online ..." /sc onstart /ru SYSTEM
+'@
+    }
+    $wrapperPath = Resolve-FullPath $ServiceWrapper 'ServiceWrapper'
+    if (!(Test-Path -LiteralPath $wrapperPath -PathType Leaf)) {
+        throw "服务包装器不存在：$wrapperPath"
+    }
     $createArgs = @(
         'create', $ServiceName,
-        "binPath= $binaryArg $($arguments -join ' ')",
+        "binPath= `"$wrapperPath`" $binaryArgument $($arguments -join ' ')",
         'start= auto',
         'DisplayName= LAN Chat Online'
     )

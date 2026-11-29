@@ -12,7 +12,10 @@ use std::{
     io::{self, BufReader},
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, atomic::Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -407,9 +410,15 @@ async fn main() -> Result<()> {
     let maintenance_auth = auth.clone();
     let maintenance_db = database.clone();
     let maintenance_health = health_state.clone();
+    // 上次统计到的累计拒绝数，用于计算真实增量。
+    let last_rejected = Arc::new(AtomicU64::new(0));
+    let maintenance_rejected = last_rejected.clone();
+    // 维护循环：启动后立即跑一次，之后每小时一次。
+    //
+    // 必须先跑一次再等 tick：`interval` 的第一次 `tick()` 会立即返回，如果先消耗它、再进入
+    // 循环等下一个 tick，`/readyz` 会在启动后整整一小时返回 503。
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(3600));
-        tick.tick().await;
         loop {
             tick.tick().await;
             let state = maintenance.clone();
@@ -451,9 +460,16 @@ async fn main() -> Result<()> {
             }
             match result {
                 Ok(Ok(stats)) => {
-                    health_state
-                        .rejected_authentications
-                        .fetch_add(metrics.rejected_total(), Ordering::Relaxed);
+                    // `rejected_total()` 是**累计**快照；直接累加会每轮重复计数。
+                    // 用「本次 - 上次」得到真实增量。
+                    let total = metrics.rejected_total();
+                    let previous = maintenance_rejected.load(Ordering::Relaxed);
+                    if total > previous {
+                        health_state
+                            .rejected_authentications
+                            .fetch_add(total - previous, Ordering::Relaxed);
+                        maintenance_rejected.store(total, Ordering::Relaxed);
+                    }
                     if stats.deleted_messages > 0
                         || stats.deleted_file_rows > 0
                         || stats.deleted_orphan_files > 0

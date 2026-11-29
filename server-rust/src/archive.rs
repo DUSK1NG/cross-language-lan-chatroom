@@ -139,17 +139,43 @@ CREATE INDEX IF NOT EXISTS file_archive_path
 /// 旧表逐列 `ALTER TABLE`，避免升级后启动直接失败。
 const MESSAGE_ARCHIVE_COLUMNS: &[(&str, &str)] = &[
     ("room", "TEXT"),
+    ("message_id", "TEXT NOT NULL DEFAULT ''"),
+    ("sender_username", "TEXT NOT NULL DEFAULT ''"),
+    ("sender_code", "TEXT NOT NULL DEFAULT ''"),
     ("target_code", "TEXT"),
+    ("content", "TEXT NOT NULL DEFAULT ''"),
     ("crypto_json", "TEXT"),
+    ("delivery_state", "TEXT NOT NULL DEFAULT 'sent'"),
+    ("created_at", "TEXT NOT NULL DEFAULT ''"),
+    ("recalled", "INTEGER NOT NULL DEFAULT 0"),
+    ("revision", "INTEGER NOT NULL DEFAULT 0"),
+    ("online_image", "BLOB"),
     ("online_image_ref", "TEXT"),
     ("online_image_size", "INTEGER"),
     ("online_image_sha256", "TEXT"),
     ("online_file_size", "INTEGER NOT NULL DEFAULT 0"),
     ("storage_counted", "INTEGER NOT NULL DEFAULT 0"),
+    ("archived_at", "TEXT NOT NULL DEFAULT ''"),
     ("archived_at_secs", "INTEGER NOT NULL DEFAULT 0"),
+    (
+        "archive_reason",
+        "TEXT NOT NULL DEFAULT 'conversation-limit'",
+    ),
+    ("archive_state", "TEXT NOT NULL DEFAULT 'ready'"),
 ];
 
-const FILE_ARCHIVE_COLUMNS: &[(&str, &str)] = &[("archived_at_secs", "INTEGER NOT NULL DEFAULT 0")];
+const FILE_ARCHIVE_COLUMNS: &[(&str, &str)] = &[
+    ("message_source_id", "INTEGER NOT NULL DEFAULT 0"),
+    ("kind", "TEXT NOT NULL DEFAULT 'file'"),
+    ("source_ref", "TEXT NOT NULL DEFAULT ''"),
+    ("name", "TEXT NOT NULL DEFAULT ''"),
+    ("size", "INTEGER NOT NULL DEFAULT 0"),
+    ("sha256", "TEXT NOT NULL DEFAULT ''"),
+    ("path", "TEXT NOT NULL DEFAULT ''"),
+    ("archived_at", "TEXT NOT NULL DEFAULT ''"),
+    ("archived_at_secs", "INTEGER NOT NULL DEFAULT 0"),
+    ("archive_state", "TEXT NOT NULL DEFAULT 'ready'"),
+];
 
 fn ensure_columns(db: &Connection, table: &str, columns: &[(&str, &str)]) -> Result<()> {
     let existing: Vec<String> = {
@@ -179,6 +205,35 @@ fn migrate_with(db: &Connection) -> Result<()> {
     ensure_columns(db, "message_archive", MESSAGE_ARCHIVE_COLUMNS)?;
     ensure_columns(db, "file_archive", FILE_ARCHIVE_COLUMNS)?;
     db.execute_batch(INDEXES).context("创建归档索引")?;
+    backfill_archived_at_secs(db)?;
+    Ok(())
+}
+
+/// 回填 `archived_at_secs`。
+///
+/// `ALTER TABLE ... ADD COLUMN ... DEFAULT 0` 会把旧行写成 0；而 `cleanup` 用
+/// `archived_at_secs <= cutoff` 判断过期，0 会被当成「很久以前」直接删掉。
+/// 这里按 `archived_at` 真实时间回填，回填不了的行标记为「不清理」。
+fn backfill_archived_at_secs(db: &Connection) -> Result<()> {
+    for table in ["message_archive", "file_archive"] {
+        let rows: Vec<(i64, String)> = {
+            let mut statement = db.prepare(&format!(
+                "SELECT rowid, archived_at FROM {table} WHERE archived_at_secs = 0"
+            ))?;
+            statement
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for (rowid, archived_at) in rows {
+            // 解析失败就用当前时间：宁可让这行多留一个保留期，也不能被误删。
+            let secs =
+                parse_rfc3339_secs(&archived_at).unwrap_or_else(|| chrono::Utc::now().timestamp());
+            db.execute(
+                &format!("UPDATE {table} SET archived_at_secs=?1 WHERE rowid=?2"),
+                params![secs, rowid],
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -220,7 +275,9 @@ pub fn used_bytes(db: &Connection) -> Result<u64> {
         |row| row.get(0),
     )?;
     let messages: i64 = db.query_row(
-        "SELECT COALESCE(SUM(length(CAST(content AS BLOB))),0) FROM message_archive",
+        "SELECT COALESCE(SUM(length(CAST(content AS BLOB))
+                       + COALESCE(online_image_size, length(CAST(online_image AS BLOB)), 0)),0)
+           FROM message_archive",
         [],
         |row| row.get(0),
     )?;
@@ -543,7 +600,10 @@ fn archive_attachment(
     Ok(Some(()))
 }
 
-/// 归档一条消息的图片。`None` 表示源文件不可用，调用方必须整条跳过这条消息。
+/// 归档一条消息的图片。`None` 表示源数据不可用或与数据库记录不符，调用方必须整条跳过。
+///
+/// 必须核对 `online_image_size` / `online_image_sha256`：否则截短或同长度损坏的源图会被
+/// 当作成功归档，随后活跃行删除、源文件被孤儿回收，数据永久丢失。
 fn archive_image(
     db: &Connection,
     archive_root: &Path,
@@ -552,6 +612,14 @@ fn archive_image(
     archived_at: &str,
     archived_at_secs: i64,
 ) -> Result<Option<()>> {
+    let (expected_size, expected_sha256): (Option<i64>, Option<String>) = db
+        .query_row(
+            "SELECT online_image_size, online_image_sha256 FROM chat_messages WHERE id=?1",
+            [message_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .context("归档图片时找不到消息行")?;
     let source_root = crate::online::files::root(db)?;
     let source = crate::online::files::image_path(&source_root, reference)?;
     if !source.is_file() {
@@ -564,6 +632,18 @@ fn archive_image(
     fs::create_dir_all(parent).with_context(|| format!("创建归档目录 {}", parent.display()))?;
     let staging = new_staging_path(archive_root)?;
     let staged = stage_from_file(&source, &staging)?;
+    let mismatch = expected_size.is_some_and(|expected| staged.size != expected.max(0) as u64)
+        || expected_sha256
+            .as_ref()
+            .is_some_and(|expected| expected != &staged.sha256);
+    if mismatch {
+        fs::remove_file(&staging).ok();
+        eprintln!(
+            "图片 {reference} 内容与数据库记录不一致（归档 {} 字节 / 期望 {:?} 字节），跳过消息 {message_id}",
+            staged.size, expected_size
+        );
+        return Ok(None);
+    }
     commit_staged(&staging, &target)?;
     db.execute(
         "INSERT OR REPLACE INTO file_archive
@@ -611,11 +691,24 @@ pub fn prune_conversation(
     ensure!(keep >= 0, "保留条数不能为负");
     // `persist_chat` 等调用点本身已经开着事务。在外面就自己开一个并提交，已经在里面就直接
     // 复用，否则 SQLite 会报 "cannot start a transaction within a transaction"。
+    //
+    // 必须用 `IMMEDIATE`：`DEFERRED` 要等到第一次写才拿写锁，而归档是先 `fs::rename`
+    // 发布文件、再写 `file_archive`。若此间 `cleanup` 拿到写锁并把这批未登记的文件当孤儿
+    // 删掉，就会提交出「登记行指向已删文件」。`IMMEDIATE` 一开始就持有写锁，与 `cleanup`
+    // 的 `BEGIN IMMEDIATE` 真正互斥。
     if db.is_autocommit() {
-        let tx = db.unchecked_transaction()?;
-        let stats = prune_in(&tx, kind, key, keep, config)?;
-        tx.commit()?;
-        Ok(stats)
+        db.execute_batch("BEGIN IMMEDIATE")?;
+        let result = prune_in(db, kind, key, keep, config);
+        match result {
+            Ok(stats) => {
+                db.execute_batch("COMMIT")?;
+                Ok(stats)
+            }
+            Err(error) => {
+                let _ = db.execute_batch("ROLLBACK");
+                Err(error)
+            }
+        }
     } else {
         prune_in(db, kind, key, keep, config)
     }
@@ -648,7 +741,8 @@ fn prune_in(
     }
 
     // 预检必须把附件与图片也算进去，否则一个大附件就能绕过预算与磁盘余量保护。
-    let bytes = candidate_bytes(db, kind, key, keep)?;
+    // 只统计本批次——按整条积压求和会让裁剪永远追不平。
+    let bytes = candidate_bytes(db, &candidates)?;
     if let Some(skipped) = capacity_shortfall(db, bytes, config)? {
         // 预算不足：本次不裁剪，活跃消息一条不动，等运维调大预算或清理归档。
         return Ok(ArchiveStats {
@@ -734,24 +828,40 @@ fn attachment_for(db: &Connection, message_id: i64) -> Result<Option<String>> {
     .map_err(Into::into)
 }
 
-/// 这批候选归档后会占用多少字节：正文 + 附件 + 图片。
-fn candidate_bytes(db: &Connection, kind: &str, key: &str, keep: i64) -> Result<u64> {
-    let sql = format!(
-        "SELECT COALESCE(SUM(length(CAST(m.content AS BLOB))),0)
-                + COALESCE(SUM(COALESCE(m.online_image_size,
-                      length(CAST(m.online_image AS BLOB)), 0)),0)
-           FROM chat_messages m WHERE m.id IN (SELECT id FROM chat_messages WHERE {CANDIDATE_PREDICATE})"
-    );
-    let text: i64 = db.query_row(&sql, params![kind, key, keep], |row| row.get(0))?;
-    let files: i64 = db.query_row(
-        "SELECT COALESCE(SUM(f.size),0) FROM online_files f
-          WHERE f.chat_id IN (SELECT id FROM chat_messages WHERE kind=?1 AND conversation_key=?2
-                                AND id NOT IN (SELECT id FROM chat_messages WHERE kind=?1
-                                                AND conversation_key=?2 ORDER BY id DESC LIMIT ?3))",
-        params![kind, key, keep],
-        |row| row.get(0),
-    )?;
-    Ok(text.max(0) as u64 + files.max(0) as u64)
+/// 这批候选归档后会占用多少字节：正文 + 内嵌图片 + 附件 + 图片文件。
+///
+/// 必须只统计**本批次**（`candidates` 已经带 `LIMIT PRUNE_BATCH`）：如果按整条积压求和，
+/// 积压总量超过预算时每次发送都会跳过整个裁剪，永远无法分批追平。
+fn candidate_bytes(db: &Connection, candidates: &[i64]) -> Result<u64> {
+    if candidates.is_empty() {
+        return Ok(0);
+    }
+    let mut total = 0u64;
+    // 分块查询：避免候选数超过 SQLite 的变量上限。
+    for chunk in candidates.chunks(512) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let text: i64 = db.query_row(
+            &format!(
+                "SELECT COALESCE(SUM(length(CAST(content AS BLOB))),0)
+                        + COALESCE(SUM(COALESCE(online_image_size,
+                              length(CAST(online_image AS BLOB)), 0)),0)
+                   FROM chat_messages WHERE id IN ({placeholders})"
+            ),
+            rusqlite::params_from_iter(chunk.iter()),
+            |row| row.get(0),
+        )?;
+        let files: i64 = db.query_row(
+            &format!(
+                "SELECT COALESCE(SUM(size),0) FROM online_files WHERE chat_id IN ({placeholders})"
+            ),
+            rusqlite::params_from_iter(chunk.iter()),
+            |row| row.get(0),
+        )?;
+        total = total
+            .saturating_add(text.max(0) as u64)
+            .saturating_add(files.max(0) as u64);
+    }
+    Ok(total)
 }
 
 /// 一次 TTL 清理的结果。
@@ -809,7 +919,11 @@ fn cleanup_locked(
     let mut stats = ArchiveCleanupStats::default();
     let archive_root = root(db).ok();
 
-    // 附件与图片：先删磁盘文件，再删登记行。时间戳是整数秒，索引可命中。
+    // 先删登记行、再删磁盘文件。
+    //
+    // 反过来的顺序（先删文件、后删行）如果 SQL 失败回滚，会留下「登记行指向不存在文件」的
+    // 坏状态；而这个顺序的最坏结果只是留下一个没有登记行的孤儿文件，下一轮 `collect_orphans`
+    // 会回收它。
     let file_rows: Vec<(i64, String, String)> = {
         let mut statement = db.prepare(
             "SELECT message_source_id, kind, path FROM file_archive
@@ -823,28 +937,27 @@ fn cleanup_locked(
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
     for (source_id, kind, relative) in file_rows {
-        if let Some(root) = archive_root.as_deref()
-            && let Ok(path) = safe_path(root, &relative)
-        {
-            match remove_archived_file(&path) {
-                Ok(removed) => {
-                    if removed {
-                        stats.deleted_files_on_disk += 1;
-                    }
-                }
-                Err(error) => {
-                    // 单个文件删不掉（权限、占用）不能卡住整轮清理，否则它后面的行永远轮不到。
-                    eprintln!("删除归档文件 {} 失败：{error:#}", path.display());
-                    stats.failed_files += 1;
-                    continue;
-                }
-            }
-        }
         db.execute(
             "DELETE FROM file_archive WHERE message_source_id=?1 AND kind=?2",
             params![source_id, kind],
         )?;
         stats.deleted_files += 1;
+        // 登记行已删；磁盘文件删不掉只会留下孤儿，交给 collect_orphans，不影响一致性。
+        if let Some(root) = archive_root.as_deref()
+            && let Ok(path) = safe_path(root, &relative)
+        {
+            match remove_archived_file(&path) {
+                Ok(true) => stats.deleted_files_on_disk += 1,
+                Ok(false) => {}
+                Err(error) => {
+                    eprintln!(
+                        "删除归档文件 {} 失败（保留为孤儿）：{error:#}",
+                        path.display()
+                    );
+                    stats.failed_files += 1;
+                }
+            }
+        }
     }
 
     // 消息归档与文件归档分开清理，两者没有外键依赖。

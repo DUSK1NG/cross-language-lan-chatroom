@@ -24,13 +24,34 @@ use anyhow::{Context, Result, ensure};
 pub const DATABASE: &str = "chat.db";
 
 /// 备份里必须存在、恢复时必须写回的文件（相对文件名）。
-pub const REQUIRED_FILES: &[&str] = &["chat.db", "device-secret"];
-
-/// 备份里必须存在、恢复时必须写回的目录（相对路径）。
-pub const REQUIRED_DIRECTORIES: &[&str] = &["attachments", "certs"];
+///
+/// `lan-chat-backup` 只支持含 `chat.db` 的数据目录，因此 `database` 恒为 `chat.db`，
+/// 恢复布局是确定的。
+pub const REQUIRED_FILES: &[&str] = &["chat.db"];
 
 /// 可选文件：存在就备份，不存在不报错。
-pub const OPTIONAL_FILES: &[&str] = &["chat.db-wal", "chat.db-shm", "bot-key.json"];
+///
+/// - `chat.db-wal` / `chat.db-shm`：SQLite 边车文件，备份时会被在线快照取代。
+/// - `device-secret`：LAN 模式房主的设备绑定密钥。
+/// - `bot-key.json`：在线模式的机器人密钥。
+pub const OPTIONAL_FILES: &[&str] = &[
+    "chat.db-wal",
+    "chat.db-shm",
+    "device-secret",
+    "bot-key.json",
+];
+
+/// 可选目录：存在就备份，不存在不报错。
+///
+/// - `certs/`：TLS 证书与私钥。
+/// - `attachments/`：LAN 模式的附件（`server-rust/src/lan/attachments.rs`）。
+/// - `chat.db.files/`：在线模式的附件与图片（`server-rust/src/online/files.rs::root`），
+///   名字由数据库文件名派生。
+/// - `archive/`：1.4.1 起的历史归档目录（`server-rust/src/archive.rs::root`）。
+///
+/// 漏掉 `chat.db.files/` 或 `archive/` 时，SQLite 快照会保留引用，但备份、验证、恢复
+/// 全部成功——恢复后文件却不存在。这是必须避免的静默数据丢失。
+pub const OPTIONAL_DIRECTORIES: &[&str] = &["certs", "attachments", "chat.db.files", "archive"];
 
 /// 备份目录发布前的临时前缀。
 pub const PARTIAL_PREFIX: &str = ".partial-";
@@ -90,15 +111,12 @@ pub fn sources(host: &Path, bot_key_file: Option<&Path>) -> Result<Sources> {
             optional.push(path);
         }
     }
-    let mut required_directories = Vec::new();
-    for name in REQUIRED_DIRECTORIES {
+    let mut optional_directories = Vec::new();
+    for name in OPTIONAL_DIRECTORIES {
         let path = host.join(name);
-        ensure!(
-            path.is_dir(),
-            "主机数据目录缺少 {name}/：{}",
-            path.display()
-        );
-        required_directories.push((name.to_string(), path));
+        if path.is_dir() {
+            optional_directories.push((name.to_string(), path));
+        }
     }
     let mut extra = Vec::new();
     if let Some(bot_key) = bot_key_file {
@@ -122,7 +140,7 @@ pub fn sources(host: &Path, bot_key_file: Option<&Path>) -> Result<Sources> {
     Ok(Sources {
         required_files,
         optional_files: optional,
-        required_directories,
+        optional_directories,
         extra,
     })
 }
@@ -130,7 +148,7 @@ pub fn sources(host: &Path, bot_key_file: Option<&Path>) -> Result<Sources> {
 pub struct Sources {
     pub required_files: Vec<(String, PathBuf)>,
     pub optional_files: Vec<PathBuf>,
-    pub required_directories: Vec<(String, PathBuf)>,
+    pub optional_directories: Vec<(String, PathBuf)>,
     pub extra: Vec<(String, PathBuf)>,
 }
 
@@ -147,7 +165,7 @@ pub fn stage(sources: &Sources, root: &Path) -> Result<()> {
             .with_context(|| format!("路径缺少文件名：{}", path.display()))?;
         fs::copy(path, root.join(name)).with_context(|| format!("复制 {}", path.display()))?;
     }
-    for (name, path) in &sources.required_directories {
+    for (name, path) in &sources.optional_directories {
         copy_tree(path, &root.join(name))?;
     }
     for (name, path) in &sources.extra {
@@ -174,10 +192,14 @@ mod tests {
         let root = guard.path().join(name);
         fs::create_dir_all(root.join("attachments")).expect("attachments");
         fs::create_dir_all(root.join("certs")).expect("certs");
+        fs::create_dir_all(root.join("chat.db.files")).expect("online files");
+        fs::create_dir_all(root.join("archive/files")).expect("archive");
         fs::write(root.join("chat.db"), b"db").expect("db");
         fs::write(root.join("device-secret"), b"secret").expect("secret");
         fs::write(root.join("certs/server-lan.key"), b"key").expect("key");
         fs::write(root.join("attachments/item"), b"payload").expect("attachment");
+        fs::write(root.join("chat.db.files/file-abc"), b"online").expect("online file");
+        fs::write(root.join("archive/files/1-a.bin"), b"archived").expect("archived file");
         (guard, root)
     }
 
@@ -191,9 +213,40 @@ mod tests {
         for name in REQUIRED_FILES {
             assert!(backup.join(name).is_file(), "{name} 必须备份");
         }
+        for name in OPTIONAL_FILES {
+            if root.join(name).is_file() {
+                assert!(backup.join(name).is_file(), "{name} 必须备份");
+            }
+        }
         assert!(backup.join("attachments/item").is_file());
         assert!(backup.join("certs/server-lan.key").is_file());
+        assert!(
+            backup.join("chat.db.files/file-abc").is_file(),
+            "在线附件目录必须备份，否则恢复后文件缺失"
+        );
+        assert!(
+            backup.join("archive/files/1-a.bin").is_file(),
+            "归档目录必须备份，否则恢复后历史消失"
+        );
         fs::remove_dir_all(&backup).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn sources_accepts_online_only_layout() -> Result<()> {
+        // 在线模式没有 attachments/，只有 chat.db.files/；不能因此报错。
+        let guard = tempfile::tempdir()?;
+        let root = guard.path().join("online-host");
+        fs::create_dir_all(root.join("chat.db.files"))?;
+        fs::write(root.join("chat.db"), b"db")?;
+        let sources = sources(&root, None)?;
+        assert!(
+            sources
+                .optional_directories
+                .iter()
+                .any(|(name, _)| name == "chat.db.files"),
+            "在线附件目录必须被收集"
+        );
         Ok(())
     }
 

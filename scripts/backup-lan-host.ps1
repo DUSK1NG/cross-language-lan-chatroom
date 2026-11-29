@@ -50,8 +50,10 @@ $ErrorActionPreference = 'Stop'
 
 # 必须备份的文件与目录（相对主机数据目录）。
 $RequiredFiles = @('chat.db', 'device-secret')
-$OptionalFiles = @('chat.db-wal', 'chat.db-shm')
-$RequiredDirectories = @('attachments', 'certs')
+$OptionalFiles = @('chat.db-wal', 'chat.db-shm', 'bot-key.json')
+# 目录全部按「存在就备份」处理：`attachments/` 属 LAN 模式，`chat.db.files/` 属在线模式，
+# `archive/` 是 1.4.1 起的历史归档。漏掉后两者会让恢复后的附件与归档历史消失。
+$Directories = @('attachments', 'certs', 'chat.db.files', 'archive')
 
 function Resolve-FullPath {
     param([string]$Path, [string]$Label)
@@ -88,11 +90,10 @@ foreach ($name in $RequiredFiles) {
         throw "主机数据目录缺少 $name：$path"
     }
 }
-foreach ($name in $RequiredDirectories) {
-    $path = Join-Path $hostRoot $name
-    if (!(Test-Path -LiteralPath $path -PathType Container)) {
-        throw "主机数据目录缺少 $name/：$path"
-    }
+# 至少要有 attachments/ 或 chat.db.files/ 之一，否则说明 HostDirectory 指错了。
+if (!(Test-Path -LiteralPath (Join-Path $hostRoot 'attachments') -PathType Container) -and
+    !(Test-Path -LiteralPath (Join-Path $hostRoot 'chat.db.files') -PathType Container)) {
+    throw "主机数据目录既没有 attachments/ 也没有 chat.db.files/：$hostRoot"
 }
 if (![string]::IsNullOrWhiteSpace($BotKeyFile)) {
     $resolvedBotKey = Resolve-FullPath $BotKeyFile 'BotKeyFile'
@@ -131,8 +132,11 @@ try {
                 Copy-Item -LiteralPath $source -Destination (Join-Path $partialRoot $name) -Force
             }
         }
-        foreach ($name in $RequiredDirectories) {
-            Copy-Item -LiteralPath (Join-Path $hostRoot $name) -Destination (Join-Path $partialRoot $name) -Recurse -Force
+        foreach ($name in $Directories) {
+            $source = Join-Path $hostRoot $name
+            if (Test-Path -LiteralPath $source -PathType Container) {
+                Copy-Item -LiteralPath $source -Destination (Join-Path $partialRoot $name) -Recurse -Force
+            }
         }
         if (![string]::IsNullOrWhiteSpace($BotKeyFile)) {
             Copy-Item -LiteralPath $resolvedBotKey -Destination (Join-Path $partialRoot 'bot-key.json') -Force
@@ -193,36 +197,66 @@ try {
     }
 
     if (!$WhatIfPreference -and (Test-Path -LiteralPath $backupRoot -PathType Container)) {
-        # 保留期清理：只删本脚本生成的目录名，最新一份永不删除。
-        $backups = @(Get-ChildItem -LiteralPath $outputRoot -Directory |
+        # 保留期清理：只删「目录名符合时间戳、且清单存在且自检通过」的备份。
+        # 只看名字形状会删掉用户手工放进来的同名目录。
+        $allBackups = @(Get-ChildItem -LiteralPath $outputRoot -Directory |
             Where-Object { $_.Name -match '^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z$' } |
             Sort-Object Name)
+        $verified = New-Object System.Collections.Generic.List[object]
+        foreach ($entry in $allBackups) {
+            $manifestPath = Join-Path $entry.FullName 'manifest.json'
+            if (!(Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+                Write-Host "跳过没有清单的目录（请人工确认）：$($entry.Name)" -ForegroundColor DarkYellow
+                continue
+            }
+            try {
+                $parsed = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+                $ok = $true
+                foreach ($fileEntry in $parsed.files) {
+                    $path = Join-Path $entry.FullName ([string]$fileEntry.path).Replace('/', '\')
+                    if (!(Test-Path -LiteralPath $path -PathType Leaf)) { $ok = $false; break }
+                    $actual = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+                    if ($actual -ne [string]$fileEntry.sha256) { $ok = $false; break }
+                }
+                if (!$ok) {
+                    Write-Host "跳过校验失败的目录（请人工确认）：$($entry.Name)" -ForegroundColor DarkYellow
+                    continue
+                }
+            } catch {
+                Write-Host "跳过无法解析清单的目录（请人工确认）：$($entry.Name)" -ForegroundColor DarkYellow
+                continue
+            }
+            $verified.Add($entry)
+        }
+
         $cutoff = (Get-Date).ToUniversalTime().AddDays(-$RetentionDays)
         $removable = New-Object System.Collections.Generic.List[object]
-        foreach ($entry in $backups) {
-            $parsed = [datetime]::MinValue
-            $ok = [datetime]::TryParseExact(
+        foreach ($entry in $verified) {
+            $parsedTime = [datetime]::MinValue
+            $parsedOk = [datetime]::TryParseExact(
                 $entry.Name, 'yyyy-MM-ddTHH-mm-ssZ',
                 [Globalization.CultureInfo]::InvariantCulture,
-                [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$parsed)
-            if ($ok -and $parsed -lt $cutoff) { $removable.Add($entry) }
+                [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$parsedTime)
+            if ($parsedOk -and $parsedTime -lt $cutoff) { $removable.Add($entry) }
         }
-        $total = $backups.Count
+        # 最新一份永不删除：按时间序保留最后一份。
+        $survivors = $verified.Count - $removable.Count
         foreach ($entry in $removable) {
-            if ($total -le 1) { break }
+            if ($survivors -le 1) { break }
             if ($PSCmdlet.ShouldProcess($entry.FullName, '删除过期备份')) {
                 Remove-Item -LiteralPath $entry.FullName -Recurse -Force
                 Write-Host "已删除过期备份：$($entry.Name)"
             }
-            $total--
+            $survivors--
         }
 
         if ($Keep -gt 0) {
-            $survivors = @(Get-ChildItem -LiteralPath $outputRoot -Directory |
-                Where-Object { $_.Name -match '^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z$' } |
-                Sort-Object Name)
-            if ($survivors.Count -gt $Keep) {
-                foreach ($entry in $survivors[0..($survivors.Count - $Keep - 1)]) {
+            $remaining = New-Object System.Collections.Generic.List[object]
+            foreach ($entry in $verified) {
+                if (Test-Path -LiteralPath $entry.FullName -PathType Container) { $remaining.Add($entry) }
+            }
+            if ($remaining.Count -gt $Keep) {
+                foreach ($entry in $remaining[0..($remaining.Count - $Keep - 1)]) {
                     if ($PSCmdlet.ShouldProcess($entry.FullName, '按保留份数删除')) {
                         Remove-Item -LiteralPath $entry.FullName -Recurse -Force
                         Write-Host "已删除旧备份：$($entry.Name)"

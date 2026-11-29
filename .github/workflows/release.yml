@@ -220,19 +220,21 @@ jobs:
       - name: Generate SHA256SUMS
         run: |
           cd release
-          # Fixed order so both sign-sums jobs sign byte-identical input.
-          sha256sum \
+          # 固定顺序且必须与 `scripts/verify-release-assets.mjs` 的 `buildSums` 一致
+          # （C 字节序）。`sha256sum` 按参数顺序输出，不做排序。
+          LC_ALL=C printf '%s\n' \
+            LANChat-Android-arm64.apk \
             LANChat-Desktop-Windows-x64.zip \
+            LANChat-Online-Setup-x64.exe \
+            LANChat-Online-Setup-x64.exe.sig \
             LANChat-Online-Windows-x64.zip \
             LANChat-Setup-x64.exe \
-            LANChat-Online-Setup-x64.exe \
             LANChat-Setup-x64.exe.sig \
-            LANChat-Online-Setup-x64.exe.sig \
+            lan-chat-backup-linux-x86_64 \
+            lan-chat-server-linux-x86_64 \
             latest-lan.json \
             latest-online.json \
-            LANChat-Android-arm64.apk \
-            lan-chat-server-linux-x86_64 \
-            lan-chat-backup-linux-x86_64 > SHA256SUMS
+            | tr '\n' '\0' | xargs -0 sha256sum > SHA256SUMS
           cat SHA256SUMS
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

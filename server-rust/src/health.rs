@@ -277,7 +277,7 @@ impl HealthServer {
         }
     }
 
-    /// 真实检查：数据库可查 + 状态判定。
+    /// 真实检查：数据库可查、附件目录可写、状态判定。
     async fn ready(&self) -> bool {
         if !self.state.is_ready() {
             return false;
@@ -289,7 +289,24 @@ impl HealthServer {
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
             )?;
             connection.busy_timeout(Duration::from_secs(1))?;
-            let _: i64 = connection.query_row("SELECT 1", [], |row| row.get(0))?;
+            // `SELECT 1` 只证明连接可用；必须真的读一次业务表，才能发现「库在但表坏了」。
+            let _: i64 =
+                connection.query_row("SELECT COUNT(*) FROM chat_messages", [], |row| row.get(0))?;
+            // 附件目录必须可写：只读挂载下服务能启动，但发不出附件。
+            let files = database.with_file_name(
+                database
+                    .file_name()
+                    .map(|name| {
+                        let mut name = name.to_os_string();
+                        name.push(".files");
+                        name
+                    })
+                    .unwrap_or_else(|| "chat.db.files".into()),
+            );
+            let probe_path = files.join(".readyz-probe");
+            std::fs::create_dir_all(&files)?;
+            std::fs::write(&probe_path, b"ok")?;
+            std::fs::remove_file(&probe_path).ok();
             Ok(())
         })
         .await;
@@ -395,7 +412,8 @@ mod tests {
         let (listener, address) = bind("127.0.0.1:0").await?;
         let database =
             std::env::temp_dir().join(format!("lan-chat-health-{}.db", uuid::Uuid::new_v4()));
-        rusqlite::Connection::open(&database)?.execute_batch("CREATE TABLE t(x);")?;
+        rusqlite::Connection::open(&database)?
+            .execute_batch("CREATE TABLE chat_messages(id INTEGER PRIMARY KEY);")?;
         let state = state_with(0, 1024 * 1024, 1);
         let server = HealthServer {
             state,
