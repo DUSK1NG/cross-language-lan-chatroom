@@ -13,6 +13,7 @@ pub const ROOM_PASSWORD_MAX_BYTES: usize = 72;
 pub const ROOM_PASSWORD: &str = "room-password-v1";
 pub const LAN_HISTORY_PAGES: &str = "lan-history-pages-v1";
 pub const LAN_ROOM_ROLES: &str = "lan-room-roles-v1";
+pub const LAN_DIRECTORY_PAGE: &str = "lan-directory-page-v1";
 pub const ACCOUNT_PASSWORD_MIN_BYTES: usize = 8;
 pub const ACCOUNT_PASSWORD_MAX_BYTES: usize = 72;
 pub const ONLINE_ACCOUNTS: &str = "online-accounts-v1";
@@ -171,6 +172,26 @@ mod tests {
                 kind
             );
         }
+    }
+
+    #[test]
+    fn rooms_offset_defaults_to_zero_and_round_trips() {
+        let legacy: Message = serde_json::from_str(r#"{"type":"rooms_request"}"#).unwrap();
+        assert_eq!(legacy.rooms_offset, 0);
+        assert!(
+            !serde_json::to_string(&legacy)
+                .unwrap()
+                .contains("rooms_offset")
+        );
+
+        let paged = Message {
+            rooms_offset: 100,
+            ..Message::default()
+        };
+        let json = serde_json::to_string(&paged).unwrap();
+        assert!(json.contains("\"rooms_offset\":100"));
+        let decoded: Message = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.rooms_offset, 100);
     }
 
     #[tokio::test]

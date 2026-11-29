@@ -198,6 +198,9 @@ pub struct Message {
     pub received_bitmap: String,
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_admin: bool,
+    /// 房间目录分页起点；旧客户端不带此字段，缺省为 0 且序列化时省略。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rooms_offset: i64,
 }
 
 fn is_false(value: &bool) -> bool {
