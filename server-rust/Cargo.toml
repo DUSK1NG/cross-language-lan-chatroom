@@ -9,7 +9,7 @@ test-hooks = []
 
 [dependencies]
 anyhow.workspace = true
-base64 = "0.22"
+base64 = "0.23"
 bcrypt = "0.17"
 chrono = { version = "0.4", default-features = false, features = ["now"] }
 clap = { version = "4.5", features = ["derive"] }

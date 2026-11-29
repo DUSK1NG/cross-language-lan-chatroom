@@ -6,7 +6,7 @@ rust-version = "1.91"
 
 [dependencies]
 anyhow.workspace = true
-base64 = "=0.22.1"
+base64 = "=0.23.1"
 chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
 lan-chat-protocol.workspace = true
 lan-chat-transport = { path = "../../desktop-rust" }

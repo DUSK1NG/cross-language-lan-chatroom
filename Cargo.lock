@@ -2759,7 +2759,7 @@ name = "lan-chat-client-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "lan-chat-protocol",
  "lan-chat-transport",
@@ -2813,7 +2813,7 @@ name = "lan-chat-release-verify"
 version = "1.4.1"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "clap",
  "minisign-verify",
 ]
@@ -2823,7 +2823,7 @@ name = "lan-chat-server"
 version = "1.4.1"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bcrypt",
  "chrono",
  "clap",
