@@ -1,0 +1,37 @@
+# OSV exemptions by advisory ID. Review each dependency before its effectiveUntil date.
+
+# Alias of RUSTSEC-2024-0429.
+[[IgnoredVulns]]
+id = "GHSA-wrw7-89jp-8q8g"
+effectiveUntil = 2027-02-28
+reason = "glib 0.18.5 has VariantStrIter unsoundness. The Linux desktop Tauri/GTK 0.18 graph cannot resolve the fix in glib 0.20. The affected crate is outside the shipped Windows desktop, Linux server and Android targets. Recheck Tauri/GTK upgrades before expiry."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2024-0370"
+effectiveUntil = 2027-05-29
+reason = "proc-macro-error 1.0.4 has a maintenance advisory. Linux desktop builds use it at compile time through glib-macros and gtk3-macros. Recheck the Tauri/GTK dependency chain before expiry."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0371"
+effectiveUntil = 2027-05-29
+reason = "zbus_names 4.3.1 has a maintenance advisory. The Linux desktop opener pulls it through zbus 5, outside the shipped Windows desktop, Linux server and Android targets. Recheck the opener's zbus upgrade before expiry."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0370"
+effectiveUntil = 2027-05-29
+reason = "zvariant 5.9.2 has a maintenance advisory. The Linux desktop opener pulls it through zbus 5, outside the shipped Windows desktop, Linux server and Android targets. Recheck the opener's zbus upgrade before expiry."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0372"
+effectiveUntil = 2027-05-29
+reason = "zvariant_derive 5.9.2 has a maintenance advisory. It runs at compile time in the Linux desktop opener's zbus 5 dependency chain. Recheck the opener's zbus upgrade before expiry."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2025-0134"
+effectiveUntil = 2027-01-31
+reason = "rustls-pemfile 2.2.0 has a maintenance advisory. Runtime callers parse LAN discovery certificate PEM, TLS certificate and key files, and FCM service-account keys. Recheck migration to rustls-pki-types before expiry."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+effectiveUntil = 2027-02-28
+reason = "chrono 0.4.45 has a maintenance advisory. The client core and server use it for local time display, RFC 3339 timestamps and duration arithmetic. Evaluate a maintained replacement before expiry."
