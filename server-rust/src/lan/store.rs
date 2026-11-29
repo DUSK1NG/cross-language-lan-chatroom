@@ -438,6 +438,29 @@ impl Store {
         Ok(())
     }
 
+    /// Marks every in-flight upload of one author for reclamation by the attachment worker.
+    /// Called when the author disconnects, leaves the room, is removed, or their room is deleted.
+    /// Short and idempotent: it only flags rows so the worker can delete disk and decrement the
+    /// room reservation in one ordered step.
+    pub(super) fn request_attachment_release(&self, author: &str) -> Result<usize> {
+        Ok(self.0.execute(
+            "UPDATE attachment_uploads SET release_requested_at=?1
+             WHERE author_code=?2 AND release_requested_at IS NULL",
+            params![now(), author],
+        )?)
+    }
+
+    /// (pending upload count, reserved bytes) still held by one author.
+    pub(super) fn attachment_user_usage(db: &Connection, author: &str) -> Result<(usize, i64)> {
+        let (pending, reserved): (i64, i64) = db.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(reserved_bytes),0) FROM attachment_uploads
+             WHERE author_code=?1 AND release_requested_at IS NULL",
+            [author],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok((pending as usize, reserved))
+    }
+
     pub(super) fn delete_lan_room(&mut self, name: &str) -> Result<()> {
         let tx = self.0.transaction()?;
         for sql in [

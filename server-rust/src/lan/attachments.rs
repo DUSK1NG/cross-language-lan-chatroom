@@ -25,6 +25,23 @@ const MAX_CIPHER_BYTES: i64 = ATTACHMENT_CHUNK_BYTES + ATTACHMENT_CIPHER_OVERHEA
 const INVALID_CHUNK: Rejected = Rejected("Invalid attachment chunk");
 const INCOMPLETE: Rejected = Rejected("Attachment chunks are incomplete");
 
+/// Per-user bounds on in-flight attachment uploads. A public room quota alone lets one member
+/// reserve the whole room budget and hold it for 24 hours, so the per-user cap is enforced too.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct LanAttachmentLimits {
+    pub(super) max_pending_uploads: usize,
+    pub(super) max_reserved_bytes_per_user: u64,
+}
+
+impl Default for LanAttachmentLimits {
+    fn default() -> Self {
+        Self {
+            max_pending_uploads: 4,
+            max_reserved_bytes_per_user: 1024 * 1024 * 1024,
+        }
+    }
+}
+
 struct Upload {
     attachment: String,
     room: String,
@@ -54,6 +71,7 @@ pub(super) enum Work {
 struct Attachments {
     store: Store,
     attachment_root: PathBuf,
+    limits: LanAttachmentLimits,
     #[cfg(test)]
     pause: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     #[cfg(test)]
@@ -80,6 +98,22 @@ impl Job {
 }
 
 impl Hub {
+    /// Flags one author's in-flight attachment uploads and asks the worker to reclaim them
+    /// promptly, instead of waiting for the next hourly expiry sweep. Called from every
+    /// lifecycle exit: disconnect, room change, removal from a room, and room deletion.
+    pub(super) fn request_attachment_release(&mut self, author: &str) {
+        match self.store.request_attachment_release(author) {
+            Ok(0) => return,
+            Ok(_) => {}
+            Err(error) => {
+                eprintln!("requesting attachment release for {author} failed: {error:#}");
+                return;
+            }
+        }
+        // Queue-full just means a cleanup is already pending; closing is the only real failure.
+        let _ = self.attachments.try_send(Work::Cleanup);
+    }
+
     pub(super) fn attachment(&mut self, id: Uuid, request: &Message) -> Result<()> {
         let peer = &self.clients[&id];
         let job = Job {
@@ -105,6 +139,7 @@ impl Hub {
 pub(super) fn start(
     server: &Arc<Server>,
     database: &Path,
+    limits: LanAttachmentLimits,
     mut jobs: mpsc::Receiver<Work>,
 ) -> Result<std::thread::JoinHandle<()>> {
     let mut service = Attachments {
@@ -113,6 +148,7 @@ pub(super) fn start(
             .parent()
             .unwrap_or(Path::new("."))
             .join("attachments"),
+        limits,
         #[cfg(test)]
         pause: None,
         #[cfg(test)]
@@ -231,6 +267,18 @@ impl Attachments {
             .store
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Per-user bounds first: the room quota below is shared, so one member could otherwise
+        // reserve the whole room budget and hold it for the 24 hour expiry.
+        let (pending, reserved) = Store::attachment_user_usage(&tx, author)?;
+        ensure!(
+            pending < self.limits.max_pending_uploads,
+            Rejected("Too many unfinished attachment uploads")
+        );
+        ensure!(
+            (reserved as u64).saturating_add(size as u64)
+                <= self.limits.max_reserved_bytes_per_user,
+            Rejected("Attachment reservation space exhausted")
+        );
         let changed = tx.execute(
             "INSERT INTO room_quotas (room,reserved_bytes,used_bytes) VALUES (?,?,0)
              ON CONFLICT(room) DO UPDATE SET reserved_bytes=room_quotas.reserved_bytes+excluded.reserved_bytes
@@ -526,7 +574,8 @@ impl Attachments {
         let expired = {
             let mut statement = self.store.0.prepare(
                 "SELECT upload_id,attachment_id,room,reserved_bytes FROM attachment_uploads
-                 WHERE julianday(expires_at)<=julianday('now')",
+                 WHERE release_requested_at IS NOT NULL
+                    OR julianday(expires_at)<=julianday('now')",
             )?;
             statement
                 .query_map([], |row| {
@@ -711,6 +760,10 @@ mod tests {
 
     impl Fixture {
         fn open(database: &Path) -> Result<Self> {
+            Self::open_with_limits(database, LanAttachmentLimits::default())
+        }
+
+        fn open_with_limits(database: &Path, limits: LanAttachmentLimits) -> Result<Self> {
             let store = Store::open_lan(database)?;
             let (attachments, jobs) = mpsc::channel(64);
             let (history, _) = mpsc::channel(64);
@@ -774,7 +827,7 @@ mod tests {
                     pending: HashMap::new(),
                 }),
             });
-            let worker = start(&server, database, jobs)?;
+            let worker = start(&server, database, limits, jobs)?;
             Ok(Self {
                 server,
                 messages,
@@ -832,6 +885,137 @@ mod tests {
             drop(self.server);
             self.worker.join().unwrap();
         }
+    }
+
+    #[test]
+    fn lan_reservation_enforces_user_count_and_bytes() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("lan-reservation-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root)?;
+        // Five GiB is under the 5 GiB per-file cap only as `MAX_ATTACHMENT_BYTES`, so use 900
+        // MiB files: four of them fit one GiB, a fifth must be refused on the byte cap alone.
+        let mut fixture = Fixture::open_with_limits(
+            &root.join("count"),
+            LanAttachmentLimits {
+                max_pending_uploads: 4,
+                max_reserved_bytes_per_user: 1024 * 1024 * 1024,
+            },
+        )?;
+        for _ in 0..4 {
+            let size = 200 * 1024 * 1024;
+            let response = fixture.request(Message {
+                kind: "attachment.init".into(),
+                room: LOBBY.into(),
+                logical_size: size,
+                ..Message::default()
+            })?;
+            assert_ne!(response.kind, "error");
+        }
+        let rejected = fixture.request(Message {
+            kind: "attachment.init".into(),
+            room: LOBBY.into(),
+            logical_size: 1,
+            ..Message::default()
+        })?;
+        assert_eq!(rejected.kind, "error");
+        fixture.close();
+
+        // Byte cap alone: one 900 MiB upload is fine, a second would cross one GiB.
+        let mut strict = Fixture::open_with_limits(
+            &root.join("bytes"),
+            LanAttachmentLimits {
+                max_pending_uploads: 4,
+                max_reserved_bytes_per_user: 1024 * 1024 * 1024,
+            },
+        )?;
+        let response = strict.request(Message {
+            kind: "attachment.init".into(),
+            room: LOBBY.into(),
+            logical_size: 900 * 1024 * 1024,
+            ..Message::default()
+        })?;
+        assert_ne!(response.kind, "error");
+        let rejected = strict.request(Message {
+            kind: "attachment.init".into(),
+            room: LOBBY.into(),
+            logical_size: 200 * 1024 * 1024,
+            ..Message::default()
+        })?;
+        assert_eq!(rejected.kind, "error");
+        strict.close();
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn lan_reservation_releases_on_disconnect_leave_remove_delete() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("lan-release-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root)?;
+        let database = root.join("chat.db");
+        let mut fixture = Fixture::open(&database)?;
+        let owner = fixture.owner;
+        let member = fixture.member;
+        let author = "owner".to_owned();
+
+        // A room change, a removal from a room, and a room deletion all flag the author's
+        // in-flight uploads (`leave_room` in the lobby is a no-op, so move between rooms).
+        for entry in ["switch", "remove"] {
+            let response = fixture.request(Message {
+                kind: "attachment.init".into(),
+                room: LOBBY.into(),
+                logical_size: 1024,
+                ..Message::default()
+            })?;
+            assert_ne!(response.kind, "error");
+            let before = {
+                let hub = fixture.server.hub.lock().unwrap();
+                Store::attachment_user_usage(&hub.store.0, &author)?.0
+            };
+            assert_eq!(before, 1, "{entry}: one reservation should be pending");
+            {
+                let mut hub = fixture.server.hub.lock().unwrap();
+                match entry {
+                    "switch" => {
+                        hub.move_room_for_test(owner, "room-a");
+                        hub.move_room_for_test(owner, LOBBY);
+                    }
+                    _ => hub.evict_room_member_for_test(owner),
+                }
+            }
+            let released = {
+                let hub = fixture.server.hub.lock().unwrap();
+                Store::attachment_user_usage(&hub.store.0, &author)?.0
+            };
+            assert_eq!(
+                released, 0,
+                "{entry} must release the author's reservations"
+            );
+        }
+
+        // A disconnect flags the departing author's uploads as well.
+        let member_upload = fixture.send(
+            member,
+            Message {
+                kind: "attachment.init".into(),
+                room: LOBBY.into(),
+                logical_size: 2048,
+                ..Message::default()
+            },
+        )?;
+        let response = fixture.response(&member_upload)?;
+        assert_ne!(response.kind, "error");
+        fixture.server.hub.lock().unwrap().remove(member, true);
+        let pending = {
+            let hub = fixture.server.hub.lock().unwrap();
+            Store::attachment_user_usage(&hub.store.0, "member")?.0
+        };
+        assert_eq!(
+            pending, 0,
+            "disconnect must release the author's reservations"
+        );
+
+        fixture.close();
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]

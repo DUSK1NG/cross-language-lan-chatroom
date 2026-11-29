@@ -268,6 +268,11 @@ impl Hub {
     }
 
     fn evict_room_member(&mut self, id: Uuid) {
+        let Some(code) = self.clients.get(&id).map(|peer| peer.identity.code.clone()) else {
+            return;
+        };
+        // Removal from a room invalidates that room's in-flight uploads, same as a leave.
+        self.request_attachment_release(&code);
         let Some(peer) = self.clients.get_mut(&id) else {
             return;
         };
@@ -290,13 +295,27 @@ impl Hub {
             return;
         };
         let old = peer.room.clone();
+        let code = peer.identity.code.clone();
         let name = format!("{}#{}", peer.identity.username, peer.identity.display_code);
         self.room_system(&old, &format!("{name} left room {old}"));
+        // Uploads are bound to one room and session; anything still in flight for the old room
+        // is unusable after the move, so release the reservation instead of holding it for 24h.
+        self.request_attachment_release(&code);
         if let Some(peer) = self.clients.get_mut(&id) {
             peer.room = room.into();
             peer.attachment_session = Uuid::new_v4();
             self.room_system(room, &format!("{name} joined room {room}"));
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn evict_room_member_for_test(&mut self, id: Uuid) {
+        self.evict_room_member(id);
+    }
+
+    #[cfg(test)]
+    pub(super) fn move_room_for_test(&mut self, id: Uuid, room: &str) {
+        self.move_room(id, room);
     }
 
     fn confirm_room(&mut self, id: Uuid, request: &Message) {

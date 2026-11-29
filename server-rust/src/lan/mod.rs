@@ -29,6 +29,7 @@ use uuid::Uuid;
 use crate::{
     Args, accept_client,
     admission::{AdmissionControl, AdmissionLimits},
+    lan::attachments::LanAttachmentLimits,
     load_tls,
     store::{Identity, Rejected, Store, user_code},
 };
@@ -258,7 +259,15 @@ pub(crate) async fn run(args: Args) -> Result<()> {
             pending: HashMap::new(),
         }),
     });
-    attachments::start(&server, &args.db, attachment_jobs)?;
+    attachments::start(
+        &server,
+        &args.db,
+        LanAttachmentLimits {
+            max_pending_uploads: args.lan.lan_max_pending_uploads,
+            max_reserved_bytes_per_user: args.lan.lan_max_reserved_bytes_per_user,
+        },
+        attachment_jobs,
+    )?;
     let cleanup = server.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(3600));

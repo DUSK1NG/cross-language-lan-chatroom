@@ -31,6 +31,9 @@ impl Hub {
             return;
         };
         self.codes.remove(&peer.identity.code);
+        // The author may still hold unfinished attachment reservations; flag them so the worker
+        // reclaims the disk and the room quota instead of letting them sit until the 24h expiry.
+        self.request_attachment_release(&peer.identity.code.clone());
         if immediate {
             let _ = peer.close.send(());
         }
