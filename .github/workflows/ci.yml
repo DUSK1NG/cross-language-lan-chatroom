@@ -40,6 +40,8 @@ jobs:
         run: |
           node ../scripts/check-version.mjs
           node --test ../scripts/check-version.test.mjs
+      - name: Check release workflow configuration
+        run: node --test ../scripts/tests/release-workflow.test.mjs
       - name: Install, test, and build
         run: |
           pnpm install --frozen-lockfile
