@@ -89,6 +89,9 @@ jobs:
             "LANCHAT_UPDATER_ENDPOINT=https://github.com/DUSK1NG/cross-language-lan-chatroom/releases/download/$env:RELEASE_TAG/latest-$env:EDITION-rc.json" >> $env:GITHUB_ENV
           }
       - run: pnpm --dir frontend install --frozen-lockfile
+      # sign.mjs runs the pinned Tauri CLI from tools/release-signing/node_modules; without this
+      # install the signing step fails only after the whole desktop build has succeeded.
+      - run: pnpm --dir tools/release-signing install --frozen-lockfile
       - run: ./scripts/package-unified-release.ps1 -Edition $env:EDITION
       - name: Check LAN TLS
         if: matrix.edition == 'lan'

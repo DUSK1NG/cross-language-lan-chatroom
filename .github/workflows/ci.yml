@@ -103,6 +103,10 @@ jobs:
           workspaces: android/transport-rust -> ../app/build/rust-target
       - name: Unit tests and debug build under strict dependency verification
         run: ./android/gradlew -p android --no-daemon --dependency-verification strict :app:testDebugUnitTest :app:assembleDebug
+      # Debug-only validation misses releaseRuntimeClasspath drift (a real gap caught during the
+      # 1.4.1 rehearsal). Resolve the release graph against the committed lockfile too.
+      - name: Verify the release dependency lock resolves
+        run: ./android/gradlew -p android --no-daemon --dependency-verification strict :app:dependencies --configuration releaseRuntimeClasspath
 
   supply-chain:
     name: Supply chain

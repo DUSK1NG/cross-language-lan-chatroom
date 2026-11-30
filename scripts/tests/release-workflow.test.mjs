@@ -89,6 +89,15 @@ describe('release workflow edition isolation', () => {
     assert.ok(!draft.includes('SIGNING_KEY'), 'the publishing job must not hold a signing key');
   });
 
+  it('installs the pinned signer before signing desktop assets', () => {
+    const desktop = job('desktop');
+    const installIndex = desktop.indexOf('pnpm --dir tools/release-signing install --frozen-lockfile');
+    const signIndex = desktop.indexOf('node tools/release-signing/sign.mjs');
+    assert.notEqual(installIndex, -1, 'the desktop job must install tools/release-signing');
+    assert.notEqual(signIndex, -1, 'the desktop job must sign with tools/release-signing');
+    assert.ok(installIndex < signIndex, 'the signer must be installed before it is invoked');
+  });
+
   it('gives the android job its own Environment', () => {
     assert.match(job('android'), /environment: release-android/);
   });
