@@ -12,7 +12,7 @@ import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { buildSums, parseSums, verifyReleaseAssets } from '../verify-release-assets.mjs';
+import { buildSums, parseSums, pickManifestName, verifyReleaseAssets } from '../verify-release-assets.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const tauriCli = join(root, 'tools', 'release-signing', 'node_modules', '@tauri-apps', 'cli', 'tauri.js');
@@ -184,5 +184,23 @@ describe('sums helpers', () => {
     const digest = 'a'.repeat(64);
     assert.throws(() => parseSums(`${digest}  x\n${digest}  x\n`), /重复条目/);
     assert.throws(() => parseSums(''), /为空/);
+  });
+});
+
+describe('manifest naming', () => {
+  it('accepts the RC manifest a rehearsal tag produces', () => {
+    assert.equal(pickManifestName(new Set(['latest-lan-rc.json']), 'lan'), 'latest-lan-rc.json');
+    assert.equal(
+      pickManifestName(new Set(['latest-online-rc.json']), 'online'),
+      'latest-online-rc.json'
+    );
+  });
+
+  it('accepts the bare manifest a final tag produces', () => {
+    assert.equal(pickManifestName(new Set(['latest-lan.json']), 'lan'), 'latest-lan.json');
+  });
+
+  it('fails when neither name is present', () => {
+    assert.throws(() => pickManifestName(new Set(['other.json']), 'lan'), /缺少/);
   });
 });

@@ -45,8 +45,15 @@ export function sumsLine(directory, name) {
   return `${digest}  ${name}`;
 }
 
-export function buildSums(directory, names) {
-  // 必须与 `sha256sum` 的默认排序（C 字节序）一致：`localeCompare` 会把
+/** The updater manifest name differs for RC tags; final releases keep the bare name. */
+export function pickManifestName(present, edition) {
+  const candidates = [`latest-${edition}-rc.json`, `latest-${edition}.json`];
+  const found = candidates.find((name) => present.has(name));
+  if (!found) throw new Error(`缺少 ${candidates.join(' 或 ')}`);
+  return found;
+}
+
+export function buildSums(directory, names) {  // 必须与 `sha256sum` 的默认排序（C 字节序）一致：`localeCompare` 会把
   // `lan-chat-backup` 排在 `LANChat-...` 前面，导致逐字节比对永远失败。
   return [...names]
     .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
@@ -130,8 +137,9 @@ export function verifyReleaseAssets({ releaseDir, edition, verifier, publicKey, 
   });
 
   // The updater manifest is what clients read; its version, URL and size must match the assets.
-  const manifestName = `latest-${edition}.json`;
-  if (!present.has(manifestName)) throw new Error(`缺少 ${manifestName}`);
+  // RC tags publish `latest-<edition>-rc.json` (see make-updater-manifest.mjs), so accept both
+  // names here instead of assuming the final-release name.
+  const manifestName = pickManifestName(present, edition);
   const manifest = JSON.parse(readFileSync(join(releaseDir, manifestName), 'utf8'));
   if (manifest.version !== version) {
     throw new Error(`manifest 版本 ${manifest.version} 与期望 ${version} 不一致`);

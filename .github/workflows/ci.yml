@@ -46,6 +46,8 @@ jobs:
         # sign.mjs runs outside pnpm's install root, so its unit tests need no dependencies.
         # Keeping this in CI is what would have caught the private-key flag conflict earlier.
         run: node --test ../tools/release-signing/test/sign.test.mjs
+      - name: Test the release asset verifier helpers
+        run: node --test ../scripts/tests/release-assets.test.mjs
       - name: Install, test, and build
         run: |
           pnpm install --frozen-lockfile
