@@ -242,7 +242,8 @@ jobs:
           cd release
           # RC tags publish `latest-<edition>-rc.json`; only final tags use the bare names. Keep this
           # derivation in step with `scripts/make-updater-manifest.mjs`.
-          $manifestSuffix = if ($env:RELEASE_TAG -match '-rc\.') { '-rc' } else { '' }
+          suffix=''
+          if [[ "$RELEASE_TAG" == *-rc.* ]]; then suffix='-rc'; fi
           # 固定顺序且必须与 `scripts/verify-release-assets.mjs` 的 `buildSums` 一致
           # （C 字节序）。`sha256sum` 按参数顺序输出，不做排序。
           LC_ALL=C printf '%s\n' \
@@ -255,8 +256,8 @@ jobs:
             LANChat-Setup-x64.exe.sig \
             lan-chat-backup-linux-x86_64 \
             lan-chat-server-linux-x86_64 \
-            "latest-lan$manifestSuffix.json" \
-            "latest-online$manifestSuffix.json" \
+            "latest-lan${suffix}.json" \
+            "latest-online${suffix}.json" \
             | tr '\n' '\0' | xargs -0 sha256sum > SHA256SUMS
           cat SHA256SUMS
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

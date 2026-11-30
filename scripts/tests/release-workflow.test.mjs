@@ -136,9 +136,9 @@ describe('release workflow edition isolation', () => {
     // A rehearsal tag publishes latest-<edition>-rc.json; a checksums step that hard-codes the
     // final names fails only after every build has succeeded.
     const checksums = job('checksums');
-    assert.match(checksums, /-rc/, 'checksums must derive the RC manifest suffix from the tag');
-    assert.match(checksums, /latest-lan\$manifestSuffix\.json/);
-    assert.match(checksums, /latest-online\$manifestSuffix\.json/);
+    assert.match(checksums, /suffix='-rc'/, 'checksums must derive the RC manifest suffix from the tag');
+    assert.match(checksums, /latest-lan\$\{suffix\}\.json/);
+    assert.match(checksums, /latest-online\$\{suffix\}\.json/);
   });
 
   it('signs the checksum manifest in one job per edition', () => {
