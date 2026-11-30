@@ -2,7 +2,6 @@
 .cache/
 .pnpm-store/
 .tools/
-.superpowers/brainstorm/
 chat-bridge-test-*.txt
 *.db
 *.db-*
