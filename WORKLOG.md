@@ -60,6 +60,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 
 ## 日志
 
+## 2026-11-30 15:20 · 清理 release 环境旧 secret，打正式 v1.4.1
+
+- **执行者**：Sonnet 5.5（OpenCode）。
+- **做了什么**：经用户确认后，删除 `release` 环境中已迁出的 7 个旧 secret（`LANCHAT_ONLINE_UPDATER_PRIVATE_KEY` 及其密码、5 个 `LANCHAT_ANDROID_*`）。现在四个环境与演练验证过的分工完全一致：`release` 只有 LAN 更新密钥两个 secret，`release-online` 两个，`release-android` 六个，`release-publish` 空。随后打正式 `v1.4.1` tag（`4d615de`），run 46371856061 已启动，四个门禁自动批准。
+- **验证**：逐个 secret 删除后用 API 复查四个环境剩余名称（见上）；tag 已出现在远端。
+- **下一步**：等正式发版九个作业跑完，核对公开 release 的资产与 `latest-lan.json` / `latest-online.json`，然后更新 `docs/release-acceptance.md` 勾选项。
+- **阻塞/待拍板**：无。
+
 ## 2026-11-30 15:05 · 发布演练通过：九个作业全绿，draft 首次走通
 
 - **执行者**：Sonnet 5.5（OpenCode）。
