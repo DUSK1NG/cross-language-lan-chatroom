@@ -166,7 +166,7 @@ cargo build --locked --release -p lan-chat-server
 - `--preauth-fail-limit`（8）、`--preauth-fail-window-secs`（60）、`--preauth-ban-secs`（120）：某个来源在 60 秒内连续失败 8 次，就暂时封禁 120 秒。
 - 文件读写用 4 个并发的有界 IO 池，哈希、`fsync` 和分块复制都在状态锁之外执行；池忙时请求排队，不会卡住其他命令。
 - `--vacuum`：单独运行一次“磁盘整理”，把已删除消息占用的空间还给磁盘（运行时不会启动服务，需要同时指定 `--mode online` 和 `--db`，并预留和数据库文件差不多大的空闲空间）。
-- 其他参数（`--max-preauth`、`--max-preauth-per-ip`、`--max-auth-concurrency`、`--account-fail-threshold` 等）见 [计划文档](docs/plans/2026-11-27-p0-hardening-plan.md) 第 6 节。
+- 其他参数（`--max-preauth`、`--max-preauth-per-ip`、`--max-auth-concurrency`、`--account-fail-threshold` 等）见 `lan-chat-server --help`。
 
 另外几点：
 
@@ -181,7 +181,7 @@ cargo build --locked --release -p lan-chat-server
 
 ## 项目现状
 
-- 最新正式版是 `v1.4.0`。`master` 分支现在是 1.4.1 的开发版本，已经加入一批安全加固（防占满局域网聊天室、修复踢人和设备绑定的问题、给在线服务器加上存储上限、文件读写不再卡住其他人），还没有正式发布。设计和计划见 [docs/superpowers/](docs/superpowers/)。
+- 最新正式版是 `v1.4.0`。`master` 分支现在是 1.4.1 的开发版本，已经加入一批安全加固（防占满局域网聊天室、修复踢人和设备绑定的问题、给在线服务器加上存储上限、文件读写不再卡住其他人），还没有正式发布。设计和计划见 [docs/superpowers/specs/](docs/superpowers/specs/)。
 - 分支做法：只保留 `master`；要发新版本时临时开分支，合并后就删除。推送 `v` 开头的标签会触发 [自动发布流程](.github/workflows/release.yml)。
 - 自动检查（CI）会跑 Rust 测试与代码检查、界面检查与测试、Windows 桌面构建、Android 构建和源码启动器；`master` 上的检查必须保持全绿。
 - 依赖版本锁在 `Cargo.lock` 和 `frontend/pnpm-lock.yaml` 里，升级请单独提交，并跑完整测试。

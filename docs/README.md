@@ -41,11 +41,12 @@
 
 ## 计划与执行 Prompt
 
-- [v1.4 升级与加固合并计划（执行依据）](plans/2026-11-23-v1.4-plus-hardening-plan.md)
-- [服务端加固技术明细 v2](plans/2026-11-23-server-hardening-plan.md)
-- [v1.4 升级计划（已被合并计划取代）](plans/2026-11-22-v1.4-upgrade-plan.md)
-- [P0 加固计划（未投递私信 / 预认证槽位 / 登录限流，2026-11-27）](plans/2026-11-27-p0-hardening-plan.md)
-- [v1.4 阶段执行 Prompt](prompts/v1.4/README.md)
+- [v1.4.1 安全整改设计](superpowers/specs/2026-11-28-lan-chat-security-remediation-design.md)
+- [v1.4.1 集成分支与发布方案](superpowers/plans/2026-11-28-v1.4.1-integration-release.md)
+- [服务端 P0 安全整改](superpowers/plans/2026-11-28-server-p0-security.md)
+- [配额与客户端兼容](superpowers/plans/2026-11-28-quota-client-compatibility.md)
+- [发布链供应链加固](superpowers/plans/2026-11-28-release-supply-chain.md)
+- [运维与数据恢复](superpowers/plans/2026-11-28-operations-data-recovery.md)
 
 ## 已知问题
 

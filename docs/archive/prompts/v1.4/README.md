@@ -1,6 +1,10 @@
 # v1.4 最终执行版
 
-本目录是 v1.4 的执行入口。阶段依赖、实施要求和验收以这里为准。[合并计划](../../plans/2026-11-23-v1.4-plus-hardening-plan.md)提供范围和排期背景，[服务端加固计划 v2](../../plans/2026-11-23-server-hardening-plan.md)提供技术背景。交接时把本索引与当期阶段文件一起交给执行者。
+> **已归档（2026-11-30）**：v1.4.0 已发布（tag `v1.4.0`），本目录的阶段计划全部执行完毕，仅作历史记录。现行文档见 [docs/README.md](../../../README.md)。
+>
+> 原文引用的 `docs/plans/2026-11-23-v1.4-plus-hardening-plan.md` 与 `docs/plans/2026-11-23-server-hardening-plan.md` 已于 2026-11-30 删除（内容已被 1.4.1 的安全整改设计取代，见 [2026-11-28-lan-chat-security-remediation-design.md](../../../superpowers/specs/2026-11-28-lan-chat-security-remediation-design.md)）。需要回溯原文请用 `git log --diff-filter=D -- docs/plans/`。
+
+本目录是 v1.4 的执行入口。阶段依赖、实施要求和验收以这里为准。合并计划 `docs/plans/2026-11-23-v1.4-plus-hardening-plan.md` 提供范围和排期背景，服务端加固计划 v2 `docs/plans/2026-11-23-server-hardening-plan.md` 提供技术背景。交接时把本索引与当期阶段文件一起交给执行者。
 
 ## 阶段与依赖
 

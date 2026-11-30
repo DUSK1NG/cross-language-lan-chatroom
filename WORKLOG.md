@@ -1,7 +1,7 @@
 # LAN Chat 工作日志
 
 > 作用：让任何 agent 或人随时接手。**开工先读「接手摘要」，收工在你的会话结束前把新条目加到「日志」最上面。**
-> 配套材料：[交接说明](docs/CODEX_HANDOFF.md)（操作手册）· [架构说明](docs/architecture.md) · [v1.4 升级与加固合并计划](docs/plans/2026-11-23-v1.4-plus-hardening-plan.md) · [服务端加固计划 v2](docs/plans/2026-11-23-server-hardening-plan.md)
+> 配套材料：[交接说明](docs/CODEX_HANDOFF.md)（操作手册）· [架构说明](docs/architecture.md) · [v1.4.1 安全整改设计](docs/superpowers/specs/2026-11-28-lan-chat-security-remediation-design.md)
 
 ## 记录规则
 
@@ -23,7 +23,7 @@
 - **项目**：Windows 聊天程序。局域网版 = 房主本机开房（TLS/TCP 8888 + UDP 38888 发现 + SQLite）；在线版 = 独立 Rust 服务器（账号、私信、离线消息、Android APK、FCM 推送）。桌面 = Tauri 2 + WebView2 + React；服务端、协议、桌面核心、Android JNI 传输均为 Rust。
 - **版本**：源码版本 `1.4.1`（Cargo workspace / 前端 / Android 0.4.1）；最新发布 `v1.4.0`（2026-11-26），1.4.1 的群解散、撤回灰字提示已完成验收，尚未发版。
 - **Git**：`master` 基础上当前工作区含 P0 加固代码、测试与文档改动（见最新日志条目）。
-- **待办**：[P0 加固计划](docs/plans/2026-11-27-p0-hardening-plan.md) 中的 P0-1/P0-2/P0-3 及顺手低风险修复已完成编码与服务端/工作区 Rust 回归验证；线上仍需在维护窗口完成多 `/64` 真实网络测试、压测、生产库升级前备份/回滚演练，以及推进 P1 项（群附件与全局磁盘/图片配额、FCM 推送队列与永久错误清理、在线 IO 出锁与 WAL）。
+- **待办**：`docs/plans/2026-11-27-p0-hardening-plan.md` 中的 P0-1/P0-2/P0-3 及顺手低风险修复已完成编码与服务端/工作区 Rust 回归验证；线上仍需在维护窗口完成多 `/64` 真实网络测试、压测、生产库升级前备份/回滚演练，以及推进 P1 项（群附件与全局磁盘/图片配额、FCM 推送队列与永久错误清理、在线 IO 出锁与 WAL）。
 - **当前构建与测试状态**：在 `TEMP`/`TMP` 指向工作区可写目录时，`cargo clippy --workspace --exclude lan-chat-desktop --all-targets --locked -- -D warnings` 与 `cargo test --workspace --exclude lan-chat-desktop --locked` 全绿（`lan-chat-protocol` 5 项、`lan-chat-server` 16 项单测 + `heartbeat` + `lan_desktop` + `online_hardening` 2 项均通过），`cargo build -p lan-chat-server --locked --release` 通过。全量包含 `lan-chat-desktop` 在本机无头沙箱因 `build_script_build` 退出码 `0xc0000142` (`STATUS_DLL_INIT_FAILED`) 未跑。
 
 ## 关键约束（改代码前必读）
@@ -280,7 +280,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
   2. **索引自愈**：`ensure_cleanup_index` 按 `sqlite_master` 探测并补建 `idx_chat_messages_delivered_created`（大库只告警不建）；清理 SQL 去掉 `INDEXED BY` 硬绑定，索引缺失时退化为全表扫。
   3. **认证**：`--preauth-fail-limit/--preauth-fail-window-secs/--preauth-ban-secs` 对 TLS/登录帧失败按来源封禁；账号冷却改为“先验密码后判”（正确密码在冷却期仍可登录，消除定向锁定）；成功登录退还来源窗口计数；`Mutex` 中毒全部 `PoisonError::into_inner` 兜底。
   4. **局域网 P0-4**：`Message.device_secret` + `accounts.device_secret_hash`，首次批准登录时绑定、之后校验；房主踢出即 `reset_lan_device`；未绑定设备的旧客户端可登录但不投递离线私信。桌面客户端生成并持久化 `device-secret`，Android 仅在线登录无需改。
-  5. 更新 [README.md](README.md) 安全模型与部署参数、[docs/plans/2026-11-27-p0-hardening-plan.md](docs/plans/2026-11-27-p0-hardening-plan.md) 新增第 7 节，并改写受影响的 `online::auth` 单测。
+  5. 更新 [README.md](README.md) 安全模型与部署参数、`docs/plans/2026-11-27-p0-hardening-plan.md` 新增第 7 节，并改写受影响的 `online::auth` 单测。
 - **验证**：`cargo check --workspace --tests --locked` 通过；`cargo fmt --all` 无改动；`online::auth::tests` 5/5 通过；`cargo test --workspace --locked` 中 11 个依赖临时 SQLite 库的用例在本机报 `拒绝访问 (os error 5)`（沙箱/杀软限制，python/touch 对照可写），须以 CI 结果为准。
 - **下一步**：提交后跑全量 CI（重点 ubuntu 上的 server 测试），再安排生产库升级与备份演练；P1 仍包括出锁重构、更新器防回滚、附件按用户份额。
 - **阻塞**：本机无法验证任何建库用例；`git push` 到 github.com:443 需要 `git -c http.proxy=http://127.0.0.1:7890 -c https.proxy=http://127.0.0.1:7890 push`。
@@ -288,7 +288,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 
 - **执行者**：Antigravity
 - **做了什么**：
-  1. 审查并修订 [docs/plans/2026-11-27-p0-hardening-plan.md](docs/plans/2026-11-27-p0-hardening-plan.md)，完成可持续运营视角全仓漏洞审查，确认 §6 决策后落地三项 P0 加固与四项高收益低风险修复：
+  1. 审查并修订 `docs/plans/2026-11-27-p0-hardening-plan.md`，完成可持续运营视角全仓漏洞审查，确认 §6 决策后落地三项 P0 加固与四项高收益低风险修复：
   2. **P0-1（未确认私信配额与 TTL 清理）**：[server-rust/src/online/files.rs](server-rust/src/online/files.rs) 将在线库 `user_version` 由 `5` 升至 `6` 并创建部分索引 `idx_chat_messages_pending_target` 与 `idx_chat_messages_pending_created`（仅作用于在线模式）；[server-rust/src/online.rs](server-rust/src/online.rs)、[server-rust/src/online/transfer.rs](server-rust/src/online/transfer.rs)、[server-rust/src/online/social.rs](server-rust/src/online/social.rs) 与 [server-rust/src/store.rs](server-rust/src/store.rs) 统一在 `IMMEDIATE` 事务内先判幂等再查配额（默认每目标 200 条、TTL 14 天，`0` 可关闭），覆盖 `private_chat`、`dm_image_chunk`（`index == 0` 提前拦截与失败/重复落盘即时删除）、`dm_file_init`、`dm_file_commit`（被拒立即清理数据库暂存与 `.partial` 文件）；`prune_conversation` 将 `recalled=1` 纳入万条裁剪；`cleanup_maintenance` 在独立 SQLite 连接按 100/200 条分批清理超期消息（含 `recalled=1`、混合精度与异常时间戳保护）和无效附件行，仅短时持锁采集在传图片快照后带 120 秒修改宽限期清理 `.files/` 孤儿文件。
   3. **P0-2 / P0-3 与顺手加固**：新增 [server-rust/src/online/auth.rs](server-rust/src/online/auth.rs) 并在 [server-rust/src/main.rs](server-rust/src/main.rs)、[server-rust/src/lan/mod.rs](server-rust/src/lan/mod.rs)、[server-rust/src/store.rs](server-rust/src/store.rs) 集成：`accept_client` 对 `EMFILE`/`ENFILE`/连接重置等瞬时错误容错重试而不退出进程（在线与局域网模式共用）；预认证（默认全局 128、每来源 8）与已认证会话槽位（`--max-clients` 64）分离并使用 RAII guard；TLS（5s）与登录帧（8s）超时拆分（保留 `LOGIN_TIMEOUT` 供 `lan/connection.rs` 复用）；读到合法帧且会话满额时先快速返回 `login_error`；`bcrypt` 并发上限 4 + 3s 有界队列；独立轻量限流器将来源登录（20/60s）、来源注册（5/300s）与账号失败（5 次起 30s 指数退避至 900s 非阻塞冷却，区分 `InvalidCredentials` 与服务错误并防并发 `epoch` 覆盖）分表限容，按 IPv6 `/64` 与 IPv4-mapped 归一化；限流/繁忙提示均不复用 `用户名或密码不正确` 保护 Android 凭据；`Online::register` 增加单账号并发会话上限（默认 8）；注册先查重再算 bcrypt；登录未知用户执行一次 `dummy_bcrypt_hash` 消除计时差异。
   4. 新增单测与真实 TLS 端到端测试：[server-rust/tests/online_hardening.rs](server-rust/tests/online_hardening.rs)、`online::auth::tests`、`online::transfer::tests`、`store::tests::online_auth_hardening_and_prune_treat_recalled_sent_cleanly`。
@@ -303,7 +303,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 ## 2026-11-27 13:25 · 整理 P0 加固方案为文档
 
 - **执行者**：lead（DeepSeek Harness）
-- **做了什么**：新增 [docs/plans/2026-11-27-p0-hardening-plan.md](docs/plans/2026-11-27-p0-hardening-plan.md)（379 行）——把审计出的三条 P0（未投递私信无限驻留、预认证槽位耗尽、登录限流单维度）整理成可执行方案：每项给出 A/B/C/D 方案对比、推荐组合、SQL 与代码骨架、验收测试、PR 拆分、观测指标、仍需 P1 配合的事项与 6 个待拍板问题。同时在 [docs/README.md](docs/README.md) 的计划索引里加入该文档。
+- **做了什么**：新增 `docs/plans/2026-11-27-p0-hardening-plan.md`（379 行）——把审计出的三条 P0（未投递私信无限驻留、预认证槽位耗尽、登录限流单维度）整理成可执行方案：每项给出 A/B/C/D 方案对比、推荐组合、SQL 与代码骨架、验收测试、PR 拆分、观测指标、仍需 P1 配合的事项与 6 个待拍板问题。同时在 [docs/README.md](docs/README.md) 的计划索引里加入该文档。
 - **验证**：纯文档改动，未跑构建；测试状态沿用 12:40 接手摘要（`cargo test --workspace --locked` 除 Windows `lan_desktop` TLS 用例外全绿；前端 196 用例全绿）。CI 随本次推送验证。
 - **下一步**：等用户拍板计划 §8 的 6 个决策，然后按 §6.1 的三笔 PR 实施；建议先落 P0-1（唯一会真把磁盘写满的一条）。
 - **阻塞**：TTL 默认值、每目标上限、"私信是否需先加好友"需产品或用户确认。
@@ -651,7 +651,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 
 ### 2026-11-23 18:20 — 修订加固计划并合并 v1.4 计划
 - 执行者：lead（DSH agent）
-- 做了什么：把 [服务端加固计划](docs/plans/2026-11-23-server-hardening-plan.md) 修订为 v2（修正编译/Git/环境事实；补 FTS 自愈与 MATCH 回退、C2 WAL/测试钩子/权限对照/rename、门禁分级）；新建 [v1.4 升级与加固合并计划](docs/plans/2026-11-23-v1.4-plus-hardening-plan.md)（8 周主路径 + 6 周保底、S0→H1–H4→S1–S5、统一决策编号）；两份原计划加状态说明；docs/README.md 索引已更新。
+- 做了什么：把 `docs/plans/2026-11-23-server-hardening-plan.md` 修订为 v2（修正编译/Git/环境事实；补 FTS 自愈与 MATCH 回退、C2 WAL/测试钩子/权限对照/rename、门禁分级）；新建 `docs/plans/2026-11-23-v1.4-plus-hardening-plan.md`（8 周主路径 + 6 周保底、S0→H1–H4→S1–S5、统一决策编号）；两份原计划加状态说明；docs/README.md 索引已更新。
 - 验证：文档级改动，未跑测试。引用基线事实均来自 2026-11-23 实测：D8050 环境变量绕过可编译；lan_desktop e2e 失败于附件步骤；git 分支 feat/01-stability-downloads，HEAD 78552a7，306 项未提交。
 - 下一步：等用户拍板 G0 后执行 S0。
 - 阻塞/拍板：G0（基线提交、Claude-BugHunter 去留）、H1/H4/H5、P1–P7。
