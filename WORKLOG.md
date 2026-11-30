@@ -60,6 +60,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 
 ## 日志
 
+## 2026-11-30 11:34 · 演练第五轮：校验和清单没有跟随 rc 命名
+
+- **执行者**：Sonnet 5.5（OpenCode）。
+- **做了什么**：第四轮已经三平台构建全过（LAN、在线、Android 都 success），卡在 `checksums`。原因是 `make-updater-manifest.mjs` 对 rc tag 会写出 `latest-lan-rc.json` / `latest-online-rc.json`，而 `checksums` 步骤仍写死 `latest-lan.json` / `latest-online.json`，`sha256sum` 报 `No such file or directory`。已让 `checksums` 按 `RELEASE_TAG` 是否含 `-rc.` 推导后缀，与生成脚本保持一致，并加静态断言。
+- **验证**：`release-workflow.test.mjs` 19/19；YAML 解析通过；`5ecab37` 的 CI 6/6 全绿；第五轮演练 run 46353704242 已带新 tag 启动。
+- **下一步**：若走到 `draft`，核对草稿里的 11 个资产、两份 `SHA256SUMS.<edition>.sig` 和 rc 清单名，再清 tag/草稿。
+- **阻塞/待拍板**：无新增。
+
 ## 2026-11-30 11:18 · 演练第四轮：LAN 首次启动需要更长预算
 
 - **执行者**：Sonnet 5.5（OpenCode）。
