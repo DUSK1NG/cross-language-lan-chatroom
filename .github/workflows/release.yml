@@ -233,7 +233,7 @@ jobs:
     runs-on: ubuntu-latest
     # No secrets here: this job only hashes what the signing jobs produced.
     steps:
-      # Checkout provides scripts/write-checksums.mjs; the job itself only hashes artifacts.
+      # Checkout provides the hashing script; the job itself only hashes artifacts.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: refs/tags/${{ env.RELEASE_TAG }}
