@@ -60,6 +60,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 
 ## 日志
 
+## 2026-11-30 11:18 · 演练第四轮：LAN 首次启动需要更长预算
+
+- **执行者**：Sonnet 5.5（OpenCode）。
+- **做了什么**：第三轮里在线版签名首次成功（证明 `signerEnv` 修复有效），LAN 版却在 WebView2 冒烟处超时。原因是 LAN 版首次启动还要生成并落盘 TLS 证书（`server-rust/src/lan/host.rs` 的 `ensure_certificate`），比在线版慢。`scripts/test-member-package.ps1` 改为按版本给预算：LAN 60 秒、在线 30 秒，断言逻辑不变。
+- **验证**：PowerShell 语法解析通过；`6c43023` 的 CI 6/6 全绿（LAN 与在线冒烟都在 CI 覆盖范围内）；第四轮演练 run 46349306535 已启动。
+- **下一步**：第四轮若走到 `draft`，核对草稿资产、两份 `SHA256SUMS` 签名与 updater 清单，然后清 tag 和草稿。
+- **阻塞/待拍板**：无新增。
+
 ## 2026-11-30 11:05 · 演练第三轮：签名器参数冲突，并把签名器测试纳入 CI
 
 - **执行者**：Sonnet 5.5（OpenCode）。
