@@ -334,6 +334,10 @@ jobs:
       contents: write
     env:
       RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+      # The verifier reads these two variables; without them the draft job fails after every
+      # build and signature has already succeeded.
+      LANCHAT_UPDATER_PUBLIC_KEY: ${{ vars.LANCHAT_UPDATER_PUBLIC_KEY }}
+      LANCHAT_ONLINE_UPDATER_PUBLIC_KEY: ${{ vars.LANCHAT_ONLINE_UPDATER_PUBLIC_KEY }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

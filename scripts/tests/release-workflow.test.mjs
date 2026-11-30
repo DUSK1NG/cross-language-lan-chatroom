@@ -146,6 +146,14 @@ describe('release workflow edition isolation', () => {
     assert.ok(verify < create, 'verification must run before the release is created');
   });
 
+  it('passes both public keys to the draft job so it can verify assets', () => {
+    const draft = job('draft');
+    assert.match(draft, /vars\.LANCHAT_UPDATER_PUBLIC_KEY/);
+    assert.match(draft, /vars\.LANCHAT_ONLINE_UPDATER_PUBLIC_KEY/);
+    assert.match(draft, /LANCHAT_UPDATE_PUBLIC_KEY = \$env:LANCHAT_UPDATER_PUBLIC_KEY/);
+    assert.match(draft, /LANCHAT_UPDATE_PUBLIC_KEY = \$env:LANCHAT_ONLINE_UPDATER_PUBLIC_KEY/);
+  });
+
   it('pins the Android certificate instead of trusting the APK signature alone', () => {
     const android = job('android');
     assert.match(android, /LANCHAT_ANDROID_CERT_SHA256/);
