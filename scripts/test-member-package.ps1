@@ -48,9 +48,11 @@ if ($Smoke) {
         }
         $launch = Start-Process -FilePath (Join-Path $runtime 'LANChat.exe') -WorkingDirectory $runtime -WindowStyle Hidden -RedirectStandardError $stderr -PassThru
         [void]$launch.Handle
-        # 30s, not 12s: a cold Windows runner can take a while before WebView2 has a window.
-        # The assertion is unchanged, so a genuine startup hang still fails.
-        $deadline = [DateTime]::UtcNow.AddSeconds(30)
+        # A cold Windows runner can take a while before WebView2 has a window. The LAN edition also
+        # generates its TLS certificate on first start, so it gets a longer budget. The assertion is
+        # unchanged, so a genuine startup hang still fails.
+        $startupSeconds = if ($Edition -eq 'lan') { 60 } else { 30 }
+        $deadline = [DateTime]::UtcNow.AddSeconds($startupSeconds)
         do {
             $launch.Refresh()
             if ($launch.HasExited) { throw "Desktop startup exited with code $($launch.ExitCode). $(Get-Content -LiteralPath $stderr -Raw)" }
