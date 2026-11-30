@@ -60,6 +60,23 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 
 ## 日志
 
+## 2026-11-30 09:57 · 修复发布环境与签名接线，升级 curve25519-dalek
+
+- **执行者**：Sonnet 5.5（OpenCode）。
+- **做了什么**：
+  1. 修复发布工作流的签名接线。`release.yml` 原先引用不存在的 `UPDATER_PRIVATE_KEY_PATH` secret，也从未把密钥内容写成文件；`tools/release-signing/sign.mjs` 需要文件路径，所以首次打 tag 会在签名步骤失败。现在 desktop 与两个 `sign-sums-*` 作业都把环境里的密钥值写入 `$RUNNER_TEMP/updater-signing.key`，签完删除；LAN 版沿用原 `release` 环境与 `LANCHAT_UPDATER_PRIVATE_KEY` 原名（GitHub 不允许读回或复制 secret），在线版使用新建的 `release-online` 环境；`release-android`、`release-publish` 分别承载 Android 密钥与发布权限。
+  2. 在 GitHub 创建 `release-online`、`release-android`、`release-publish` 三个 Environment（审批人 DUSK1NG），写入在线版更新私钥/口令、Android keystore/alias/口令、`google-services.json` 和证书 SHA-256；`release-publish` 不放任何密钥。`release` 环境暂保留旧 secret，待发布演练后只留 LAN 两项。
+  3. 升级 `curve25519-dalek 5.0.0 → 5.1.0`，修复 RUSTSEC-2026-0620（AVX-512 标量乘法算术错误）。该 crate 经 `mls-rs-crypto-rustcrypto → ed25519-dalek / x25519-dalek` 引入，只存在于根 `Cargo.lock`；Android transport lockfile 无此依赖。`Cargo.lock` 仅两行变化。
+  4. CI 的 frontend 作业增加 `node --test ../scripts/tests/release-workflow.test.mjs`，让发布工作流静态检查进入门禁。
+- **验证**：
+  - `node --test scripts/tests/release-workflow.test.mjs`：16/16；YAML 解析通过，desktop 矩阵解析为 `lan→release`、`online→release-online`。
+  - `cargo check -p lan-chat-client-core --locked` 通过；`cargo test -p lan-chat-client-core --locked` 8/8。
+  - `cargo audit --file Cargo.lock` 退出码 0（7 条允许的 unmaintained/unsound 警告）；`cargo audit --file android/transport-rust/Cargo.lock` 退出码 0。
+  - `node --test scripts/tests/release-assets.test.mjs scripts/tests/create-release.test.mjs scripts/tests/dependency-gates.test.mjs`：22/22。
+  - `55c1f0b` 的 CI 6/6 通过（Rust server、frontend、desktop、Android、source launcher、supply chain）；`db10574` 当时因新披露的 curve25519 漏洞在 Supply chain 失败，已由 `55c1f0b` 修复。签名本身尚未实际执行。
+- **下一步**：用 `v1.4.1-rc.1` 做一次发布演练（会创建草稿，不发布），确认三个环境的密钥都能签出资产；通过后删除 `release` 环境里已迁出的 7 个 secret，再打 `v1.4.1`。
+- **阻塞/待拍板**：发布演练与 secret 清理需用户确认；UI/UX 改动仍在主工作区未提交。
+
 ## 2026-11-30 00:20 · 生产迁移前备份并校验，清理旧构建产物
 
 - **执行者**：Sonnet 5.5（OpenCode）。
