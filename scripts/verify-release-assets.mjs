@@ -11,6 +11,8 @@ import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { checksumNames } from './write-checksums.mjs';
+
 const EDITIONS = ['lan', 'online'];
 const DESKTOP = {
   lan: { installer: 'LANChat-Setup-x64.exe', zip: 'LANChat-Desktop-Windows-x64.zip' },

@@ -47,8 +47,11 @@ jobs:
         # Keeping this in CI is what would have caught the private-key flag conflict earlier.
         run: node --test ../tools/release-signing/test/sign.test.mjs
       - name: Test the release asset verifier helpers
-        # Also covers scripts/write-checksums.mjs, which the checksums job runs.
-        run: node --test ../scripts/tests/release-assets.test.mjs
+        # Also covers scripts/write-checksums.mjs, which the checksums job runs. The import below
+        # fails fast on a missing export or syntax error even where the Rust verifier is absent.
+        run: |
+          node -e "import('./scripts/verify-release-assets.mjs').then(m => { if (!m.verifyReleaseAssets || !m.pickManifestName) process.exit(1) })"
+          node --test scripts/tests/release-assets.test.mjs
       - name: Install, test, and build
         run: |
           pnpm install --frozen-lockfile
