@@ -60,6 +60,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 
 ## 日志
 
+## 2026-11-30 12:50 · 演练第八轮前：checksums 作业补 checkout
+
+- **执行者**：Sonnet 5.5（OpenCode）。
+- **做了什么**：第七轮在 `checksums` 报 `Cannot find module .../scripts/write-checksums.mjs`——该作业原本只下载 artifact、没有 checkout，而新脚本在仓库里。已在 `checksums` 步骤最前加 checkout（跟随 `RELEASE_TAG`），并加静态断言「checkout 必须先于脚本调用」。
+- **验证**：`release-workflow.test.mjs` 20/20；YAML 解析通过；`44fe926` 的 CI 6/6 全绿；第八轮演练 run 46361522732 已启动。
+- **下一步**：若 `draft` 成功，核对草稿 11 个资产与两份清单签名，然后清 tag/草稿、删 `release` 环境 7 个旧 secret、打 `v1.4.1`。
+- **阻塞/待拍板**：无新增。
+
 ## 2026-11-30 12:35 · 演练第七轮前：SHA256SUMS 收敛到单一来源
 
 - **执行者**：Sonnet 5.5（OpenCode）。
