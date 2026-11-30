@@ -137,7 +137,7 @@ jobs:
           node scripts/make-updater-manifest.mjs $env:RELEASE_TAG release "docs/release-notes/v$env:RELEASE_VERSION.md" $env:EDITION
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Remove-Item -LiteralPath $keyFile -Force
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: desktop-${{ matrix.edition }}
           path: |
@@ -196,7 +196,7 @@ jobs:
             "$ANDROID_HOME/build-tools/37.0.0/apksigner"
           mkdir -p release
           cp "$apk" release/LANChat-Android-arm64.apk
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android-release
           path: release/LANChat-Android-arm64.apk
@@ -220,7 +220,7 @@ jobs:
           cp target/release/lan-chat-backup release/lan-chat-backup-linux-x86_64
           chmod +x release/lan-chat-server-linux-x86_64 release/lan-chat-backup-linux-x86_64
           sha256sum release/lan-chat-server-linux-x86_64 release/lan-chat-backup-linux-x86_64
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: linux-server
           path: |
@@ -239,7 +239,7 @@ jobs:
           merge-multiple: true
       - name: Generate SHA256SUMS
         run: node scripts/write-checksums.mjs release "$RELEASE_TAG"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: checksums
           path: release/SHA256SUMS
@@ -275,7 +275,7 @@ jobs:
           trap 'rm -f "$RUNNER_TEMP/updater-signing.key"' EXIT
           node tools/release-signing/sign.mjs --file release/SHA256SUMS --version "${{ needs.validate.outputs.version }}" --edition lan
           mv release/SHA256SUMS.sig "release/SHA256SUMS.lan.sig"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sums-lan
           path: release/SHA256SUMS.lan.sig
@@ -310,7 +310,7 @@ jobs:
           trap 'rm -f "$RUNNER_TEMP/updater-signing.key"' EXIT
           node tools/release-signing/sign.mjs --file release/SHA256SUMS --version "${{ needs.validate.outputs.version }}" --edition online
           mv release/SHA256SUMS.sig "release/SHA256SUMS.online.sig"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sums-online
           path: release/SHA256SUMS.online.sig
