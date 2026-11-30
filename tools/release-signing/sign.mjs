@@ -45,6 +45,17 @@ export function signerPath() {
   return resolve(here, 'node_modules', '@tauri-apps', 'cli', 'tauri.js');
 }
 
+/** Build the child environment: drop the value-form key so only the path form reaches the CLI. */
+export function signerEnv(env, keyPath) {
+  const child = { ...env };
+  // tauri's CLI rejects `--private-key` together with `--private-key-path`. Workflows export the
+  // key value as TAURI_SIGNING_PRIVATE_KEY for the wrapper; the CLI must only see the path.
+  delete child.TAURI_SIGNING_PRIVATE_KEY;
+  child.TAURI_SIGNING_PRIVATE_KEY_PATH = keyPath;
+  child.TAURI_SIGNING_PRIVATE_KEY_PASSWORD = env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD ?? '';
+  return child;
+}
+
 export function sign({ file, version, edition }, env = process.env) {
   if (!existsSync(file)) throw new Error(`asset not found: ${file}`);
   if (statSync(file).isDirectory()) throw new Error(`asset is a directory: ${file}`);
@@ -55,11 +66,7 @@ export function sign({ file, version, edition }, env = process.env) {
 
   const signature = `${file}.sig`;
   execFileSync(process.execPath, [signerPath(), 'signer', 'sign', file, '--app-version', version], {
-    env: {
-      ...env,
-      TAURI_SIGNING_PRIVATE_KEY_PATH: keyPath,
-      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD ?? ''
-    },
+    env: signerEnv(env, keyPath),
     stdio: ['ignore', 'pipe', 'pipe']
   });
   if (!existsSync(signature)) throw new Error(`signer did not produce ${signature}`);

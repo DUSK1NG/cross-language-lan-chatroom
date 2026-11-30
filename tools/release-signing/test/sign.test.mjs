@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
-import { main, parseArgs, privateKeyEnv, sign, signerPath } from '../sign.mjs';
+import { main, parseArgs, privateKeyEnv, sign, signerEnv, signerPath } from '../sign.mjs';
 
 function tempDir() {
   return mkdtempSync(join(tmpdir(), 'release-signing-'));
@@ -51,6 +51,24 @@ describe('edition keys', () => {
   it('points at the pinned Tauri CLI', () => {
     assert.ok(signerPath().includes('@tauri-apps'));
     assert.ok(signerPath().endsWith('tauri.js'));
+  });
+});
+
+describe('signer environment', () => {
+  it('hands the CLI a path, never the key value it rejects alongside it', () => {
+    const child = signerEnv(
+      { TAURI_SIGNING_PRIVATE_KEY: 'untrusted comment: secret', TAURI_SIGNING_PRIVATE_KEY_PASSWORD: 'pw' },
+      '/tmp/key'
+    );
+    assert.equal(child.TAURI_SIGNING_PRIVATE_KEY_PATH, '/tmp/key');
+    assert.equal(child.TAURI_SIGNING_PRIVATE_KEY_PASSWORD, 'pw');
+    // tauri errors with "the argument '--private-key' cannot be used with '--private-key-path'".
+    assert.ok(!('TAURI_SIGNING_PRIVATE_KEY' in child), 'the value form must be stripped');
+  });
+
+  it('defaults the password to an empty string', () => {
+    const child = signerEnv({}, '/tmp/key');
+    assert.equal(child.TAURI_SIGNING_PRIVATE_KEY_PASSWORD, '');
   });
 });
 
