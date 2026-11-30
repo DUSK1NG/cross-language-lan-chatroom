@@ -47,6 +47,7 @@ jobs:
         # Keeping this in CI is what would have caught the private-key flag conflict earlier.
         run: node --test ../tools/release-signing/test/sign.test.mjs
       - name: Test the release asset verifier helpers
+        # Also covers scripts/write-checksums.mjs, which the checksums job runs.
         run: node --test ../scripts/tests/release-assets.test.mjs
       - name: Install, test, and build
         run: |

@@ -53,7 +53,8 @@ export function pickManifestName(present, edition) {
   return found;
 }
 
-export function buildSums(directory, names) {  // 必须与 `sha256sum` 的默认排序（C 字节序）一致：`localeCompare` 会把
+export function buildSums(directory, names) {
+  // 必须与 `sha256sum` 的默认排序（C 字节序）一致：`localeCompare` 会把
   // `lan-chat-backup` 排在 `LANChat-...` 前面，导致逐字节比对永远失败。
   return [...names]
     .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
@@ -86,9 +87,11 @@ function verifySignature({ verifier, publicKey, signature, file, version, name }
   );
 }
 
-export function verifyReleaseAssets({ releaseDir, edition, verifier, publicKey, version }) {
+export function verifyReleaseAssets({ releaseDir, edition, verifier, publicKey, version, tag }) {
   if (!existsSync(releaseDir)) throw new Error(`发布目录不存在: ${releaseDir}`);
   const present = new Set(readdirSync(releaseDir));
+  // Derive the tag when a caller (older tests) does not pass one; the manifest suffix depends on it.
+  const releaseTag = tag ?? `v${version}`;
 
   const required = [DESKTOP[edition].installer, DESKTOP[edition].zip];
   // Linux server, backup tool and Android APK ship in every edition's release.
@@ -115,10 +118,11 @@ export function verifyReleaseAssets({ releaseDir, edition, verifier, publicKey, 
     });
   }
 
-  // The sums file must describe exactly the signed assets, and nothing else.
+  // The sums file must describe exactly the checksummed assets, and nothing else. Both sides use
+  // `checksumNames`, so the workflow can never checksum a different set than the verifier expects.
   const sumsName = 'SHA256SUMS';
   if (!present.has(sumsName)) throw new Error('缺少 SHA256SUMS');
-  const expected = buildSums(releaseDir, required);
+  const expected = buildSums(releaseDir, checksumNames(releaseTag));
   const actual = readFileSync(join(releaseDir, sumsName), 'utf8');
   if (actual !== expected) {
     throw new Error('SHA256SUMS 与资产不一致（文件被改动或清单是旧的）');
@@ -167,7 +171,7 @@ export function main(argv = process.argv.slice(2), env = process.env) {
   if (!publicKey) throw new Error('LANCHAT_UPDATE_PUBLIC_KEY is not set');
   const version = env.RELEASE_VERSION;
   if (!version) throw new Error('RELEASE_VERSION is not set');
-  const result = verifyReleaseAssets({ ...options, publicKey, version });
+  const result = verifyReleaseAssets({ ...options, publicKey, version, tag: env.RELEASE_TAG });
   process.stdout.write(`验签通过：${result.assets.length} 个资产（${options.edition}）\n`);
 }
 

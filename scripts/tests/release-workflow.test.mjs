@@ -136,16 +136,15 @@ describe('release workflow edition isolation', () => {
   it('generates checksums without any signing key', () => {
     const checksums = job('checksums');
     assert.ok(!checksums.includes('UPDATER_PRIVATE_KEY'), 'the checksums job must not hold a key');
-    assert.match(checksums, /sha256sum/);
+    assert.match(checksums, /write-checksums\.mjs/);
   });
 
-  it('names the RC updater manifests the way the manifest script writes them', () => {
-    // A rehearsal tag publishes latest-<edition>-rc.json; a checksums step that hard-codes the
-    // final names fails only after every build has succeeded.
+  it('generates the checksum manifest from the shared script', () => {
+    // The checksum step and the verifier used to keep separate asset lists and disagreed, which
+    // only surfaced in the draft job after every build had succeeded.
     const checksums = job('checksums');
-    assert.match(checksums, /suffix='-rc'/, 'checksums must derive the RC manifest suffix from the tag');
-    assert.match(checksums, /latest-lan\$\{suffix\}\.json/);
-    assert.match(checksums, /latest-online\$\{suffix\}\.json/);
+    assert.match(checksums, /node scripts\/write-checksums\.mjs/);
+    assert.match(checksums, /RELEASE_TAG/);
   });
 
   it('signs the checksum manifest in one job per edition', () => {
@@ -191,11 +190,15 @@ describe('release workflow edition isolation', () => {
     assert.match(android, /test -n "\$LANCHAT_ANDROID_CERT_SHA256"/);
   });
 
-  it('builds the Linux server once as a release artifact', () => {
+  it('checksums everything the linux job and signing jobs produce', async () => {
     const linux = job('linux-server');
     assert.match(linux, /cargo build --locked --release -p lan-chat-server/);
     assert.match(linux, /lan-chat-server-linux-x86_64/);
-    assert.match(job('checksums'), /lan-chat-server-linux-x86_64/);
     assert.match(job('checksums'), /linux-server/);
+    const { checksumNames } = await import('../write-checksums.mjs');
+    const names = checksumNames('v1.4.1');
+    assert.ok(names.includes('lan-chat-server-linux-x86_64'));
+    assert.ok(names.includes('lan-chat-backup-linux-x86_64'));
+    assert.ok(names.includes('LANChat-Android-arm64.apk'));
   });
 });

@@ -238,28 +238,7 @@ jobs:
           path: release
           merge-multiple: true
       - name: Generate SHA256SUMS
-        run: |
-          cd release
-          # RC tags publish `latest-<edition>-rc.json`; only final tags use the bare names. Keep this
-          # derivation in step with `scripts/make-updater-manifest.mjs`.
-          suffix=''
-          if [[ "$RELEASE_TAG" == *-rc.* ]]; then suffix='-rc'; fi
-          # 固定顺序且必须与 `scripts/verify-release-assets.mjs` 的 `buildSums` 一致
-          # （C 字节序）。`sha256sum` 按参数顺序输出，不做排序。
-          LC_ALL=C printf '%s\n' \
-            LANChat-Android-arm64.apk \
-            LANChat-Desktop-Windows-x64.zip \
-            LANChat-Online-Setup-x64.exe \
-            LANChat-Online-Setup-x64.exe.sig \
-            LANChat-Online-Windows-x64.zip \
-            LANChat-Setup-x64.exe \
-            LANChat-Setup-x64.exe.sig \
-            lan-chat-backup-linux-x86_64 \
-            lan-chat-server-linux-x86_64 \
-            "latest-lan${suffix}.json" \
-            "latest-online${suffix}.json" \
-            | tr '\n' '\0' | xargs -0 sha256sum > SHA256SUMS
-          cat SHA256SUMS
+        run: node scripts/write-checksums.mjs release "$RELEASE_TAG"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: checksums
@@ -361,6 +340,8 @@ jobs:
       - name: Verify every asset against its edition public key
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+          RELEASE_TAG: ${{ env.RELEASE_TAG }}
         run: |
           # Fail closed: never publish an asset whose signature does not verify.
           cargo build --locked -p lan-chat-release-verify

@@ -13,6 +13,7 @@ import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { buildSums, parseSums, pickManifestName, verifyReleaseAssets } from '../verify-release-assets.mjs';
+import { checksumNames, createSums } from '../write-checksums.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const tauriCli = join(root, 'tools', 'release-signing', 'node_modules', '@tauri-apps', 'cli', 'tauri.js');
@@ -184,6 +185,38 @@ describe('sums helpers', () => {
     const digest = 'a'.repeat(64);
     assert.throws(() => parseSums(`${digest}  x\n${digest}  x\n`), /重复条目/);
     assert.throws(() => parseSums(''), /为空/);
+  });
+});
+
+describe('checksum manifest', () => {
+  it('lists the RC updater manifests for a rehearsal tag', () => {
+    const names = checksumNames('v1.4.1-rc.1');
+    assert.ok(names.includes('latest-lan-rc.json'));
+    assert.ok(names.includes('latest-online-rc.json'));
+    assert.ok(!names.includes('latest-lan.json'));
+  });
+
+  it('lists the bare manifests for a final tag', () => {
+    const names = checksumNames('v1.4.1');
+    assert.ok(names.includes('latest-lan.json'));
+    assert.ok(names.includes('latest-online.json'));
+  });
+
+  it('produces the exact bytes the verifier recomputes', () => {
+    // The two sides used to keep separate lists and disagreed, which only showed up in the draft
+    // job. Writing real files proves they now agree byte for byte.
+    const directory = mkdtempSync(join(tmpdir(), tempLabel()));
+    for (const name of checksumNames('v1.4.1-rc.1')) {
+      writeFileSync(join(directory, name), `bytes of ${name}`);
+    }
+    const written = createSums(directory, 'v1.4.1-rc.1');
+    assert.equal(written, buildSums(directory, checksumNames('v1.4.1-rc.1')));
+    assert.equal(new Set(parseSums(written).keys()).size, checksumNames('v1.4.1-rc.1').length);
+  });
+
+  it('fails when a checksummed asset is missing', () => {
+    const directory = mkdtempSync(join(tmpdir(), tempLabel()));
+    assert.throws(() => createSums(directory, 'v1.4.1'), /ENOENT/);
   });
 });
 
