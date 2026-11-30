@@ -137,6 +137,10 @@ describe('release workflow edition isolation', () => {
     const checksums = job('checksums');
     assert.ok(!checksums.includes('UPDATER_PRIVATE_KEY'), 'the checksums job must not hold a key');
     assert.match(checksums, /write-checksums\.mjs/);
+    // The checksum script lives in the repo, so the job must checkout before running it.
+    const checkoutIndex = checksums.indexOf('actions/checkout');
+    const scriptIndex = checksums.indexOf('write-checksums.mjs');
+    assert.ok(checkoutIndex !== -1 && checkoutIndex < scriptIndex, 'checkout must precede the checksum script');
   });
 
   it('generates the checksum manifest from the shared script', () => {
