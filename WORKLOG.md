@@ -60,6 +60,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 
 ## 日志
 
+## 2026-11-30 15:05 · 发布演练通过：九个作业全绿，draft 首次走通
+
+- **执行者**：Sonnet 5.5（OpenCode）。
+- **做了什么**：第十轮演练（run 46369573923，tag `cab0d00`）全链成功：validate → desktop(lan/online) → android → linux-server → checksums → sign-sums-lan/online → draft 九个作业全绿。此前 `draft` 在本仓库从未成功过（校验逻辑比 1.4 实际约定更严：多要求 Linux 产物独立签名、清单来源两处各写一份）。草稿核对：16 个资产齐全，LAN/在线各验签 5 个资产通过，`latest-*-rc.json` 版本 1.4.1、URL/size/内嵌签名与资产一致。核对后已删除草稿与 `v1.4.1-rc.1` tag。
+- **验证**：草稿资产清单逐个核对（见上）；演练 run 46369573923 九作业全绿；`gh release list` 确认无 rc 残留。
+- **下一步**：删除 `release` 环境已迁出的 7 个旧 secret（保留 `LANCHAT_UPDATER_PRIVATE_KEY` / `LANCHAT_UPDATER_PRIVATE_KEY_PASSWORD`）；用户确认后打正式 `v1.4.1`。
+- **阻塞/待拍板**：打正式 tag 与 secret 清理需用户确认。
+
 ## 2026-11-30 13:40 · 演练第十轮前：两处 CI 冒烟修正
 
 - **执行者**：Sonnet 5.5（OpenCode）。
