@@ -96,6 +96,11 @@ describe('release workflow edition isolation', () => {
     assert.notEqual(installIndex, -1, 'the desktop job must install tools/release-signing');
     assert.notEqual(signIndex, -1, 'the desktop job must sign with tools/release-signing');
     assert.ok(installIndex < signIndex, 'the signer must be installed before it is invoked');
+    assert.match(
+      desktop,
+      /@tauri-apps\/cli\/tauri\.js/,
+      'the install step must prove the pinned signer actually landed'
+    );
   });
 
   it('gives the android job its own Environment', () => {

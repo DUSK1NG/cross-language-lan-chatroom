@@ -91,7 +91,12 @@ jobs:
       - run: pnpm --dir frontend install --frozen-lockfile
       # sign.mjs runs the pinned Tauri CLI from tools/release-signing/node_modules; without this
       # install the signing step fails only after the whole desktop build has succeeded.
-      - run: pnpm --dir tools/release-signing install --frozen-lockfile
+      - name: Install the pinned release signer
+        run: |
+          pnpm --dir tools/release-signing install --frozen-lockfile
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $signer = 'tools/release-signing/node_modules/@tauri-apps/cli/tauri.js'
+          if (-not (Test-Path $signer)) { throw "Pinned Tauri signer is missing: $signer" }
       - run: ./scripts/package-unified-release.ps1 -Edition $env:EDITION
       - name: Check LAN TLS
         if: matrix.edition == 'lan'
