@@ -94,14 +94,11 @@ export function verifyReleaseAssets({ releaseDir, edition, verifier, publicKey, 
   const releaseTag = tag ?? `v${version}`;
 
   const required = [DESKTOP[edition].installer, DESKTOP[edition].zip];
-  // Linux server, backup tool and Android APK ship in every edition's release.
-  for (const name of [
-    'lan-chat-server-linux-x86_64',
-    'lan-chat-backup-linux-x86_64',
-    'LANChat-Android-arm64.apk'
-  ]) {
-    if (present.has(name)) required.push(name);
-  }
+  // Linux server, backup tool and Android APK also ship in every edition's release. The APK is
+  // pinned by certificate and all of them are covered by the signed SHA256SUMS, so they are
+  // hashed but not individually minisign'd (v1.4 shipped them exactly like this).
+  const hashed = ['lan-chat-server-linux-x86_64', 'lan-chat-backup-linux-x86_64', 'LANChat-Android-arm64.apk']
+    .filter((name) => present.has(name));
 
   for (const name of required) {
     if (!present.has(name)) throw new Error(`缺少资产: ${name}`);
@@ -120,12 +117,17 @@ export function verifyReleaseAssets({ releaseDir, edition, verifier, publicKey, 
 
   // The sums file must describe exactly the checksummed assets, and nothing else. Both sides use
   // `checksumNames`, so the workflow can never checksum a different set than the verifier expects.
+  // The hashed-but-not-minisign'd assets must appear in it too, or they ship unverified.
   const sumsName = 'SHA256SUMS';
   if (!present.has(sumsName)) throw new Error('缺少 SHA256SUMS');
-  const expected = buildSums(releaseDir, checksumNames(releaseTag));
+  const checksummed = checksumNames(releaseTag);
+  const expected = buildSums(releaseDir, checksummed);
   const actual = readFileSync(join(releaseDir, sumsName), 'utf8');
   if (actual !== expected) {
     throw new Error('SHA256SUMS 与资产不一致（文件被改动或清单是旧的）');
+  }
+  for (const name of hashed) {
+    if (!checksummed.includes(name)) throw new Error(`资产未进清单: ${name}`);
   }
   const sumsSignature = join(releaseDir, `${sumsName}.${edition}.sig`);
   if (!present.has(basename(sumsSignature))) {
@@ -162,7 +164,7 @@ export function verifyReleaseAssets({ releaseDir, edition, verifier, publicKey, 
   if (platform.signature !== signature) {
     throw new Error('manifest 中的签名与安装器签名文件不一致');
   }
-  return { assets: required, sums: parseSums(actual) };
+  return { assets: [...required, ...hashed], sums: parseSums(actual) };
 }
 
 export function main(argv = process.argv.slice(2), env = process.env) {
