@@ -132,6 +132,15 @@ describe('release workflow edition isolation', () => {
     assert.match(checksums, /sha256sum/);
   });
 
+  it('names the RC updater manifests the way the manifest script writes them', () => {
+    // A rehearsal tag publishes latest-<edition>-rc.json; a checksums step that hard-codes the
+    // final names fails only after every build has succeeded.
+    const checksums = job('checksums');
+    assert.match(checksums, /-rc/, 'checksums must derive the RC manifest suffix from the tag');
+    assert.match(checksums, /latest-lan\$manifestSuffix\.json/);
+    assert.match(checksums, /latest-online\$manifestSuffix\.json/);
+  });
+
   it('signs the checksum manifest in one job per edition', () => {
     const lan = job('sign-sums-lan');
     const online = job('sign-sums-online');
