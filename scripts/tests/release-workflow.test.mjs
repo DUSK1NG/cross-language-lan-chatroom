@@ -103,6 +103,13 @@ describe('release workflow edition isolation', () => {
     );
   });
 
+  it('pins the pnpm version the release jobs install with', () => {
+    // pnpm/action-setup reads packageManager from the file it is pointed at. Without it every
+    // sign-sums job fails before it can sign anything.
+    const pkg = JSON.parse(readFileSync(join(root, 'tools', 'release-signing', 'package.json'), 'utf8'));
+    assert.match(pkg.packageManager ?? '', /^pnpm@\d+\.\d+\.\d+$/);
+  });
+
   it('gives the android job its own Environment', () => {
     assert.match(job('android'), /environment: release-android/);
   });

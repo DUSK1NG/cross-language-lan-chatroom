@@ -3,6 +3,7 @@
   "version": "1.4.1",
   "private": true,
   "description": "Pinned Tauri signer used by the release workflow. The CLI is locked so the signing step cannot drift.",
+  "packageManager": "pnpm@11.19.0",
   "type": "module",
   "scripts": {
     "test": "node --test test/*.test.mjs"
