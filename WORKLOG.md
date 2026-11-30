@@ -60,6 +60,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 
 ## 日志
 
+## 2026-11-30 12:10 · 演练第六轮：checksums 首次通过，签名作业缺 pnpm 版本
+
+- **执行者**：Sonnet 5.5（OpenCode）。
+- **做了什么**：
+  1. **`checksums` 通过**：第六轮里 `checksums` 首次成功，说明 rc 清单名修复生效；三平台构建也全过。
+  2. **`sign-sums-lan` / `sign-sums-online` 失败**：`pnpm/action-setup` 指向 `tools/release-signing/package.json`，但该文件没有 `packageManager` 字段，报 `No pnpm version is specified`。CI 一直用 `frontend/package.json`（有 `pnpm@11.19.0`），所以没暴露。已在 `tools/release-signing/package.json` 补 `"packageManager": "pnpm@11.19.0"`，并加静态断言。
+  3. **验签脚本提前修**：`verify-release-assets.mjs` 原先只认 `latest-<edition>.json`，rc tag 会再次失败。已抽出 `pickManifestName()`，同时接受 `latest-<edition>-rc.json` 与裸名；新增 3 个纯函数测试并纳入 CI。
+- **验证**：`release-workflow.test.mjs` 20/20；`release-assets.test.mjs` 5/5；提交 `e7335e2`、`8fa9014` 已推送。
+- **下一步**：CI 绿后打第七轮 `v1.4.1-rc.1`，预期走到 `draft`。
+- **阻塞/待拍板**：无新增。
+
 ## 2026-11-30 11:34 · 演练第五轮：校验和清单没有跟随 rc 命名
 
 - **执行者**：Sonnet 5.5（OpenCode）。
