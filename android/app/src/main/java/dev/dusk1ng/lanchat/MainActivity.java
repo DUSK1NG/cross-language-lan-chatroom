@@ -389,24 +389,83 @@ public final class MainActivity extends Activity {
             bubbleGroup.setScaleY(1f);
             bubbleGroup.setTranslationX(0f);
             bubbleGroup.setTranslationY(0f);
-            if (growBubble()) {
-                // 原地长出：0.55 → 1 带轻微回弹，与桌面 cirrus-grow 同参数。
-                bubbleGroup.setAlpha(fadeIn ? 0.15f : 1f);
-                bubbleGroup.setScaleX(0.55f);
-                bubbleGroup.setScaleY(0.55f);
-                bubbleGroup.setTranslationY(16f * density);
-                bubbleGroup.animate().alpha(1f).scaleX(1f).scaleY(1f).translationY(0f)
-                        .setDuration(MOTION_FLIGHT).setInterpolator(new OvershootInterpolator(1.4f)).start();
-            } else {
-                // 从输入框飞上来：下方 72dp 起、略缩小、淡入。
-                bubbleGroup.setAlpha(fadeIn ? 0.15f : 1f);
-                bubbleGroup.setScaleX(0.85f);
-                bubbleGroup.setScaleY(0.85f);
-                bubbleGroup.setTranslationY(72f * density);
-                bubbleGroup.animate().alpha(1f).scaleX(1f).scaleY(1f).translationY(0f)
-                        .setDuration(MOTION_FLIGHT + 150L).setInterpolator(ARRIVE).start();
+            String motion = bubbleMotion();
+            boolean pivotRight = outgoing;
+            switch (motion) {
+                case BUBBLE_POP -> {
+                    // 原地弹出：从气泡尾角一个小点（0.05）大回弹长到 1，与桌面 pop 同参数。
+                    start(bubbleGroup, pivotRight, 0.05f, 0f, fadeIn ? 0f : 1f);
+                    bubbleGroup.animate().alpha(1f).scaleX(1f).scaleY(1f)
+                            .setDuration(460L).setInterpolator(new PathInterpolator(.3f, 1.9f, .5f, 1f)).start();
+                }
+                case BUBBLE_RISE -> {
+                    // 轻微上浮：0.7 → 1，上浮 12dp，无回弹。
+                    start(bubbleGroup, pivotRight, 0.7f, 12f * density, fadeIn ? 0f : 1f);
+                    bubbleGroup.animate().alpha(1f).scaleX(1f).scaleY(1f).translationY(0f)
+                            .setDuration(380L).setInterpolator(new PathInterpolator(.16f, 1f, .3f, 1f)).start();
+                }
+                case BUBBLE_MORPH -> morph(bubbleGroup, pivotRight, fadeIn);
+                default -> {
+                    // 从下方飞上来：下方 72dp 起、略缩小、淡入。
+                    bubbleGroup.setAlpha(fadeIn ? 0.15f : 1f);
+                    bubbleGroup.setScaleX(0.85f);
+                    bubbleGroup.setScaleY(0.85f);
+                    bubbleGroup.setTranslationY(72f * density);
+                    bubbleGroup.animate().alpha(1f).scaleX(1f).scaleY(1f).translationY(0f)
+                            .setDuration(MOTION_FLIGHT + 150L).setInterpolator(ARRIVE).start();
+                }
             }
             gather.start();
+        }
+
+        /** 把气泡摆到动画起点；pivot 要等布局后才有宽高，所以放在首帧绘制之前。 */
+        private void start(View group, boolean pivotRight, float scale, float lift, float alpha) {
+            group.setAlpha(alpha);
+            group.setScaleX(scale);
+            group.setScaleY(scale);
+            group.setTranslationY(lift);
+            group.getViewTreeObserver().addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
+                @Override public boolean onPreDraw() {
+                    group.getViewTreeObserver().removeOnPreDrawListener(this);
+                    group.setPivotX(pivotRight ? group.getWidth() : 0f);
+                    group.setPivotY(group.getHeight());
+                    return true;
+                }
+            });
+        }
+
+        /** 输入框变气泡：整组从输入框的位置和大小出发，780ms 收到原位，文字延后淡入。 */
+        private void morph(View group, boolean pivotRight, boolean fadeIn) {
+            View input = draftInput;
+            if (!outgoing || input == null || !input.isShown()) {
+                start(group, pivotRight, 0.7f, 12f * density, fadeIn ? 0f : 1f);
+                group.animate().alpha(1f).scaleX(1f).scaleY(1f).translationY(0f)
+                        .setDuration(380L).setInterpolator(new PathInterpolator(.16f, 1f, .3f, 1f)).start();
+                return;
+            }
+            group.setAlpha(0f);
+            group.getViewTreeObserver().addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
+                @Override public boolean onPreDraw() {
+                    group.getViewTreeObserver().removeOnPreDrawListener(this);
+                    int[] from = new int[2];
+                    int[] to = new int[2];
+                    input.getLocationOnScreen(from);
+                    group.getLocationOnScreen(to);
+                    int width = Math.max(1, group.getWidth());
+                    int height = Math.max(1, group.getHeight());
+                    // 起点：右下角对齐输入框右下角，缩放到约 0.7 × 0.5，与桌面 morph 一致。
+                    group.setPivotX(width);
+                    group.setPivotY(height);
+                    group.setTranslationX((from[0] + input.getWidth()) - (to[0] + width));
+                    group.setTranslationY((from[1] + input.getHeight()) - (to[1] + height));
+                    group.setScaleX(0.7f);
+                    group.setScaleY(0.5f);
+                    group.setAlpha(0.5f);
+                    group.animate().alpha(1f).scaleX(1f).scaleY(1f).translationX(0f).translationY(0f)
+                            .setDuration(780L).setInterpolator(new PathInterpolator(.2f, .9f, .2f, 1f)).start();
+                    return false;
+                }
+            });
         }
 
         @Override protected void dispatchDraw(Canvas canvas) {
@@ -441,6 +500,9 @@ public final class MainActivity extends Activity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        if ("grow".equals(preferences().getString(PREF_BUBBLE, BUBBLE_FLY))) {
+            preferences().edit().putString(PREF_BUBBLE, BUBBLE_POP).apply();
+        }
         applyPalette((getResources().getConfiguration().uiMode & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
                 == android.content.res.Configuration.UI_MODE_NIGHT_YES);
         getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(PAPER));
@@ -3486,8 +3548,8 @@ public final class MainActivity extends Activity {
                 motionSlider(PREF_NEW_TEXT, "fade", new String[]{"fade", "instant"},
                         new String[]{"淡入", "直接出现"})), 8);
         addSpaced(options, labeledSlider("消息气泡动画",
-                motionSlider(PREF_BUBBLE, "fly", new String[]{"grow", "fly"},
-                        new String[]{"原地长出", "从输入框飞上来"})), 16);
+                motionSlider(PREF_BUBBLE, "fly", new String[]{"pop", "morph", "rise", "fly"},
+                        new String[]{"弹出", "变气泡", "上浮", "飞入"})), 16);
         addSpaced(options, labeledSlider("聊天区滚动动画",
                 motionSlider(PREF_SCROLL, "smooth", new String[]{"smooth", "jump"},
                         new String[]{"跟随滑动", "直接跳到"})), 16);
@@ -3800,9 +3862,16 @@ public final class MainActivity extends Activity {
         return !"instant".equals(preferences().getString(PREF_NEW_TEXT, "fade"));
     }
 
-    /** 气泡：grow（原地长出）/ fly（从输入框飞上来，默认）。 */
-    private boolean growBubble() {
-        return "grow".equals(preferences().getString(PREF_BUBBLE, "fly"));
+    private static final String BUBBLE_POP = "pop";
+    private static final String BUBBLE_MORPH = "morph";
+    private static final String BUBBLE_RISE = "rise";
+    private static final String BUBBLE_FLY = "fly";
+
+    /** 气泡入场：pop（原地弹出）/ morph（输入框变气泡）/ rise（轻微上浮）/ fly（从下方飞上来，默认）；旧值 grow 视为 pop。 */
+    private String bubbleMotion() {
+        String saved = preferences().getString(PREF_BUBBLE, BUBBLE_FLY);
+        if ("grow".equals(saved)) return BUBBLE_POP;
+        return BUBBLE_POP.equals(saved) || BUBBLE_MORPH.equals(saved) || BUBBLE_RISE.equals(saved) ? saved : BUBBLE_FLY;
     }
 
     /** 滚动：smooth（跟随滑动，默认）/ jump（直接跳到底部）。 */
