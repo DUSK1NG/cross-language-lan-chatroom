@@ -60,6 +60,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 
 ## 日志
 
+## 2026-11-30 12:35 · 演练第七轮前：SHA256SUMS 收敛到单一来源
+
+- **执行者**：Sonnet 5.5（OpenCode）。
+- **做了什么**：核对 v1.4.0 的 `SHA256SUMS` 与本地历史后发现，清单从 1.4 rc 起就包含 `.sig` 文件和 updater 清单，而 `verify-release-assets.mjs` 只重算「必需资产」——两边不一致，`draft` 的逐字节比对从未可能通过，即该步骤在本仓库从未成功过。新增 `scripts/write-checksums.mjs` 作为唯一资产清单来源（`checksumNames(tag)` 决定 11 个文件与 rc 后缀），`checksums` 作业直接调它；`verify-release-assets.mjs` 也从同一函数取清单，并新增 `tag` 参数（`main` 从 `RELEASE_TAG` 读取）。 CI 补 4 项纯函数测试覆盖 rc/正式名、字节一致性、缺文件报错。
+- **验证**：`release-assets.test.mjs` 9/9；`release-workflow.test.mjs` 20/20；`3c91d1e` 的 CI 6/6 全绿；第七轮演练 run 46358920717 已启动。
+- **下一步**：若 `draft` 成功，核对草稿 11 个资产与两份清单签名，然后清 tag/草稿、删 `release` 环境 7 个旧 secret、打 `v1.4.1`。
+- **阻塞/待拍板**：无新增。
+
 ## 2026-11-30 12:10 · 演练第六轮：checksums 首次通过，签名作业缺 pnpm 版本
 
 - **执行者**：Sonnet 5.5（OpenCode）。
