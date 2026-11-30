@@ -42,7 +42,8 @@ const newTextOptions: { value: NewTextMotion; label: string }[] = [
   { value: 'fade', label: '淡入' }, { value: 'instant', label: '直接出现' }
 ];
 const bubbleMotionOptions: { value: BubbleMotion; label: string }[] = [
-  { value: 'grow', label: '原地长出' }, { value: 'fly', label: '从输入框飞上来' }
+  { value: 'pop', label: '原地弹出' }, { value: 'morph', label: '输入框变气泡' },
+  { value: 'rise', label: '轻微上浮' }, { value: 'fly', label: '从下方飞上来' }
 ];
 const scrollMotionOptions: { value: ScrollMotion; label: string }[] = [
   { value: 'smooth', label: '跟随滑动' }, { value: 'jump', label: '直接跳到' }

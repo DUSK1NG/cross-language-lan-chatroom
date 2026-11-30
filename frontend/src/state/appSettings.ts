@@ -4,7 +4,7 @@ export type ThemePreference = 'system' | 'light' | 'dark';
 export type AccentPreset = 'blue' | 'green' | 'violet' | 'orange' | 'rose';
 export type SizePreference = 'small' | 'medium' | 'large';
 export type NewTextMotion = 'fade' | 'instant';
-export type BubbleMotion = 'grow' | 'fly';
+export type BubbleMotion = 'pop' | 'morph' | 'rise' | 'fly';
 export type ScrollMotion = 'smooth' | 'jump';
 
 export type AppSettings = {
@@ -29,7 +29,7 @@ const themes: ThemePreference[] = ['system', 'light', 'dark'];
 export const accentPresets: AccentPreset[] = ['blue', 'green', 'violet', 'orange', 'rose'];
 const sizes: SizePreference[] = ['small', 'medium', 'large'];
 const newTextMotions: NewTextMotion[] = ['fade', 'instant'];
-const bubbleMotions: BubbleMotion[] = ['grow', 'fly'];
+const bubbleMotions: BubbleMotion[] = ['pop', 'morph', 'rise', 'fly'];
 const scrollMotions: ScrollMotion[] = ['smooth', 'jump'];
 
 /** Drops unknown values from storage so a hand-edited or older entry cannot break the UI. */
@@ -41,7 +41,8 @@ function sanitize(settings: AppSettings): AppSettings {
     messageSize: sizes.includes(settings.messageSize) ? settings.messageSize : defaults.messageSize,
     bubbleRadius: sizes.includes(settings.bubbleRadius) ? settings.bubbleRadius : defaults.bubbleRadius,
     newText: newTextMotions.includes(settings.newText) ? settings.newText : defaults.newText,
-    bubbleMotion: bubbleMotions.includes(settings.bubbleMotion) ? settings.bubbleMotion : defaults.bubbleMotion,
+    bubbleMotion: bubbleMotions.includes(settings.bubbleMotion) ? settings.bubbleMotion
+      : (settings.bubbleMotion as string) === 'grow' ? 'pop' : defaults.bubbleMotion,
     scrollMotion: scrollMotions.includes(settings.scrollMotion) ? settings.scrollMotion : defaults.scrollMotion,
     caretMotion: settings.caretMotion !== false
   };

@@ -56,7 +56,7 @@
 | 设置项 | 选项 | 落地方式 |
 |---|---|---|
 | 新文字淡入 | 淡入 / 直接出现 | 默认：`.message[data-entering] .message-content { animation: cirrus-text-in var(--dur-enter) }`，延迟 60ms 由 0 → 1；`instant` 档用 `animation: none !important` 整块关掉（长回复的逐词 `.cirrus-word` 同受影响） |
-| 消息气泡动画 | 原地长出 / 从输入框飞上来 | `data-bubble-motion='grow'` 换成 `cirrus-grow`；默认 `fly` 走 `--send-x/--send-y` |
+| 消息气泡动画 | 原地弹出 / 输入框变气泡 / 轻微上浮 / 从下方飞上来 | `data-bubble-motion` = `pop`（0.05→1 大回弹、460ms）/ `morph`（输入框起点、780ms、文字延后 300ms）/ `rise`（0.7→1 + 上浮 12px、380ms）；默认 `fly` 走 `--send-x/--send-y`；旧值 `grow` 读取时迁移为 `pop` |
 | 聊天区滚动动画 | 跟随滑动 / 直接跳到 | `scrollTo`/`scrollToIndex` 的 behavior 由 `settings.scrollMotion` 决定 |
 
 偏好存 `lan-chat.settings`，与主题/强调色同一份；`useAppearanceAttributes` 把三个值镜像到 `<html data-*>`。

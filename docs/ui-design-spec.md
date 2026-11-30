@@ -37,7 +37,7 @@
 - 动效令牌（`frontend/src/styles/tokens.css`）：press 80 / hover 120 / exit 120 / panel 250 / enter 320 / send 400 ms；缓动 `--ease: cubic-bezier(.22, 1, .36, 1)`，支持的浏览器换成 `linear()` 弹簧；`--motion-scale` 统一缩放全部时长。
 - 省电档 `html[data-effects='off']` 直接到终态。
 - Android 同源令牌（`MainActivity.java`）：`MOTION_FEEDBACK 120` / `MOTION_SURFACE 150` / `MOTION_OPEN 250` / `MOTION_ENTER 320` / `MOTION_FLIGHT 400`，所有 `setDuration` 只引用这些常量；系统「移除动画」（Animator duration scale = 0）时 ViewPropertyAnimator 自动瞬时完成。
-- 动效偏好两端一致：新文字淡入（淡入 / 直接出现）、消息气泡动画（原地长出 / 从输入框飞上来）、聊天区滚动动画（跟随滑动 / 直接跳到）。桌面写 `html[data-*]` + CSS；Android 在设置 → 外观 → 动效用三段滑块写 `SharedPreferences`，不重建 Activity，下一条消息/下一次滚动即生效（详见 `docs/ui-acceptance.md` §4b）。
+- 动效偏好两端一致：新文字淡入（淡入 / 直接出现）、消息气泡动画（原地弹出 / 输入框变气泡 / 轻微上浮 / 从下方飞上来；Android 仍是旧的两档，待跟进）、聊天区滚动动画（跟随滑动 / 直接跳到）。桌面写 `html[data-*]` + CSS；Android 在设置 → 外观 → 动效用三段滑块写 `SharedPreferences`，不重建 Activity，下一条消息/下一次滚动即生效（详见 `docs/ui-acceptance.md` §4b）。
 
 ### 1.3 对比度（WCAG AA：文字 ≥ 4.5:1，图标 ≥ 3:1）
 

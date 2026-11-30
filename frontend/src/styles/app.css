@@ -390,7 +390,7 @@ body:has(.chat-workspace) .menu-surface[data-state='open'] {
   transform-origin: bottom left;
   animation: cirrus-frost-in var(--dur-enter) var(--ease) both, cirrus-rise var(--dur-panel) var(--ease) both, var(--cirrus-arrival-fade);
 }
-html:not([data-new-text='instant']):not([data-bubble-motion='grow']) .message--peer[data-entering='true'][data-long-reply='true'] .cirrus-bubble {
+html:not([data-new-text='instant']):not([data-bubble-motion='pop']):not([data-bubble-motion='morph']):not([data-bubble-motion='rise']) .message--peer[data-entering='true'][data-long-reply='true'] .cirrus-bubble {
   animation: cirrus-frost-in var(--dur-enter) var(--ease) both, cirrus-rise var(--dur-panel) var(--ease) both, cirrus-open var(--dur-send) var(--ease) both, var(--cirrus-arrival-fade);
 }
 
@@ -502,18 +502,51 @@ html[data-new-text='instant'] .message[data-entering='true'] .message-content {
   to { opacity: 1; filter: blur(0); transform: none; }
 }
 
-html[data-bubble-motion='grow'] .message--self[data-entering='true'] .cirrus-bubble-column {
+/* 气泡入场：pop（原地弹出）/ morph（输入框变气泡）/ rise（轻微上浮）/ fly（默认，从下方飞上来，见上方 cirrus-send） */
+html[data-bubble-motion='pop'] .message--self[data-entering='true'] .cirrus-bubble-column {
   transform-origin: bottom right;
-  animation: cirrus-grow var(--dur-enter) var(--ease) both, var(--cirrus-arrival-fade);
+  animation: cirrus-pop calc(460ms * var(--motion-scale)) cubic-bezier(.3, 1.9, .5, 1) both,
+    cirrus-pop-fade calc(160ms * var(--motion-scale)) linear both;
+}
+html[data-bubble-motion='pop'] .message--peer[data-entering='true'] .cirrus-bubble {
+  transform-origin: bottom left;
+  animation: cirrus-pop calc(460ms * var(--motion-scale)) cubic-bezier(.3, 1.9, .5, 1) both,
+    cirrus-pop-fade calc(160ms * var(--motion-scale)) linear both;
 }
 
-html[data-bubble-motion='grow'] .message--peer[data-entering='true'] .cirrus-bubble {
-  animation: cirrus-grow var(--dur-enter) var(--ease) both, var(--cirrus-arrival-fade);
+html[data-bubble-motion='rise'] .message--self[data-entering='true'] .cirrus-bubble-column {
+  transform-origin: bottom right;
+  animation: cirrus-rise-soft calc(380ms * var(--motion-scale)) cubic-bezier(.16, 1, .3, 1) both;
+}
+html[data-bubble-motion='rise'] .message--peer[data-entering='true'] .cirrus-bubble {
+  transform-origin: bottom left;
+  animation: cirrus-rise-soft calc(380ms * var(--motion-scale)) cubic-bezier(.16, 1, .3, 1) both;
 }
 
-@keyframes cirrus-grow {
-  from { transform: scale(.55) translateY(16px); opacity: 0; }
-  55% { transform: scale(1.04); opacity: 1; }
+/* morph：整列从输入框的位置和大小出发（--send-x/--send-y 由 MessageList 量好），780ms 收到气泡处。 */
+html[data-bubble-motion='morph'] .message--self[data-entering='true'] .cirrus-bubble-column {
+  transform-origin: bottom right;
+  animation: cirrus-morph calc(780ms * var(--motion-scale)) cubic-bezier(.2, .9, .2, 1) both;
+}
+html[data-bubble-motion='morph'] .message--self[data-entering='true'] .message-content {
+  animation: cirrus-text-in calc(480ms * var(--motion-scale)) var(--ease) calc(300ms * var(--motion-scale)) both;
+}
+html[data-bubble-motion='morph'] .message--peer[data-entering='true'] .cirrus-bubble {
+  transform-origin: bottom left;
+  animation: cirrus-rise-soft calc(380ms * var(--motion-scale)) cubic-bezier(.16, 1, .3, 1) both;
+}
+
+@keyframes cirrus-pop {
+  from { transform: scale(.05); }
+  to { transform: none; }
+}
+@keyframes cirrus-pop-fade { from { opacity: 0; } to { opacity: 1; } }
+@keyframes cirrus-rise-soft {
+  from { transform: translateY(12px) scale(.7); opacity: 0; }
+  to { transform: none; opacity: 1; }
+}
+@keyframes cirrus-morph {
+  from { transform: translate(var(--send-x, 0px), var(--send-y, 64px)) scale(.7, .5); opacity: .5; }
   to { transform: none; opacity: 1; }
 }
 
