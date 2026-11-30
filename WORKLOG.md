@@ -60,6 +60,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 
 ## 日志
 
+## 2026-11-30 13:10 · 演练第九轮前：Linux 产物改由已签清单哈希覆盖
+
+- **执行者**：Sonnet 5.5（OpenCode）。
+- **做了什么**：第八轮走到 `draft`，验签报 `资产未签名: lan-chat-server-linux-x86_64`。这是收敛 SHA256SUMS 清单时把验签要求收得比 1.4 约定更紧所致：v1.4.0 实际从未给 Linux 产物/Android APK 出独立 `.sig`，约定是「桌面安装包+便携包按版别 minisign 签名，其余资产由双签的 SHA256SUMS 覆盖」。已把 `verify-release-assets.mjs` 对齐该约定：Linux/Android 资产只要求进清单且哈希一致，桌面产物仍逐个验签；并加断言「哈希覆盖资产必须出现在清单里」。`release-assets.test.mjs` 9/9 不变（夹具本就无 Linux 产物）。
+- **验证**：`25f59ce` 的 CI 6/6 全绿；第九轮演练 run 46365487183 已启动。
+- **下一步**：`draft` 若成功，核对草稿 11 个资产与两份清单签名，然后清 tag/草稿、删 `release` 环境 7 个旧 secret、打 `v1.4.1`。
+- **阻塞/待拍板**：无新增。
+
 ## 2026-11-30 12:50 · 演练第八轮前：checksums 作业补 checkout
 
 - **执行者**：Sonnet 5.5（OpenCode）。
