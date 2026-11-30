@@ -16,7 +16,7 @@
 
 - **11-30 补记（发布）**：**v1.4.1 已正式发布**（`gh release view v1.4.1`，非草稿）。发布环境拆分与全链演练完成，演练修出 10+ 个只在 release 路径存在的缺陷（详见当日日志）；`release` 环境现在只有 LAN 更新密钥两个 secret，在线/Android 各自独立环境，`release-publish` 无密钥。发布流水线 `checksums`/`sign-sums-*`/`draft` 首次全部走通。
 - **11-30 补记（迁移）**：已做一次生产库迁移前备份并校验；生产服务器计划更换；旧构建产物已清理。新服务器迁移仍未开始。
-- **11-30 补记（主 worktree）**：`C:/Users/Q1573/Desktop/projects/lan-chat` 的 master 停在 `55c31ef`（3 个未推送 commit：UI 动画、清理旧文档、归档 prompts），基于旧 master，需 rebase 到 `c637bb2` 之上再推；另有 `MainActivity.java` 未提交的气泡动画改动。
+- **11-30 补记（主 worktree）**：主 worktree 遗留已全部并入 `master`（`96f3a10`，CI 全绿）：Android/前端气泡动画三模式设置、旧计划文档清理、v1.4 prompts 归档。
 - **11-29 补记**：1.4.1 安全整改与运维工具已合并。1.4.1 已于 11-30 发版。
 - **11-29 补记**：下面「Git」「待办」「构建与测试状态」三条写于 11-27，已过时，以日志最上一条为准。
 
@@ -61,6 +61,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 - 机器时区 Asia/Taipei，日志时间用本地时间。
 
 ## 日志
+
+## 2026-11-30 15:42 · 合并主 worktree 遗留的 UI 动画与文档清理
+
+- **执行者**：Sonnet 5.5（OpenCode）。
+- **做了什么**：另一会话停止后接手主 worktree 遗留：核对未提交的 `MainActivity.java`（pop/morph/rise/fly 气泡入场动画、偏好键 `grow`→`pop` 迁移、设置页联动）完整自洽后提交为 `ab4fa99`；把另一会话的 3 个 commit（`9d7aabc` 前端动画设置、`3d0865c` 删旧计划文档、`55c31ef` 归档 v1.4 prompts）rebase 到 `5c0bfd3`（v1.4.1 发布后的 master）之上，零冲突，推送为 `96f3a10`。
+- **验证**：`tsc6 --noEmit` 0 错误；Vitest 197/197；rebase 后 `git status` 干净；`96f3a10` 的 CI 6/6 全绿（含 Android debug/Rust JNI 与 React frontend）。
+- **下一步**：新服务器迁移、P1 项（群附件配额、FCM 队列清理、在线 IO 出锁与 WAL）、多 `/64` 与压测。
+- **阻塞/待拍板**：无。
 
 ## 2026-11-30 15:30 · v1.4.1 正式发布完成
 
