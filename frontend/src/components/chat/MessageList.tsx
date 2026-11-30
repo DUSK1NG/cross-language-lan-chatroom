@@ -16,6 +16,25 @@ const estimatedRowPx = 54;
 const highlightMs = 1000;
 const enterMs = 1020;
 
+const glides = new WeakMap<HTMLElement, AnimationPlaybackControls>();
+/** Browser smooth scrolling is a short fixed ease; this glide is slower and tracks rows that are still growing. */
+function glideToBottom(element: HTMLElement) {
+  glides.get(element)?.stop();
+  const from = element.scrollTop;
+  if (element.scrollHeight - element.clientHeight - from < 2) return;
+  const cancel = () => glides.get(element)?.stop();
+  element.addEventListener('wheel', cancel, { once: true, passive: true });
+  element.addEventListener('touchstart', cancel, { once: true, passive: true });
+  glides.set(element, animate(0, 1, {
+    duration: scaled(0.62), ease: [0.16, 1, 0.3, 1],
+    onUpdate: (t) => {
+      const target = element.scrollHeight - element.clientHeight;
+      element.scrollTop = from + (target - from) * t;
+    },
+    onComplete: () => { element.removeEventListener('wheel', cancel); element.removeEventListener('touchstart', cancel); }
+  }));
+}
+
 type RowPosition = { element: HTMLElement; top: number; messageTop: number; left: number; width: number };
 const threadSpring = { type: 'spring', stiffness: 158, damping: 22.1, mass: 1 } as const;
 
@@ -123,8 +142,10 @@ export function MessageList({ state, bridge, onQuote, canRecall, entryUnread = 0
     const element = scrollRef.current;
     if (!element) return;
     followingBottomRef.current = smooth && element.scrollTop < element.scrollHeight - element.clientHeight;
-    if (smooth) element.scrollTo({ top: element.scrollHeight, behavior: 'smooth' });
-    else element.scrollTop = element.scrollHeight;
+    if (smooth) {
+      element.scrollTo({ top: element.scrollHeight, behavior: 'smooth' });
+      glideToBottom(element);
+    } else element.scrollTop = element.scrollHeight;
     markBottom(true);
     // Dynamic row heights settle after paint; pin to the bottom once more (instant mode only).
     if (!smooth) requestAnimationFrame(() => { if (atBottomRef.current && scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight; });

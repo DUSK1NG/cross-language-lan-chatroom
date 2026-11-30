@@ -17,6 +17,7 @@ import android.text.Spanned;
 import android.text.TextWatcher;
 import android.text.method.PasswordTransformationMethod;
 import android.text.style.ReplacementSpan;
+import android.util.TypedValue;
 import android.view.animation.PathInterpolator;
 import android.view.inputmethod.BaseInputConnection;
 import android.widget.EditText;
@@ -30,6 +31,9 @@ final class MotionEditText extends EditText {
     private static final Pattern PINYIN = Pattern.compile("[a-zü]+(?:[\\p{Zs}'’]+[a-zü]*)+");
     private static final Pattern PINYIN_BREAK = Pattern.compile("[\\p{Zs}'’]+");
     private static final int PREEDIT_SPAN_FLAGS = Spanned.SPAN_EXCLUSIVE_EXCLUSIVE | Spanned.SPAN_COMPOSING;
+
+    private static final long BLINK_MS = 530;
+    private static final int MAX_GHOST_CHARS = 48;
 
     private record Edit(int start, int removed, int added, int prefix, int suffix) {}
     private record Insertion(int start, int end, long time) {}
@@ -78,12 +82,23 @@ final class MotionEditText extends EditText {
                 filteredEdit = null;
                 preparedEdit = null;
                 if (!isFocused() || !ValueAnimator.areAnimatorsEnabled() || !animateText.getAsBoolean()) return;
+                // The IME rewrites its whole preedit on every key; ghosting that would smear old letters.
+                if (BaseInputConnection.getComposingSpanStart(getText()) >= 0) {
+                    inserts.clear();
+                    deletes.clear();
+                    return;
+                }
                 Edit edit = filtered != null && filtered.start == start && filtered.removed == count && filtered.added == after
                         ? filtered : new Edit(start, count, after, 0, 0);
                 preparedEdit = edit;
                 int first = start + edit.prefix;
                 int last = start + count - edit.suffix;
                 Layout layout = getLayout();
+                // Clearing a long draft on send would record the whole text as a picture on the UI thread.
+                if (last - first > MAX_GHOST_CHARS) {
+                    deletes.clear();
+                    return;
+                }
                 if (last > first && layout != null && last <= layout.getText().length()) captureDeletion(layout, first, last);
             }
 
@@ -92,6 +107,10 @@ final class MotionEditText extends EditText {
                 Edit edit = preparedEdit;
                 preparedEdit = null;
                 if (edit == null) return;
+                if (BaseInputConnection.getComposingSpanStart(getText()) >= 0) {
+                    inserts.clear();
+                    return;
+                }
                 int first = start + edit.prefix;
                 int end = start + before - edit.suffix;
                 int newEnd = start + count - edit.suffix;
@@ -99,7 +118,7 @@ final class MotionEditText extends EditText {
                 long now = SystemClock.uptimeMillis();
                 ArrayList<Insertion> remaining = new ArrayList<>(inserts.size() + 1);
                 for (Insertion insert : inserts) {
-                    if (now - insert.time >= duration) continue;
+                    if (now - insert.time >= textDuration()) continue;
                     if (insert.start < first) remaining.add(new Insertion(insert.start, Math.min(insert.end, first), insert.time));
                     if (insert.end > end) remaining.add(new Insertion(Math.max(insert.start, end) + newEnd - end,
                             insert.end + newEnd - end, insert.time));
@@ -155,6 +174,14 @@ final class MotionEditText extends EditText {
         return ease.getInterpolation(Math.min(1f, (float) (now - time) / duration));
     }
 
+    private long textDuration() {
+        return duration * 2L + 40L;
+    }
+
+    private float textProgress(long time, long now) {
+        return ease.getInterpolation(Math.min(1f, (float) (now - time) / textDuration()));
+    }
+
     private void captureDeletion(Layout layout, int first, int last) {
         path.reset();
         layout.getSelectionPath(first, last, path);
@@ -175,7 +202,7 @@ final class MotionEditText extends EditText {
         long now = SystemClock.uptimeMillis();
         float opacity = 1f;
         for (Insertion insert : inserts) {
-            if (insert.start < last && first < insert.end) opacity = Math.min(opacity, progress(insert.time, now));
+            if (insert.start < last && first < insert.end) opacity = Math.min(opacity, textProgress(insert.time, now));
         }
         deletes.add(new Deletion(picture, getCompoundPaddingLeft(), getTotalPaddingTop(), Math.round(200 * opacity), now));
     }
@@ -185,47 +212,69 @@ final class MotionEditText extends EditText {
         long now = SystemClock.uptimeMillis();
         Layout layout = getLayout();
         boolean focused = isFocused() && hasWindowFocus() && layout != null && ValueAnimator.areAnimatorsEnabled();
-        if (!focused || !animateText.getAsBoolean()) {
+        if (!focused || !animateText.getAsBoolean() || BaseInputConnection.getComposingSpanStart(getText()) >= 0) {
             inserts.clear();
             deletes.clear();
         } else {
-            inserts.removeIf(edit -> now - edit.time >= duration);
-            deletes.removeIf(edit -> now - edit.time >= duration);
+            inserts.removeIf(edit -> now - edit.time >= textDuration());
+            deletes.removeIf(edit -> now - edit.time >= textDuration());
         }
 
         boolean caretEnabled = focused && animateCaret.getAsBoolean();
-        boolean drawCursor = caretEnabled && updateCursor(layout, now);
-        if (drawCursor != movingCursor) {
-            movingCursor = drawCursor;
-            setCursorVisible(!movingCursor);
+        boolean cursorActive = caretEnabled && updateCursor(layout, now);
+        if (cursorActive != movingCursor) {
+            movingCursor = cursorActive;
+            setCursorVisible(!cursorActive);
         }
         if (!caretEnabled) cursorReady = false;
+        boolean moving = cursorActive && now - cursorStart < duration;
+        boolean drawCursor = cursorActive;
+        if (cursorActive && !moving) {
+            long idle = now - cursorStart - duration;
+            drawCursor = (idle / BLINK_MS) % 2 == 0;
+            postInvalidateDelayed(BLINK_MS - idle % BLINK_MS);
+        }
 
         int left = getScrollX();
         int top = getScrollY();
         int right = left + getWidth();
         int bottom = top + getHeight();
+        float density = getResources().getDisplayMetrics().density;
         int layer = inserts.isEmpty() ? 0 : canvas.saveLayer(left, top, right, bottom, null);
         super.onDraw(canvas);
         if (!inserts.isEmpty()) {
+            // Hide the freshly typed glyphs completely, then redraw them below with a slide + fade.
+            canvas.save();
             canvas.translate(getCompoundPaddingLeft(), getTotalPaddingTop());
+            erase.setAlpha(255);
             for (Insertion edit : inserts) {
                 path.reset();
                 layout.getSelectionPath(edit.start, edit.end, path);
-                erase.setAlpha(Math.round(255 * (1f - progress(edit.time, now))));
                 canvas.drawPath(path, erase);
             }
+            canvas.restore();
             canvas.restoreToCount(layer);
         }
 
         int clip = canvas.save();
         canvas.clipRect(left + getCompoundPaddingLeft(), top + getExtendedPaddingTop(),
                 right - getCompoundPaddingRight(), bottom - getExtendedPaddingBottom());
+        for (Insertion edit : inserts) {
+            float p = textProgress(edit.time, now);
+            path.reset();
+            layout.getSelectionPath(edit.start, edit.end, path);
+            int enter = canvas.saveLayerAlpha(left, top, right, bottom, Math.round(255 * p));
+            canvas.translate(getCompoundPaddingLeft(), getTotalPaddingTop() + 8f * density * (1f - p));
+            canvas.clipPath(path);
+            layout.draw(canvas);
+            canvas.restoreToCount(enter);
+        }
         for (Deletion edit : deletes) {
-            int ghost = canvas.saveLayerAlpha(left, top, right, bottom, Math.round(edit.alpha * (1f - progress(edit.time, now))));
-            canvas.translate(edit.left, edit.top);
+            float p = textProgress(edit.time, now);
+            int exit = canvas.saveLayerAlpha(left, top, right, bottom, Math.round(edit.alpha * (1f - p)));
+            canvas.translate(edit.left, edit.top + 8f * density * p);
             canvas.drawPicture(edit.picture);
-            canvas.restoreToCount(ghost);
+            canvas.restoreToCount(exit);
         }
         if (drawCursor) {
             float p = progress(cursorStart, now);
@@ -233,11 +282,20 @@ final class MotionEditText extends EditText {
             float y = fromTop + (toTop - fromTop) * p;
             float height = fromBottom + (toBottom - fromBottom) * p;
             float halfWidth = getResources().getDisplayMetrics().density;
-            cursorPaint.setColor(getCurrentTextColor());
+            cursorPaint.setColor(cursorColor());
             canvas.drawRoundRect(x - halfWidth, y, x + halfWidth, height, halfWidth, halfWidth, cursorPaint);
         }
         canvas.restoreToCount(clip);
-        if (drawCursor || !inserts.isEmpty() || !deletes.isEmpty()) postInvalidateOnAnimation();
+        if (moving || !inserts.isEmpty() || !deletes.isEmpty()) postInvalidateOnAnimation();
+    }
+
+    private int cursorColor() {
+        TypedValue value = new TypedValue();
+        if (getContext().getTheme().resolveAttribute(android.R.attr.colorAccent, value, true)
+                && value.type >= TypedValue.TYPE_FIRST_COLOR_INT && value.type <= TypedValue.TYPE_LAST_COLOR_INT) {
+            return value.data;
+        }
+        return getCurrentTextColor();
     }
 
     private boolean updateCursor(Layout layout, long now) {
@@ -266,7 +324,7 @@ final class MotionEditText extends EditText {
             toBottom = bottom;
             cursorStart = now;
         }
-        return now - cursorStart < duration;
+        return true;
     }
 
     @Override

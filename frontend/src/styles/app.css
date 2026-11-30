@@ -331,7 +331,7 @@ body:has(.chat-workspace) .menu-surface[data-state='open'] {
 
 .input-motion-overlay[data-caret='true'] .input-motion-caret {
   visibility: visible;
-  transition: transform var(--dur-hover) var(--ease);
+  transition: transform calc(180ms * var(--motion-scale)) var(--ease);
 }
 
 .cirrus-bubble-column { max-inline-size: min(560px, 78%); }
@@ -410,10 +410,10 @@ html:not([data-new-text='instant']):not([data-bubble-motion='grow']) .message--p
 
 @keyframes cirrus-frost-in { from { --cirrus-frost: 0; } to { --cirrus-frost: 1; } }
 @keyframes cirrus-send {
-  from { transform: translate(var(--send-x, 0px), var(--send-y, 22px)) scale(.91); }
+  from { transform: translate(var(--send-x, 0px), var(--send-y, 64px)) scale(.8); }
   to { transform: none; }
 }
-@keyframes cirrus-rise { from { transform: translateY(14px) scale(.96); } to { transform: none; } }
+@keyframes cirrus-rise { from { transform: translateY(40px) scale(.9); } to { transform: none; } }
 @keyframes cirrus-fade { from { opacity: 0; } to { opacity: 1; } }
 @keyframes cirrus-open { from { clip-path: inset(100% 100% 0 0 round var(--radius-bubble)); } to { clip-path: inset(0 round 0); } }
 @keyframes cirrus-word { from { opacity: 0; translate: 0 10px; } to { opacity: 1; translate: none; } }
@@ -493,12 +493,13 @@ html[data-new-text='instant'] .message[data-entering='true'] .message-content {
 }
 
 .message[data-entering='true'] .message-content {
-  animation: cirrus-text-in var(--dur-reveal) var(--ease) both;
+  animation: cirrus-text-in calc(720ms * var(--motion-scale)) var(--ease) calc(120ms * var(--motion-scale)) both;
 }
 
 @keyframes cirrus-text-in {
-  from { opacity: 0; }
-  to { opacity: 1; }
+  from { opacity: 0; filter: blur(6px); transform: translateY(8px); }
+  60% { filter: blur(0); }
+  to { opacity: 1; filter: blur(0); transform: none; }
 }
 
 html[data-bubble-motion='grow'] .message--self[data-entering='true'] .cirrus-bubble-column {
@@ -511,8 +512,9 @@ html[data-bubble-motion='grow'] .message--peer[data-entering='true'] .cirrus-bub
 }
 
 @keyframes cirrus-grow {
-  from { transform: scale(.94) translateY(4px); }
-  to { transform: none; }
+  from { transform: scale(.55) translateY(16px); opacity: 0; }
+  55% { transform: scale(1.04); opacity: 1; }
+  to { transform: none; opacity: 1; }
 }
 
 html[data-scroll-motion='jump'] .cirrus-history { scroll-behavior: auto; }

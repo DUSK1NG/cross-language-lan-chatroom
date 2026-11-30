@@ -33,8 +33,7 @@ import javax.net.ssl.SSLSocketFactory;
 
 final class ChatConnection implements Closeable {
     // 服务器地址在运行时由用户填写；不把生产地址编译进 APK。
-    static final String HOST = "";
-    static final int PORT = 8888;
+    static final int DEFAULT_PORT = 8888;
     private static final int MAX_FRAME_BYTES = 65536;
     static final int MAX_TEXT_BYTES = MAX_FRAME_BYTES - 2048;
     static final int MAX_FILE_BYTES = 32 * 1024 * 1024;
@@ -47,12 +46,50 @@ final class ChatConnection implements Closeable {
     private final byte[] writeHeader = new byte[Integer.BYTES];
     private final Map<String, CompletableFuture<JSONObject>> requests = new ConcurrentHashMap<>();
 
-    static ChatConnection open() throws IOException {
+    /** Parses "host", "host:port" or "[v6]:port"; a scheme prefix or trailing path is ignored. */
+    record Endpoint(String host, int port) {
+        static Endpoint parse(String text) throws IOException {
+            String value = text == null ? "" : text.trim().replaceFirst("^[a-zA-Z][a-zA-Z0-9+.-]*://", "");
+            int slash = value.indexOf('/');
+            if (slash >= 0) value = value.substring(0, slash);
+            String host = value;
+            int port = DEFAULT_PORT;
+            if (value.startsWith("[")) {
+                int close = value.indexOf(']');
+                if (close < 0) throw new IOException("服务器地址格式不正确");
+                host = value.substring(1, close);
+                if (value.length() > close + 1) port = parsePort(value.substring(close + 1));
+            } else if (value.indexOf(':') >= 0 && value.indexOf(':') == value.lastIndexOf(':')) {
+                int colon = value.indexOf(':');
+                host = value.substring(0, colon);
+                port = parsePort(value.substring(colon));
+            }
+            if (host.isEmpty() || host.chars().anyMatch(Character::isWhitespace)) throw new IOException("请填写服务器地址");
+            return new Endpoint(host, port);
+        }
+
+        private static int parsePort(String suffix) throws IOException {
+            try {
+                int port = Integer.parseInt(suffix.substring(1));
+                if (suffix.charAt(0) == ':' && port >= 1 && port <= 65535) return port;
+            } catch (NumberFormatException ignored) {
+                // falls through to the shared error
+            }
+            throw new IOException("服务器端口不正确");
+        }
+
+        String display() {
+            String shown = host.indexOf(':') >= 0 ? "[" + host + "]" : host;
+            return port == DEFAULT_PORT ? shown : shown + ":" + port;
+        }
+    }
+
+    static ChatConnection open(Endpoint endpoint) throws IOException {
         Socket tcp = new Socket();
         try {
-            tcp.connect(new InetSocketAddress(HOST, PORT), 10000);
+            tcp.connect(new InetSocketAddress(endpoint.host(), endpoint.port()), 10000);
             SSLSocketFactory factory = (SSLSocketFactory) SSLSocketFactory.getDefault();
-            SSLSocket tls = (SSLSocket) factory.createSocket(tcp, HOST, PORT, true);
+            SSLSocket tls = (SSLSocket) factory.createSocket(tcp, endpoint.host(), endpoint.port(), true);
             SSLParameters parameters = tls.getSSLParameters();
             parameters.setEndpointIdentificationAlgorithm("HTTPS");
             tls.setSSLParameters(parameters);

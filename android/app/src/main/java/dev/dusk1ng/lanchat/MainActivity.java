@@ -390,19 +390,21 @@ public final class MainActivity extends Activity {
             bubbleGroup.setTranslationX(0f);
             bubbleGroup.setTranslationY(0f);
             if (growBubble()) {
-                // 原地长出：0.94 → 1，同时上浮 4dp，与桌面 cirrus-grow 同参数。
-                bubbleGroup.setAlpha(fadeIn ? 0.4f : 1f);
-                bubbleGroup.setScaleX(0.94f);
-                bubbleGroup.setScaleY(0.94f);
-                bubbleGroup.setTranslationY(4f * density);
+                // 原地长出：0.55 → 1 带轻微回弹，与桌面 cirrus-grow 同参数。
+                bubbleGroup.setAlpha(fadeIn ? 0.15f : 1f);
+                bubbleGroup.setScaleX(0.55f);
+                bubbleGroup.setScaleY(0.55f);
+                bubbleGroup.setTranslationY(16f * density);
                 bubbleGroup.animate().alpha(1f).scaleX(1f).scaleY(1f).translationY(0f)
-                        .setDuration(MOTION_ENTER).setInterpolator(ARRIVE).start();
+                        .setDuration(MOTION_FLIGHT).setInterpolator(new OvershootInterpolator(1.4f)).start();
             } else {
-                // 从输入框飞上来：下方 28dp 起、淡入，与桌面 --dur-flight 同参数。
-                bubbleGroup.setAlpha(fadeIn ? 0.4f : 1f);
-                bubbleGroup.setTranslationY(28f * density);
-                bubbleGroup.animate().alpha(1f).translationY(0f)
-                        .setDuration(MOTION_FLIGHT).setInterpolator(ARRIVE).start();
+                // 从输入框飞上来：下方 72dp 起、略缩小、淡入。
+                bubbleGroup.setAlpha(fadeIn ? 0.15f : 1f);
+                bubbleGroup.setScaleX(0.85f);
+                bubbleGroup.setScaleY(0.85f);
+                bubbleGroup.setTranslationY(72f * density);
+                bubbleGroup.animate().alpha(1f).scaleX(1f).scaleY(1f).translationY(0f)
+                        .setDuration(MOTION_FLIGHT + 150L).setInterpolator(ARRIVE).start();
             }
             gather.start();
         }
@@ -528,11 +530,17 @@ public final class MainActivity extends Activity {
         heading.setTextSize(24);
         form.addView(heading);
 
+        EditText server = field("服务器地址，如 chat.example.com:8888",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        server.setSingleLine(true);
+        server.setText(preferences().getString(PREF_SERVER, ""));
+        server.setContentDescription("服务器地址");
+        addSpaced(form, server, 14);
         EditText user = field("用户名", InputType.TYPE_CLASS_TEXT);
         user.setText(username);
         user.setSingleLine(true);
         user.setAutofillHints(View.AUTOFILL_HINT_USERNAME);
-        addSpaced(form, user, 14);
+        addSpaced(form, user, 8);
         EditText code = field("用户代码", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         code.setSingleLine(true);
         if (registering) addSpaced(form, code, 8);
@@ -552,6 +560,14 @@ public final class MainActivity extends Activity {
                 toast("请填写账号信息");
                 return;
             }
+            ChatConnection.Endpoint endpoint;
+            try {
+                endpoint = ChatConnection.Endpoint.parse(server.getText().toString());
+            } catch (IOException invalid) {
+                toast(invalid.getMessage());
+                return;
+            }
+            preferences().edit().putString(PREF_SERVER, endpoint.display()).apply();
             if (AccountSwitchPolicy.shouldClean(savedAccount == null ? null : savedAccount.username(), name)) {
                 // Stop the old account's push registration and drop its session before the new
                 // login starts, so a failed login cannot keep receiving the previous account.
@@ -580,7 +596,7 @@ public final class MainActivity extends Activity {
         int attempt = ++generation;
         showConnectionStatus(savedAccount == null ? "正在连接…" : "正在恢复连接…");
         new Thread(() -> {
-            try (ChatConnection session = ChatConnection.open()) {
+            try (ChatConnection session = ChatConnection.open(ChatConnection.Endpoint.parse(preferences().getString(PREF_SERVER, "")))) {
                 JSONObject identity = session.login(name, password, code);
                 String userCode = identity.getString("user_code");
                 String accountName = identity.getString("username");
@@ -953,7 +969,13 @@ public final class MainActivity extends Activity {
             appendMessage(row, live);
             scroll.followArrivals(live);
         } else if (!current.equals(previous)) {
-            renderMessages(false);
+            if (previous != null && current.withDelivery(previous.delivery()).equals(previous)) {
+                // Only the delivery state changed: update the status in place so the arriving bubble keeps animating.
+                TextView time = visibleMessageTimes.get(messageKey(current));
+                if (time != null) setMessageStatus(time, current, ownCode.equalsIgnoreCase(current.author()));
+            } else {
+                renderMessages(false);
+            }
         }
         return previous == null;
     }
@@ -2361,8 +2383,8 @@ public final class MainActivity extends Activity {
 
         ConversationScroll() {
             super(MainActivity.this);
-            movement.setDuration(MOTION_OPEN);
-            movement.setInterpolator(ARRIVE);
+            movement.setDuration(MOTION_FLIGHT + 200L);
+            movement.setInterpolator(new DecelerateInterpolator(2.4f));
             movement.addUpdateListener(animator -> scrollTo(0, (Integer) animator.getAnimatedValue()));
         }
 
@@ -3769,6 +3791,7 @@ public final class MainActivity extends Activity {
     private static final String PREF_BUBBLE = "motion_bubble";
     private static final String PREF_SCROLL = "motion_scroll";
     private static final String PREF_CARET = "motion_caret";
+    private static final String PREF_SERVER = "server_endpoint";
     /** 主题切换重建 Activity 后，下一次进入主页时改回设置页。 */
     private static boolean reopenSettingsAfterRecreate;
 

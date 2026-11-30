@@ -127,6 +127,19 @@ function motionForField(field: TextField, animateText: boolean, animateCaret: bo
   let textPainted = false;
   let caretPainted = false;
   let previous = '';
+  let caretPlaced = false;
+  let lastTransform = '';
+  let blink: Animation | undefined;
+  // Solid while moving, then blinks like a native caret once it settles.
+  const blinkCaret = () => {
+    blink?.cancel();
+    blink = undefined;
+    if (scaled(1) <= 0 || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    blink = caret.animate(
+      [{ opacity: 1 }, { opacity: 1, offset: 0.5 }, { opacity: 0, offset: 0.5 }, { opacity: 0 }],
+      { duration: 1060, delay: 500, iterations: Infinity }
+    );
+  };
   const repaint = () => {
     const text = canPaint && animateText && Boolean(mirror.firstElementChild || exits.firstChild);
     overlay.dataset.text = String(text);
@@ -182,8 +195,25 @@ function motionForField(field: TextField, animateText: boolean, animateCaret: bo
       const caretX = Math.max(0, Math.min(clientWidth - 2, point.left - origin.left - scrollLeft));
       const caretY = point.top - origin.top - scrollTop;
       hasCaret = point.height > 0 && caretY < clientHeight && caretY + point.height > 0;
+      const transform = 'translate(' + caretX + 'px, ' + caretY + 'px)';
       caret.style.height = point.height + 'px';
-      caret.style.transform = 'translate(' + caretX + 'px, ' + caretY + 'px)';
+      if (hasCaret && !caretPlaced) {
+        // First placement snaps into position instead of gliding in from the corner.
+        caret.style.transition = 'none';
+        caret.style.transform = transform;
+        void caret.offsetWidth;
+        caret.style.transition = '';
+        caretPlaced = true;
+        lastTransform = transform;
+        blinkCaret();
+      } else if (transform !== lastTransform) {
+        caret.style.transform = transform;
+        lastTransform = transform;
+        blinkCaret();
+      }
+      if (!hasCaret) caretPlaced = false;
+    } else {
+      caretPlaced = false;
     }
     repaint();
   };
