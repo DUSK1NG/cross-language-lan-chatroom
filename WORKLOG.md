@@ -60,6 +60,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 
 ## 日志
 
+## 2026-11-30 10:19 · 合并 UI/UX 改动（服务器地址输入与消息动画）
+
+- **执行者**：Sonnet 5.5（OpenCode）。
+- **做了什么**：把主工作区原有 6 个 UI/UX 改动提交为 `a42140a` 并 rebase 到最新 `master` 后推送。范围：`ChatConnection.java`（新增 `Endpoint.parse`，支持 `host`、`host:port`、`[IPv6]:port`，默认端口 8888）、`MainActivity.java`、`MotionEditText.java`、`MessageList.tsx`（`glideToBottom` 平滑滚动）、`inputMotion.ts`、`app.css`。
+- **验证**：`tsc6 --noEmit` 0 错误；`eslint src` 0 错误（1 条既有 `WorkspacePage.tsx` 警告）；`vitest run` 21 文件 / 197 项全过；`vite build` 成功；diff 扫描无公网 IP、真实域名或密钥（仅占位 `example.com`）；`a42140a` 的 CI 6/6 通过（含 Android debug 与 Rust JNI、React frontend）。Android 侧仅 `MainActivity.java:599` 一处 `ChatConnection.open(Endpoint)` 调用，已同步。
+- **下一步**：`v1.4.1-rc.1` 发布演练；通过后清理 `release` 环境已迁出的 7 个 secret，再打 `v1.4.1`。
+- **阻塞/待拍板**：真机手感需用户确认；发布演练与 secret 清理待用户批准；主工作区残留一个未跟踪的 `CON` 文件（未提交）。
+
 ## 2026-11-30 10:07 · 发布演练前补修：draft 作业缺少公钥变量
 
 - **执行者**：Sonnet 5.5（OpenCode）。
