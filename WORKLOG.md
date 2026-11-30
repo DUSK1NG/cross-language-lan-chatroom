@@ -60,6 +60,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 
 ## 日志
 
+## 2026-11-30 11:05 · 演练第三轮：签名器参数冲突，并把签名器测试纳入 CI
+
+- **执行者**：Sonnet 5.5（OpenCode）。
+- **做了什么**：第二轮演练里 Android 已通过，桌面（在线版）签名报 `the argument '--private-key <PRIVATE_KEY>' cannot be used with '--private-key-path <PRIVATE_KEY_PATH>'`。原因是 `sign.mjs` 把父进程环境原样传给 Tauri CLI，而工作流为 `sign.mjs` 准备了 `TAURI_SIGNING_PRIVATE_KEY`（值形式）；CLI 同时看到值参数与 `TAURI_SIGNING_PRIVATE_KEY_PATH`（路径形式）就互相排斥。已抽出 `signerEnv()`，子进程环境里删掉 `TAURI_SIGNING_PRIVATE_KEY`，只保留路径与密码。
+- **附带发现**：`tools/release-signing/test/sign.test.mjs` 从未进入 CI，这也是该冲突能一直存在的原因。已在 `ci.yml` 前端作业加入 `node --test ../tools/release-signing/test/sign.test.mjs`。
+- **验证**：`node --test tools/release-signing/test/sign.test.mjs` 13/13（新增 2 项：值形式必须被剥离、密码缺省为空串）；`release-workflow.test.mjs` 18/18；提交 `8efd5a6` 已推送，CI 正在跑。
+- **下一步**：CI 绿后打第三轮 `v1.4.1-rc.1`；若桌面签名通过，接着验证 `checksums`、两个 `sign-sums` 与 `draft`。
+- **阻塞/待拍板**：无新增。
+
 ## 2026-11-30 10:52 · 演练第二轮：补修桌面冒烟超时与签名器预检
 
 - **执行者**：Sonnet 5.5（OpenCode）。
