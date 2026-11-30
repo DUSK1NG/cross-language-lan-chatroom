@@ -60,6 +60,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 
 ## 日志
 
+## 2026-11-30 10:35 · 发布演练第一轮：暴露并修复两个只在 release 路径出现的缺陷
+
+- **执行者**：Sonnet 5.5（OpenCode）。
+- **做了什么**：推 `v1.4.1-rc.1` → 自动批准 4 个环境门禁 → 演练在构建阶段失败，两个原因互相独立：
+  1. **桌面签名缺依赖**：`sign.mjs` 调用 `tools/release-signing/node_modules/@tauri-apps/cli/tauri.js`，但 `desktop` 作业只装了 `frontend` 依赖，签名步骤报 `Cannot find module ... tauri.js`。`sign-sums-*` 作业装了，桌面作业漏装。已在 `desktop` 作业补 `pnpm --dir tools/release-signing install --frozen-lockfile`，并加静态断言「安装必须在签名之前」。
+  2. **Android release 依赖锁缺口**：`releaseRuntimeClasspath` 解析出 `org.jetbrains.kotlin:kotlin-stdlib-common:2.2.10`，但 `android/app/gradle.lockfile` 只把它登记在 `debugRuntimeClasspath` 等配置。CI 只跑 `assembleDebug`，所以一直没发现。已在锁文件补 `releaseRuntimeClasspath`，并在 `ci.yml` 的 Android 作业加 `:app:dependencies --configuration releaseRuntimeClasspath`，让 CI 覆盖 release 解析。
+- **验证**：`node --test scripts/tests/release-workflow.test.mjs` 18/18；静态扫描锁文件后，debug 运行时与 release 运行时的差集只剩刚补齐的那一条（已为 0 缺项）；`22efc26` 已推送，CI 正在跑（含新增的 release 锁解析步骤）。
+- **下一步**：CI 绿后重新打 `v1.4.1-rc.1` 跑第二轮演练；通过后删草稿与 tag，再清 `release` 环境 7 个旧 secret。
+- **阻塞/待拍板**：无新增；仍等真机手感确认与新服务器。
+
 ## 2026-11-30 10:19 · 合并 UI/UX 改动（服务器地址输入与消息动画）
 
 - **执行者**：Sonnet 5.5（OpenCode）。
