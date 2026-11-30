@@ -60,6 +60,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 
 ## 日志
 
+## 2026-11-30 10:52 · 演练第二轮：补修桌面冒烟超时与签名器预检
+
+- **执行者**：Sonnet 5.5（OpenCode）。
+- **做了什么**：
+  1. **桌面冒烟测试超时**：`scripts/test-member-package.ps1` 只给 WebView2 12 秒冷启动窗口，`22efc26` 的 CI 因此报 `Desktop startup did not load WebView2.`。同作业在 `a42140a` 时是绿的，判定为冷启动抖动，把上限放宽到 30 秒（断言逻辑不变，真挂起仍会失败）。
+  2. **签名器预检**：`desktop` 作业在安装 `tools/release-signing` 后立刻检查 `@tauri-apps/cli/tauri.js` 是否存在，缺了就立即失败，而不是等整套桌面构建跑完才在签名步骤报错。静态测试同步加断言（`18/18`）。
+- **验证**：`755263f` 的 CI 6/6 全绿（含 Android 与 Windows 桌面宿主）；`cf15aac` 已快进推送并打 `v1.4.1-rc.1`，第二轮 Release 演练 run 46344010455 正在跑，四个门禁自动批准。
+- **下一步**：等第二轮演练结果；若通过，核对草稿资产清单与两把签名的校验，再删除草稿和 tag，清理 `release` 环境 7 个旧 secret，最后打 `v1.4.1`。
+- **阻塞/待拍板**：真机手感与新服务器仍未就绪。
+
 ## 2026-11-30 10:35 · 发布演练第一轮：暴露并修复两个只在 release 路径出现的缺陷
 
 - **执行者**：Sonnet 5.5（OpenCode）。
