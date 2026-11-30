@@ -12,10 +12,10 @@
 5. 超过约 300 行时，把最早的条目移到 `docs/archive/worklog-YYYY.md`，本文件保留链接。
 6. 每次完成一项项目修改后，主代理把改动范围与验证结果交给 gpt-6-luna 子代理，由其在日志顶部记录，主代理核对；工作日志写入本身无需递归触发。
 
-## 接手摘要（更新：2026-11-29 23:20，仅追加了下面两条「11-29 补记」，其余沿用 11-27 的描述）
+## 接手摘要（更新：2026-11-30 10:07，保留 11-27 的描述，补记见下）
 
 - **11-29 补记**：1.4.1 安全整改与运维工具已合并。原先 CI 唯一失败的 `Supply chain`（OSV 扫描）已在 `b65680e` 修复，该提交 CI 6/6 通过（见 11-29 23:56 条目）。1.4.1 尚未发版，最新 tag 仍是 `v1.4.0`。
-- **11-30 补记**：已做一次生产库迁移前备份并校验；生产服务器计划更换；旧构建产物已清理（见最上一条）。
+- **11-30 补记**：已做一次生产库迁移前备份并校验；发布环境已拆分并接线（LAN 沿用 `release`，在线/Android/发布各自独立），curve25519-dalek 升到 5.1.0 修复 RUSTSEC-2026-0620；生产服务器计划更换；旧构建产物已清理（见 11-30 00:20 条目）。发布演练与 `release` 旧 secret 清理待做。
 - **11-29 补记**：下面「Git」「待办」「构建与测试状态」三条写于 11-27，已过时，以日志最上一条为准。
 
 - **项目**：Windows 聊天程序。局域网版 = 房主本机开房（TLS/TCP 8888 + UDP 38888 发现 + SQLite）；在线版 = 独立 Rust 服务器（账号、私信、离线消息、Android APK、FCM 推送）。桌面 = Tauri 2 + WebView2 + React；服务端、协议、桌面核心、Android JNI 传输均为 Rust。
@@ -59,6 +59,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 - 机器时区 Asia/Taipei，日志时间用本地时间。
 
 ## 日志
+
+## 2026-11-30 10:07 · 发布演练前补修：draft 作业缺少公钥变量
+
+- **执行者**：Sonnet 5.5（OpenCode）。
+- **做了什么**：静态审计发布工作流时发现 `draft` 作业验证资产签名时读取 `LANCHAT_UPDATER_PUBLIC_KEY` / `LANCHAT_ONLINE_UPDATER_PUBLIC_KEY`，但这两个仓库变量只传给了 `desktop` 作业。这样所有构建和签名都成功后，draft 仍会在 `verify-release-assets.mjs` 处因 `LANCHAT_UPDATE_PUBLIC_KEY is not set` 失败。已在 `draft.env` 补上两个变量，并在 `release-workflow.test.mjs` 增加断言；另用脚本扫描全部 `$env:` 读取，未再发现未绑定变量。
+- **验证**：`node --test scripts/tests/release-workflow.test.mjs` 17/17；YAML 解析通过，`draft.env` 含 `RELEASE_VERSION` 与两个公钥变量；`9cfa0da` 的 CI 6/6 通过。
+- **下一步**：用 `v1.4.1-rc.1` 做发布演练（创建草稿，不发布），确认 LAN、在线、Android 三条签名路径都能签出资产；通过后删除 `release` 环境里已迁出的 7 个 secret，再打 `v1.4.1`。
+- **阻塞/待拍板**：发布演练与 secret 清理需用户确认；UI/UX 改动仍在主工作区未提交。
 
 ## 2026-11-30 09:57 · 修复发布环境与签名接线，升级 curve25519-dalek
 
