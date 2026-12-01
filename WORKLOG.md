@@ -62,6 +62,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 
 ## 日志
 
+## 2026-12-01 17:45 · 人格提示词账号同步，批次 1：协议、服务端、AstrBot 插件
+
+- **执行者**：Claude Sonnet 5.5（Kiro Crew worker），worktree `.worktrees/persona-sync`，分支 `feat/persona-account-sync`（基于 `origin/master` `dbbf597`）。
+- **做了什么**：`protocol-rust` 新增 capability `online-bot-persona-sync-v1`、人格数据结构与限制常量。`server-rust` 迁移到 `user_version` 7，新建 `online_bot_personas` 表；新增 `server-rust/src/online/personas.rs`，实现 owner 的 `bot_persona_save/get/list/delete` 与机器人账号的 `bot_persona_index/fetch`；系统提示词和自定义出错回复用 `BotKey` 以 AAD `lan-chat-astrbot-persona-v1\0{owner}\0{persona_id}\0{列名}` 分别加密；`BotKey` 的加解密抽出带 AAD 参数的 `seal_with_aad/open_with_aad`，原 OpenAPI Key 的 AAD 不变。`main.rs` 仅在客户端声明且服务端有密钥文件时下发 capability。`integrations/astrbot_plugin_lan_chat/main.py` 新增 `persona_sync_interval`（默认 300，最小 60，0 关闭，仅在线模式），定时 index → 比较修订号 → fetch → 写入 AstrBot 中每个 owner 一个的人格文件夹 `LAN Chat {owner}`：同名人格不在该文件夹内（含系统的 `default` 和管理员自建人格）时不改写，抛错并记日志；`docs/release-runbook.md` 更新「AstrBot 手动接入」。
+- **AstrBot 接口依据**：AstrBot v4.29.4（最新正式版；v4.30.0-beta.* 是测试版）。`astrbot/core/persona_mgr.py` 的 `PersonaManager.get_all_personas()`、`create_persona(persona_id, system_prompt, ..., custom_error_message=None)`、`update_persona(persona_id, system_prompt=None, ..., custom_error_message=NOT_GIVEN)`；文件夹接口：`get_all_folders()`（`persona_mgr.py:311`）、`create_folder(name, parent_id=None, …)`（`:285`，返回 `PersonaFolder`，字段 `folder_id`/`name` 见 `astrbot/core/db/po.py:117-138`）、`create_persona(…, folder_id=None, …)`（`:385-395`）；`Persona.folder_id` 见 `po.py:171`。管理器来自 `astrbot/core/star/context.py` 的 `Context.persona_manager`。平台适配器构造时拿不到 `Context`（`astrbot/core/platform/manager.py`：`cls_type(platform_config, self.settings, self.event_queue)`），所以由同一模块里的 `LanChatPlugin.__init__(context, config)` 把 `context.persona_manager` 存进模块变量，适配器写入时读取。
+- **验证**：`cargo test --locked -p lan-chat-server --features test-hooks --bin lan-chat-server` 111 项通过；`--test online_hardening` 4 项通过；`cargo test -p lan-chat-protocol` 通过；`cargo +stable clippy --locked -p lan-chat-protocol -p lan-chat-server --all-targets --features lan-chat-server/test-hooks -- -D warnings` 通过；`python -m unittest test_persona_sync` 1 项通过（用假的 AstrBot 模块和假的人格管理器，含文件夹）。审查后修改（M1：人格只写入各 owner 自己的文件夹，`default` 和他人同名人格不被 update；M2：AAD 加列名，无需数据迁移，因尚未部署）后重跑：server 111 项、`online_hardening` 4 项、clippy `-D warnings` 均通过。新增测试 5 个：`personas::tests::bot_fetches_owner_persona_and_database_holds_no_plaintext`、`personas::tests::persona_access_stale_revision_and_count_limit_are_rejected`、`online::tests::migration_to_v7_adds_personas_and_keeps_bot_settings`、`online_hardening::persona_sync_capability_and_commands_require_a_bot_key`、`test_persona_sync.PersonaSyncTest.test_writes_only_when_revision_changes_and_only_to_its_own_folder`。两个旧的迁移测试（`bot_settings_follow_account_and_reject_stale_writes`、`migration_5_to_6_...`）因版本升到 7，补了 `DROP TABLE online_bot_personas` 并把期望版本改为 7。
+- **未验证**：没有在真实 AstrBot 上运行插件；写入接口只对照了 v4.29.4 源码。Android 和桌面客户端不在本批。
+- **未做**：桌面端和 Android 的“保存到账号”与机器人账号编号字段（批次 2）；部署。插件的 Python 测试没有接入 CI。
+- **下一步**：PR 必需检查通过、独立审查后合并；服务端部署要先配置 `--bot-key-file`，回滚时旧二进制忽略新表。
+- **阻塞与需要人拍板的事**：无。
+
 ## 2026-12-01 15:28 · 发布准备：版本号 1.4.1 → 1.4.2
 
 - **执行者**：Claude Sonnet 5.5（Kiro Crew worker），worktree `.worktrees/release-v142`，分支 `chore/release-v1.4.2`（基于 `origin/master` `c6392ed`）。

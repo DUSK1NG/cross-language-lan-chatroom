@@ -1,6 +1,7 @@
 pub(crate) mod auth;
 pub(crate) mod files;
 mod io;
+mod personas;
 mod social;
 pub(crate) mod storage;
 mod transfer;
@@ -418,6 +419,8 @@ impl Online {
                     },
                 );
             }
+            "bot_persona_save" | "bot_persona_get" | "bot_persona_list" | "bot_persona_delete"
+            | "bot_persona_index" | "bot_persona_fetch" => self.persona(id, identity, request)?,
             "group_list" | "group_create" | "group_detail" | "group_send" | "group_history"
             | "group_leave" | "group_invite" | "group_kick" | "group_role" | "group_transfer"
             | "group_update" | "group_announce" | "group_dissolve" => {
@@ -727,36 +730,50 @@ impl BotKey {
     }
 
     fn seal(&self, owner: &str, endpoint: &str, key: &str) -> Result<Vec<u8>> {
+        self.seal_with_aad(
+            &format!("lan-chat-astrbot-key-v1\0{owner}\0{endpoint}"),
+            key,
+        )
+    }
+
+    fn open(&self, owner: &str, endpoint: &str, ciphertext: Vec<u8>) -> Result<String> {
+        self.open_with_aad(
+            &format!("lan-chat-astrbot-key-v1\0{owner}\0{endpoint}"),
+            ciphertext,
+        )
+    }
+
+    fn seal_with_aad(&self, aad: &str, plaintext: &str) -> Result<Vec<u8>> {
         let mut nonce = [0; NONCE_LEN];
         SystemRandom::new()
             .fill(&mut nonce)
-            .map_err(|_| anyhow!("无法生成 AstrBot 密钥加密随机数"))?;
-        let mut ciphertext = key.as_bytes().to_vec();
+            .map_err(|_| anyhow!("无法生成 AstrBot 同步加密随机数"))?;
+        let mut ciphertext = plaintext.as_bytes().to_vec();
         self.0
             .seal_in_place_append_tag(
                 Nonce::assume_unique_for_key(nonce),
-                Aad::from(format!("lan-chat-astrbot-key-v1\0{owner}\0{endpoint}")),
+                Aad::from(aad),
                 &mut ciphertext,
             )
-            .map_err(|_| anyhow!("无法加密 AstrBot OpenAPI Key"))?;
+            .map_err(|_| anyhow!("无法加密 AstrBot 同步数据"))?;
         Ok([nonce.as_slice(), &ciphertext].concat())
     }
 
-    fn open(&self, owner: &str, endpoint: &str, mut ciphertext: Vec<u8>) -> Result<String> {
+    fn open_with_aad(&self, aad: &str, mut ciphertext: Vec<u8>) -> Result<String> {
         let (nonce, data) = ciphertext
             .split_at_mut_checked(NONCE_LEN)
-            .context("AstrBot 密钥密文格式无效")?;
+            .context("AstrBot 同步密文格式无效")?;
         let plaintext = self
             .0
             .open_in_place(
                 Nonce::try_assume_unique_for_key(nonce)
-                    .map_err(|_| anyhow!("AstrBot 密钥随机数无效"))?,
-                Aad::from(format!("lan-chat-astrbot-key-v1\0{owner}\0{endpoint}")),
+                    .map_err(|_| anyhow!("AstrBot 同步随机数无效"))?,
+                Aad::from(aad),
                 data,
             )
-            .map_err(|_| anyhow!("无法验证 AstrBot 密钥密文"))?;
+            .map_err(|_| anyhow!("无法验证 AstrBot 同步密文"))?;
         Ok(std::str::from_utf8(plaintext)
-            .context("AstrBot 密钥格式无效")?
+            .context("AstrBot 同步数据格式无效")?
             .into())
     }
 }
@@ -941,7 +958,9 @@ mod tests {
         let store = Store::open(&database)?;
         store
             .0
-            .execute_batch("DROP TABLE online_bot_settings; PRAGMA user_version=3;")?;
+            .execute_batch(
+                "DROP TABLE online_bot_settings; DROP TABLE online_bot_personas; PRAGMA user_version=3;",
+            )?;
         for code in ["alice", "bobby"] {
             store.0.execute(
                 "INSERT INTO accounts (username,normalized_username,user_code,normalized_code,password_hash,created_at) VALUES (?1,?1,?1,?1,'fixture','')",
@@ -1112,6 +1131,47 @@ mod tests {
     }
 
     #[test]
+    fn migration_to_v7_adds_personas_and_keeps_bot_settings() -> Result<()> {
+        let database =
+            std::env::temp_dir().join(format!("lan-chat-persona-migrate-{}.db", Uuid::new_v4()));
+        let store = Store::open(&database)?;
+        store.0.execute(
+            "INSERT INTO online_bot_settings(user_code,revision,settings) VALUES ('alice',3,'{\"endpoint\":\"\"}')",
+            [],
+        )?;
+        store
+            .0
+            .execute_batch("DROP TABLE online_bot_personas; PRAGMA user_version=6;")?;
+        drop(store);
+
+        let store = Store::open(&database)?;
+        assert_eq!(
+            store
+                .0
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
+            7
+        );
+        assert_eq!(
+            store.0.query_row(
+                "SELECT revision,settings FROM online_bot_settings WHERE user_code='alice'",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            )?,
+            (3, "{\"endpoint\":\"\"}".to_string())
+        );
+        assert_eq!(
+            store
+                .0
+                .query_row("SELECT COUNT(*) FROM online_bot_personas", [], |row| row
+                    .get::<_, i64>(0))?,
+            0
+        );
+        drop(store);
+        fs::remove_file(database)?;
+        Ok(())
+    }
+
+    #[test]
     fn online_recall_allows_only_the_author() -> Result<()> {
         let database = std::env::temp_dir().join(format!("lan-chat-recall-{}.db", Uuid::new_v4()));
         let store = Store::open(&database)?;
@@ -1271,7 +1331,7 @@ mod tests {
             store
                 .0
                 .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
-            6
+            7
         );
         assert_eq!(
             store

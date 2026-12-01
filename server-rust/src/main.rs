@@ -26,8 +26,8 @@ use lan_chat_protocol::{
     ONLINE_GROUPS, ONLINE_IMAGES, ONLINE_MESSAGE_EDIT, ONLINE_SOCIAL, read_message, write_message,
 };
 use lan_chat_protocol::{
-    ONLINE_BOT_KEY_SYNC, ONLINE_BOT_SETTINGS, ONLINE_GROUP_ATTACHMENTS, ONLINE_GROUP_MANAGEMENT,
-    ONLINE_HISTORY_PAGES,
+    ONLINE_BOT_KEY_SYNC, ONLINE_BOT_PERSONA_SYNC, ONLINE_BOT_SETTINGS, ONLINE_GROUP_ATTACHMENTS,
+    ONLINE_GROUP_MANAGEMENT, ONLINE_HISTORY_PAGES,
 };
 use online::{
     AuthConfig, AuthControl, DEFAULT_FILE_IO_CONCURRENCY, FileIoService, Online, OnlineLimits,
@@ -762,6 +762,10 @@ async fn serve(
         .capabilities
         .iter()
         .any(|value| value == ONLINE_BOT_KEY_SYNC);
+    let bot_persona_sync = request
+        .capabilities
+        .iter()
+        .any(|value| value == ONLINE_BOT_PERSONA_SYNC);
 
     let id = Uuid::new_v4();
     let (tx, mut outgoing) = mpsc::channel(256);
@@ -837,6 +841,9 @@ async fn serve(
         if bot_key_sync && bot_sync_supported {
             capabilities.push(ONLINE_BOT_KEY_SYNC.into());
         }
+    }
+    if bot_persona_sync && bot_sync_supported {
+        capabilities.push(ONLINE_BOT_PERSONA_SYNC.into());
     }
 
     let session_result: Result<()> = async {

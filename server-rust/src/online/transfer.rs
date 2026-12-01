@@ -1978,6 +1978,7 @@ mod tests {
         store.0.execute_batch(
             "DROP INDEX IF EXISTS idx_chat_messages_pending_target;
              DROP INDEX IF EXISTS idx_chat_messages_pending_created;
+             DROP TABLE online_bot_personas;
              PRAGMA user_version=5;",
         )?;
         drop(store);
@@ -1986,7 +1987,7 @@ mod tests {
         let version: i64 = reopened
             .0
             .pragma_query_value(None, "user_version", |row| row.get(0))?;
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
 
         // Seed realistic delivered + pending rows and run EXPLAIN QUERY PLAN on exact production queries.
         {

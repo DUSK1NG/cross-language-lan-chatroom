@@ -57,6 +57,20 @@ pub(crate) fn migrate_schema(db: &Connection) -> Result<()> {
         )?;
         db.pragma_update(None, "user_version", 6)?;
     }
+    if version < 7 {
+        db.execute_batch(
+            "CREATE TABLE online_bot_personas (
+                 owner_code TEXT NOT NULL,
+                 persona_id TEXT NOT NULL,
+                 bot_user_code TEXT NOT NULL,
+                 revision INTEGER NOT NULL,
+                 system_prompt BLOB NOT NULL,
+                 custom_error_message BLOB NOT NULL,
+                 PRIMARY KEY(owner_code, persona_id)
+             );",
+        )?;
+        db.pragma_update(None, "user_version", 7)?;
+    }
     Ok(())
 }
 
