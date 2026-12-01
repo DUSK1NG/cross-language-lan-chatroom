@@ -915,20 +915,22 @@ public final class MainActivity extends Activity {
             }
             case "message_recalled" -> {
                 String recalledId = packet.getString("message_id");
-                confirmText(recalledId);
+                // Servers that name the sender let us recall only that sender's message; older ones send no user_code.
+                String recalledBy = recalledBy(packet);
+                if (recalledBy.isEmpty() || ownCode.equalsIgnoreCase(recalledBy)) confirmText(recalledId);
                 boolean changed = false;
                 boolean activeChanged = false;
                 for (Map.Entry<String, Map<String, ChatMessage>> entry : histories.entrySet()) {
                     Map<String, ChatMessage> history = entry.getValue();
                     for (String identifier : new ArrayList<>(history.keySet())) {
                         ChatMessage prior = history.get(identifier);
-                        if (prior == null || prior.recalled() || !prior.id().equals(recalledId)) continue;
+                        if (prior == null || prior.recalled() || !recalls(prior, recalledId, recalledBy)) continue;
                         history.put(identifier, prior.withRecalled());
                         changed = true;
                         if (active != null && key(active.code()).equals(entry.getKey())) activeChanged = true;
                     }
                 }
-                if (selectedQuote != null && selectedQuote.id().equals(recalledId)) {
+                if (selectedQuote != null && recalls(selectedQuote, recalledId, recalledBy)) {
                     selectedQuote = null;
                     quoteBar.setVisibility(View.GONE);
                 }
@@ -1037,6 +1039,16 @@ public final class MainActivity extends Activity {
         return new ChatMessage(packet.getString("message_id"), author, packet.optString("username", author),
                 recalled ? RECALLED_TEXT : packet.getString("content"), recalled ? 0 : size, time,
                 packet.optString("delivery_state"), packet.optLong("revision"), recalled, attachment);
+    }
+
+    /** The sender named by a recall event; absent or JSON null (optString would give "null") means none. */
+    static String recalledBy(JSONObject packet) throws JSONException {
+        return packet.isNull("user_code") ? "" : packet.getString("user_code");
+    }
+
+    /** A recall names a message id and, from current servers, its sender; an empty sender matches on the id alone. */
+    static boolean recalls(ChatMessage message, String recalledId, String recalledBy) {
+        return message.id().equals(recalledId) && (recalledBy.isEmpty() || message.author().equalsIgnoreCase(recalledBy));
     }
 
     private static ChatMessage mergeMessage(ChatMessage prior, ChatMessage received) {
