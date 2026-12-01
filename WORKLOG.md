@@ -71,6 +71,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 - **下一步**：S4（MLS 控制帧房间约束与清理）在本 PR 合并后基于 `lan/mls.rs` 开工；合并后重跑 `cargo audit`。
 - **阻塞/待拍板**：无。
 
+## 2026-12-01 11:05 · Android UI/UX：通知文案与图标、复制反馈、传输取消（审查 UI-2、UI-4、UI-5）
+
+- **执行者**：Claude Sonnet 5.5（Kiro Crew worker），worktree `.worktrees/android-ux`，分支 `feat/android-ux-notify-cancel`。
+- **做了什么**：只改安卓客户端（`MainActivity.java`、`MessagePushService.java`、`ChatConnection.java`、`res/drawable/ic_notification.xml`），不改服务端和协议。
+  - UI-2：通知小图标换成应用自己的单色矢量图；解锁后标题是本机已知的联系人/群名（`MessagePushService.rememberNames` 在收到联系人、群列表和私聊时写入偏好键 `peer-name:<账号>:<对方>`，退出登录时随 `clearLocalData` 删除），正文仍是固定的「收到新消息/收到新群消息」；`VISIBILITY_PRIVATE` + `setPublicVersion`，锁屏只显示「LAN Chat · 收到新消息」。推送载荷不变，仍不含正文和名字；未知名字时标题回退为「LAN Chat」。
+  - UI-4：`Build.VERSION.SDK_INT < 33` 时复制后 toast「已复制」。
+  - UI-5：文件上传/下载的传输条加「取消」按钮（图片发送没有，图片分块无确认，没有干净的停止点）。`ChatConnection.uploadAttachment/downloadAttachment` 在分块之间检查取消标志，抛 `ChatConnection.Cancelled`；调用方删除 `upload-*.part`/`download-*.part`，传输条收起，之后可以再次发送。
+- **服务端对取消上传的处理（读代码，未运行）**：协议里已有 `dm_file_cancel`（`server-rust/src/online.rs`、`online/transfer.rs` `cancel_file`），删除发送者尚未发布的上传行、分块和 `.partial` 文件；客户端取消上传时先发它。若这条请求失败（断线等），上传行留在服务端，`expires` 为 init 后 24 小时，之后由 `cleanup` 删除；在此期间它计入每账号待发布上限（默认 `file_max_pending_per_owner` = 4）。这种情况下界面提示「服务器上未完成的上传会在 24 小时内自动清除」。下载取消服务端没有状态。
+- **验证**：新增 `NotificationContentTest`（解锁标题为对方名字、锁屏版本通用文案、`VISIBILITY_PRIVATE`）；`LogoutDataTest` 补了 `peer-name:` 键的清理断言。取消的两条路径（`ChatConnection` 需要真实 TLS 连接）、复制 toast、传输条按钮均无自动化测试。本机无 JDK/Android SDK，未本机构建，以 CI 为准；通知外观、传输取消均未在真机验证。
+- **下一步**：独立审查后合并。
+- **阻塞/待拍板**：无。
+
 ## 2026-12-01 08:58 · Android：自己发出的气泡入场动效被回显重绘打断
 
 - **执行者**：Claude Sonnet 5.5（Kiro Crew worker），worktree `.worktrees/android-bubble`，分支 `fix/android-self-bubble-motion`。
