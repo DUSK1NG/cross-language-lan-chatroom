@@ -1,3 +1,6 @@
+import { invoke, isTauri } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+
 import { installDesktopRuntime } from '../app/runtimeBridge';
 import type { AttachmentEvent, BridgeCommand, BridgeError, BridgeState, ChatBridgeClient, CommandResult } from './types';
 
@@ -67,12 +70,11 @@ export function createFakeBridge(initialState: BridgeState): FakeChatBridge {
 }
 
 export function hasDesktopBridge(): boolean {
-  return Boolean(window.__TAURI__?.core.invoke && window.__TAURI__?.event.listen);
+  return isTauri();
 }
 
 export async function createDesktopBridge(): Promise<ChatBridgeClient> {
-  const tauri = window.__TAURI__;
-  if (!tauri) throw new Error('桌面服务未连接');
+  if (!isTauri()) throw new Error('桌面服务未连接');
 
   const stateListeners = new Set<(state: BridgeState) => void>();
   const resultListeners = new Set<(result: CommandResult) => void>();
@@ -86,7 +88,7 @@ export async function createDesktopBridge(): Promise<ChatBridgeClient> {
 
   let state: BridgeState | undefined;
   const register = <T,>(name: string, handler: (event: T) => void) =>
-    tauri.event.listen<T>(name, ({ payload }) => handler(payload));
+    listen<T>(name, ({ payload }) => handler(payload));
   const registrations = await Promise.allSettled([
     register<BridgeState>('chat:state', (payload) => {
       const next = validateState(payload);
@@ -105,7 +107,7 @@ export async function createDesktopBridge(): Promise<ChatBridgeClient> {
     for (const registration of registrations) {
       if (registration.status === 'rejected') throw registration.reason;
     }
-    const initialState = validateState(await tauri.core.invoke<BridgeState>('chat_state'));
+    const initialState = validateState(await invoke<BridgeState>('chat_state'));
     state ??= initialState;
   } catch (error) {
     for (const registration of registrations) {
@@ -113,12 +115,12 @@ export async function createDesktopBridge(): Promise<ChatBridgeClient> {
     }
     throw error;
   }
-  installDesktopRuntime(tauri);
+  installDesktopRuntime();
 
   return {
     currentStateJson: () => JSON.stringify(state),
     dispatch: (command) => {
-      void tauri.core.invoke('chat_dispatch', { json: JSON.stringify(command) }).catch((error: unknown) => {
+      void invoke('chat_dispatch', { json: JSON.stringify(command) }).catch((error: unknown) => {
         const failure: BridgeError = { code: 'desktop_dispatch', message: String(error), retryable: false, source: 'bridge', commandId: command.id };
         resultListeners.forEach((listener) => listener({ id: command.id, ok: false, error: failure }));
       });

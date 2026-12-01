@@ -154,6 +154,9 @@ pub struct Login {
     pub password: String,
     pub register: bool,
     pub host: bool,
+    /// 首次连接发现的房主时，`form.ca_file` 指向信任目录外的临时证书；
+    /// TLS 与登录成功后移到这个 trusted-hosts 路径，会话未成功结束则删除临时证书。
+    pub trust: Option<PathBuf>,
 }
 
 impl Client {
@@ -266,8 +269,13 @@ impl Client {
 
         let token = host.as_ref().map_or("", |(_, token)| token.as_str());
         tokio::select! {
-            () = self.maintain_connection(login, &network, outgoing, &connectivity, token) => (),
+            () = self.maintain_connection(&mut login, &network, outgoing, &connectivity, token) => (),
             _ = &mut stopped => (),
+        }
+        if login.trust.is_some()
+            && let Err(error) = std::fs::remove_file(&login.form.ca_file)
+        {
+            self.report("trust_cleanup", &error.to_string(), "controller", "");
         }
         connectivity.send_replace(None);
         network.requests.lock().expect("session requests").clear();
@@ -280,7 +288,7 @@ impl Client {
 
     async fn maintain_connection(
         &self,
-        login: Login,
+        login: &mut Login,
         network: &Network,
         mut outgoing: mpsc::Receiver<Message>,
         connectivity: &watch::Sender<Option<u64>>,
@@ -293,7 +301,7 @@ impl Client {
             epoch += 1;
             let error = match self
                 .connection(
-                    &login,
+                    login,
                     network,
                     &mut outgoing,
                     token,
@@ -343,7 +351,7 @@ impl Client {
 
     async fn connection(
         &self,
-        login: &Login,
+        login: &mut Login,
         network: &Network,
         outgoing: &mut mpsc::Receiver<Message>,
         host_token: &str,
@@ -434,6 +442,12 @@ impl Client {
                     .any(|cap| cap == ONLINE_ACCOUNTS),
             "服务器不支持在线账号"
         );
+        if let Some(path) = login.trust.take() {
+            std::fs::create_dir_all(path.parent().expect("trusted certificate parent"))?;
+            std::fs::rename(&login.form.ca_file, &path)?;
+            login.form.ca_file = path;
+        }
+        let form = &login.form;
         // 只有服务端回显了心跳能力才启用；旧服务端（含 Go 版）保持原行为。
         let heartbeat = response
             .capabilities

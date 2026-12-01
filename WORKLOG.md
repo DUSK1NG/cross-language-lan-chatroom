@@ -62,6 +62,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 
 ## 日志
 
+## 2026-12-01 08:15 · 桌面端 IPC 安全修复（审查报告 D1、L1、L2、L3）
+
+- **执行者**：Claude Opus 5.5（Kiro Crew worker），worktree `.worktrees/desktop-ipc`，分支 `fix/desktop-ipc-drop`。
+- **做了什么**：
+  1. D1：`apps/desktop/src-tauri/src/main.rs` 监听 `WindowEvent::DragDrop`，把拖放路径登记进 `Client::register_drop`，只向前端发 `chat:drop {dropId, position}`；`crates/client-core/src/lib.rs` 的 `onlineFile.dropUpload` 只接受 `dropId`，任何一次调用都会让登记作废，载荷不再有 `paths`。前端 `runtimeBridge.ts`、`Composer.tsx` 改为传 id。
+  2. L1：`tauri.conf.json` 关闭 `withGlobalTauri`；`chatBridge.ts`、`runtimeBridge.ts` 改用 `@tauri-apps/api/core`、`event`（新增依赖 `@tauri-apps/api` 2.12.5，与 `tauri` 2.12.7 同属 2.12）。
+  3. L2：`session.connectDiscoveredHost` 对未信任主机要求载荷 `fingerprintSha256` 等于发现到的指纹；证书先写到数据目录的 `.pending-host-*.crt`，TLS 与登录成功后才移入 `trusted-hosts`（`session.rs`），会话未成功结束时删除。顺带修正 `stop_session` 重建状态时丢失 trusted-hosts 目录的问题（否则断开后发现的证书路径变成相对路径）。
+  4. L3：`diagnostics.frontendError` 在 Rust 侧只写 `name`、`stack`，各截断到 2048 字节。
+- **验证**：`cargo test -p lan-chat-client-core --locked` 11/11（新增 3 项：拖放 id、发现主机指纹与握手失败、前端错误日志）；`cargo clippy -p lan-chat-client-core --all-targets --locked -- -D warnings` 通过；`cargo fmt --all -- --check` 通过；前端 `tsc6 --noEmit`、`eslint`、Vitest 198/198、`vite build` 通过。`lan-chat-desktop`（`main.rs`）本机无头环境不能构建，以 CI Windows desktop 作业为准。真机拖放、首次连接成功后证书移入 trusted-hosts 未手动验证。
+- **下一步**：PR 交另一会话审查，通过后合并。
+- **阻塞/待拍板**：无。
+
 ## 2026-11-30 15:42 · 合并主 worktree 遗留的 UI 动画与文档清理
 
 - **执行者**：Sonnet 5.5（OpenCode）。
