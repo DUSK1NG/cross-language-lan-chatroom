@@ -62,7 +62,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 
 ## 日志
 
-## 2026-12-01 08:50 · LAN 审批前设备校验限流、未绑定会话私聊历史、附件磁盘上限（审查 S2/S3/S5）
+## 2026-12-01 08:17 · LAN 审批前设备校验限流、未绑定会话私聊历史、附件磁盘上限（审查 S2/S3/S5）
 
 - **执行者**：Claude（Kiro Crew worker），分支 `fix/lan-host-auth-limits`。
 - **做了什么**：
