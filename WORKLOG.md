@@ -62,15 +62,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 
 ## 日志
 
-## 2026-12-01 09:50 · MLS 身份校验入库，并补握手后断开计失败的回归测试
-
-- **执行者**：Sonnet 5.5（Kiro Crew worker）。
-- **做了什么**：把 11-30 另一会话留在主 worktree 的未提交改动里「MLS 身份校验」部分单独提成 PR：客户端 `crates/client-core/src/mls.rs`、`transfers.rs` 在添加成员时校验 KeyPackage 凭据与预期用户代码一致，解密附件清单时校验 MLS 发送者与服务端标注的发送者一致；服务端 `server-rust/src/lan/mls.rs` 发布 KeyPackage 时用 `mls-rs` 的 ExternalClient 校验签名并要求凭据与发布者一致，`server-rust/Cargo.toml` 与 `Cargo.lock` 新增 `mls-rs`、`mls-rs-crypto-rustcrypto`（版本与 client-core 一致）。`server-rust/src/main.rs` 只改日志：对端先断开的连接错误不再刷日志。
-- **回归测试**：master 上 `serve` 本来就把 TLS 握手后、登录帧前的断开计入预认证失败（`record_preauth_failure`）。11-30 的未提交改动曾对这种断开提前返回、不计失败（服务端审查第 4 节指出会让攻击者反复握手后断开而不被封禁），那部分没有带入本 PR。本 PR 只加集成测试 `disconnect_right_after_tls_handshake_counts_toward_preauth_ban`，锁定现有行为。
-- **验证**：`cargo test --locked -p lan-chat-protocol -p lan-chat-server -p lan-chat-client-core --features lan-chat-server/test-hooks` 全部通过；`cargo clippy --locked -p lan-chat-client-core -p lan-chat-server --all-targets --features lan-chat-server/test-hooks -- -D warnings` 通过。新增集成测试 `disconnect_right_after_tls_handshake_counts_toward_preauth_ban`：握手后断开两次，第三次连接在 TLS 之前被拒；临时在 `serve` 里对这种断开提前返回时该测试失败。
-- **下一步**：S4（MLS 控制帧房间约束与清理）在本 PR 合并后基于 `lan/mls.rs` 开工；合并后重跑 `cargo audit`。
-- **阻塞/待拍板**：无。
-
 ## 2026-12-01 11:05 · Android UI/UX：通知文案与图标、复制反馈、传输取消（审查 UI-2、UI-4、UI-5）
 
 - **执行者**：Claude Sonnet 5.5（Kiro Crew worker），worktree `.worktrees/android-ux`，分支 `feat/android-ux-notify-cancel`。
@@ -81,6 +72,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 - **服务端对取消上传的处理（读代码，未运行）**：协议里已有 `dm_file_cancel`（`server-rust/src/online.rs`、`online/transfer.rs` `cancel_file`），删除发送者尚未发布的上传行、分块和 `.partial` 文件；客户端取消上传时先发它。若这条请求失败（断线等），上传行留在服务端，`expires` 为 init 后 24 小时，之后由 `cleanup` 删除；在此期间它计入每账号待发布上限（默认 `file_max_pending_per_owner` = 4）。这种情况下界面提示「服务器上未完成的上传会在 24 小时内自动清除」。下载取消服务端没有状态。
 - **验证**：新增 `NotificationContentTest`（解锁标题为对方名字、锁屏版本通用文案、`VISIBILITY_PRIVATE`）；`LogoutDataTest` 补了 `peer-name:` 键的清理断言。取消的两条路径（`ChatConnection` 需要真实 TLS 连接）、复制 toast、传输条按钮均无自动化测试。本机无 JDK/Android SDK，未本机构建，以 CI 为准；通知外观、传输取消均未在真机验证。
 - **下一步**：独立审查后合并。
+- **阻塞/待拍板**：无。
+
+## 2026-12-01 09:50 · MLS 身份校验入库，并补握手后断开计失败的回归测试
+
+- **执行者**：Sonnet 5.5（Kiro Crew worker）。
+- **做了什么**：把 11-30 另一会话留在主 worktree 的未提交改动里「MLS 身份校验」部分单独提成 PR：客户端 `crates/client-core/src/mls.rs`、`transfers.rs` 在添加成员时校验 KeyPackage 凭据与预期用户代码一致，解密附件清单时校验 MLS 发送者与服务端标注的发送者一致；服务端 `server-rust/src/lan/mls.rs` 发布 KeyPackage 时用 `mls-rs` 的 ExternalClient 校验签名并要求凭据与发布者一致，`server-rust/Cargo.toml` 与 `Cargo.lock` 新增 `mls-rs`、`mls-rs-crypto-rustcrypto`（版本与 client-core 一致）。`server-rust/src/main.rs` 只改日志：对端先断开的连接错误不再刷日志。
+- **回归测试**：master 上 `serve` 本来就把 TLS 握手后、登录帧前的断开计入预认证失败（`record_preauth_failure`）。11-30 的未提交改动曾对这种断开提前返回、不计失败（服务端审查第 4 节指出会让攻击者反复握手后断开而不被封禁），那部分没有带入本 PR。本 PR 只加集成测试 `disconnect_right_after_tls_handshake_counts_toward_preauth_ban`，锁定现有行为。
+- **验证**：`cargo test --locked -p lan-chat-protocol -p lan-chat-server -p lan-chat-client-core --features lan-chat-server/test-hooks` 全部通过；`cargo clippy --locked -p lan-chat-client-core -p lan-chat-server --all-targets --features lan-chat-server/test-hooks -- -D warnings` 通过。新增集成测试 `disconnect_right_after_tls_handshake_counts_toward_preauth_ban`：握手后断开两次，第三次连接在 TLS 之前被拒；临时在 `serve` 里对这种断开提前返回时该测试失败。
+- **下一步**：S4（MLS 控制帧房间约束与清理）在本 PR 合并后基于 `lan/mls.rs` 开工；合并后重跑 `cargo audit`。
 - **阻塞/待拍板**：无。
 
 ## 2026-12-01 08:58 · Android：自己发出的气泡入场动效被回显重绘打断
