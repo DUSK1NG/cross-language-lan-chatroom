@@ -12,8 +12,9 @@ const blank: BotPersonaBody = { persona_id: '', bot_user_code: '', system_prompt
 export function BotPersonaSection({ bridge }: { bridge: ChatBridgeClient }) {
   const fieldId = useId();
   const [fields, setFields] = useState(blank);
-  // 0 表示尚未保存到账号；保存或读取成功后为服务端返回的版本号。
-  const [revision, setRevision] = useState(0);
+  // 最近一次从账号读取或保存成功的人格编号与版本号；当前编号与它相同时按该版本保存，否则按新建保存。
+  const [loaded, setLoaded] = useState<{ id: string; revision: number }>();
+  const revision = loaded?.id === fields.persona_id ? loaded.revision : 0;
   const [choices, setChoices] = useState<BotPersonaSummary[]>([]);
   const [busy, setBusy] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
@@ -47,24 +48,27 @@ export function BotPersonaSection({ bridge }: { bridge: ChatBridgeClient }) {
     setStatus('');
   });
   const read = (id: string) => run('botPersona.get', { content: reference(id) }, '正在读取账号人格。', (data) => {
-    setFields(data.persona as BotPersonaBody);
-    setRevision(data.revision as number);
+    const persona = data.persona as BotPersonaBody;
+    setFields(persona);
+    setLoaded({ id: persona.persona_id, revision: data.revision as number });
     setStatus('已从账号读取');
   });
-  const save = () => run('botPersona.save', {
-    revision, content: JSON.stringify({ ...fields, bot_user_code: fields.bot_user_code.trim() })
-  }, '正在保存账号人格。', (data) => {
-    setRevision(data.revision as number);
-    setStatus('已保存到账号');
-  });
+  const save = () => {
+    const id = fields.persona_id;
+    run('botPersona.save', {
+      revision, content: JSON.stringify({ ...fields, bot_user_code: fields.bot_user_code.trim() })
+    }, '正在保存账号人格。', (data) => {
+      setLoaded({ id, revision: data.revision as number });
+      setStatus('已保存到账号');
+    });
+  };
   const remove = () => run('botPersona.delete', { content: reference(fields.persona_id) }, '正在从账号删除。', () => {
     setFields(blank);
-    setRevision(0);
+    setLoaded(undefined);
     setStatus('已从账号删除');
   });
   const change = (key: keyof BotPersonaBody, value: string) => {
     setFields((previous) => ({ ...previous, [key]: value }));
-    if (key === 'persona_id') setRevision(0);
   };
   const text = [
     { key: 'persona_id', label: '人格编号' },

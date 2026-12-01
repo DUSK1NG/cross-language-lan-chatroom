@@ -429,6 +429,10 @@ describe('App', () => {
     fireEvent.click(await within(await screen.findByRole('menu')).findByRole('menuitem', { name: '工作助手（机器人 botaa）' }));
     await waitFor(() => expect(form.getByLabelText('系统提示词')).toHaveValue('你好'));
 
+    // 改成别的编号后删除不可用；改回原编号后仍按已读版本保存。
+    fireEvent.change(form.getByLabelText('人格编号'), { target: { value: '别的' } });
+    expect(form.getByRole('button', { name: '从账号删除人格' })).toBeDisabled();
+    fireEvent.change(form.getByLabelText('人格编号'), { target: { value: '工作助手' } });
     fireEvent.click(form.getByRole('button', { name: '保存人格到账号' }));
     expect(dispatch).toHaveBeenLastCalledWith(expect.objectContaining({
       type: 'botPersona.save', payload: { revision: 4, content: JSON.stringify(persona) }
