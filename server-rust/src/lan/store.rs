@@ -176,6 +176,34 @@ fn migrate_lan_rooms(tx: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v3: attachments record their author for the per-user stored-bytes cap. Pending uploads take
+/// the author from their upload row; attachments committed earlier keep an empty author.
+fn migrate_attachment_authors(tx: &Connection) -> Result<()> {
+    let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version >= 3 {
+        return Ok(());
+    }
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('attachments') WHERE name='author_code')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        tx.execute_batch(
+            "ALTER TABLE attachments ADD COLUMN author_code TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    tx.execute_batch(
+        "UPDATE attachments SET author_code=(
+             SELECT author_code FROM attachment_uploads u WHERE u.attachment_id=attachments.attachment_id)
+         WHERE author_code='' AND EXISTS(
+             SELECT 1 FROM attachment_uploads u WHERE u.attachment_id=attachments.attachment_id);
+         CREATE INDEX IF NOT EXISTS idx_attachments_author ON attachments(author_code);",
+    )?;
+    tx.pragma_update(None, "user_version", 3)?;
+    Ok(())
+}
+
 impl Store {
     pub(super) fn open_lan(path: &Path) -> Result<Self> {
         let mut store = Self::open_mode(path, "lan")?;
@@ -245,6 +273,7 @@ impl Store {
              ON attachment_uploads(author_code, release_requested_at);",
         )?;
         migrate_lan_rooms(&tx)?;
+        migrate_attachment_authors(&tx)?;
         tx.commit()?;
         Ok(store)
     }
@@ -569,6 +598,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn attachment_author_migration_backfills_pending_and_is_idempotent() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("lan-author-migration-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root)?;
+        let path = root.join("chat.db");
+        drop(Store::open_lan(&path)?);
+        // Rewind to a v2 database that holds one committed and one pending attachment.
+        Connection::open(&path)?.execute_batch(
+            "DROP INDEX idx_attachments_author;
+             ALTER TABLE attachments DROP COLUMN author_code;
+             PRAGMA user_version=2;
+             INSERT INTO attachments (attachment_id,room,logical_size,created_at,committed_at)
+                 VALUES ('committed','lobby',5,'t','t'), ('pending','lobby',7,'t',NULL);
+             INSERT INTO attachment_uploads
+                 (upload_id,attachment_id,room,author_code,logical_size,reserved_bytes,chunk_size,expires_at,created_at)
+                 VALUES ('upload','pending','lobby','alice',7,7,1,'t','t');",
+        )?;
+        for _ in 0..2 {
+            let store = Store::open_lan(&path)?;
+            let authors = store
+                .0
+                .prepare(
+                    "SELECT attachment_id,author_code FROM attachments ORDER BY attachment_id",
+                )?
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(
+                authors,
+                [
+                    ("committed".to_owned(), String::new()),
+                    ("pending".to_owned(), "alice".to_owned())
+                ]
+            );
+            let version: i64 = store
+                .0
+                .pragma_query_value(None, "user_version", |row| row.get(0))?;
+            assert_eq!(version, 3);
+        }
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn concurrent_empty_hash_binding_allows_one_device() {
         let root = std::env::temp_dir().join(format!("lan-bind-race-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
@@ -619,7 +692,7 @@ mod tests {
             store
                 .0
                 .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
-            2
+            3
         );
         let mut room = store
             .lan_rooms()?

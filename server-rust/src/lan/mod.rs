@@ -30,6 +30,7 @@ use crate::{
     Args, accept_client,
     admission::{AdmissionControl, AdmissionLimits},
     lan::attachments::LanAttachmentLimits,
+    lan::connection::{DeviceAuth, DeviceAuthLimits},
     load_tls,
     store::{Identity, Rejected, Store, user_code},
 };
@@ -67,6 +68,23 @@ pub(crate) struct Options {
     lan_max_rooms: usize,
     #[arg(long, default_value_t = 50)]
     lan_max_rooms_per_user: usize,
+    /// 审批前设备密钥校验（bcrypt）的全局并发名额。
+    #[arg(long, default_value_t = 4)]
+    lan_auth_concurrency: usize,
+    /// 同一来源在 60 秒内设备密钥校验失败达到该次数后被短时封禁。
+    #[arg(long, default_value_t = 8)]
+    lan_auth_fail_limit: u32,
+    #[arg(long, default_value_t = 120)]
+    lan_auth_ban_secs: u64,
+    /// 所有房间附件（已提交与预留）的总字节上限。
+    #[arg(long, default_value_t = 256 * 1024 * 1024 * 1024)]
+    lan_max_attachment_bytes: u64,
+    /// 每个用户附件（已提交与预留）的总字节上限。
+    #[arg(long, default_value_t = 64 * 1024 * 1024 * 1024)]
+    lan_max_attachment_bytes_per_user: u64,
+    /// attachment.init 要求附件目录所在磁盘在写入后仍保留的可用空间；0 表示不检查。
+    #[arg(long, default_value_t = 1024 * 1024 * 1024)]
+    lan_min_disk_free_bytes: u64,
 }
 
 impl Options {
@@ -101,6 +119,19 @@ impl Options {
             (1..=100_000).contains(&self.lan_max_rooms_per_user),
             "lan-max-rooms-per-user 须在 1–100000 之间"
         );
+        ensure!(
+            (1..=Semaphore::MAX_PERMITS).contains(&self.lan_auth_concurrency),
+            "lan-auth-concurrency 须在 1–{} 之间",
+            Semaphore::MAX_PERMITS
+        );
+        ensure!(
+            self.lan_auth_fail_limit >= 1 && self.lan_auth_ban_secs >= 1,
+            "lan-auth-fail-limit 与 lan-auth-ban-secs 须 >= 1"
+        );
+        ensure!(
+            self.lan_max_attachment_bytes >= 1 && self.lan_max_attachment_bytes_per_user >= 1,
+            "lan-max-attachment-bytes 与 lan-max-attachment-bytes-per-user 须 >= 1"
+        );
         Ok(())
     }
 
@@ -130,6 +161,11 @@ struct Peer {
     admin: bool,
     room_roles: bool,
     muted: bool,
+    /// The login carried the device secret bound to this account.
+    device_bound: bool,
+    /// Highest `chat_messages.id` when the session logged in; an unbound session reads
+    /// private history only above it.
+    login_floor: i64,
     attachment_session: Uuid,
     #[allow(dead_code)]
     capabilities: HashSet<String>,
@@ -146,6 +182,7 @@ struct HistoryJob {
     peer: Uuid,
     conversation: String,
     room_generation: Option<Uuid>,
+    after_id: i64,
     request: Message,
 }
 
@@ -182,6 +219,7 @@ struct Server {
     admin_code: String,
     host_token: Option<String>,
     admission: Arc<AdmissionControl>,
+    device_auth: DeviceAuth,
     sessions: Arc<Semaphore>,
     tls_handshake_timeout: Duration,
     login_frame_timeout: Duration,
@@ -262,6 +300,12 @@ pub(crate) async fn run(args: Args) -> Result<()> {
             per_source: args.lan.lan_max_preauth_per_ip,
             ipv6_prefix: args.ipv6_prefix,
         })),
+        device_auth: DeviceAuth::new(DeviceAuthLimits {
+            concurrency: args.lan.lan_auth_concurrency,
+            fail_limit: args.lan.lan_auth_fail_limit,
+            ban: Duration::from_secs(args.lan.lan_auth_ban_secs),
+            ipv6_prefix: args.ipv6_prefix,
+        }),
         sessions: Arc::new(Semaphore::new(args.max_clients)),
         tls_handshake_timeout: Duration::from_secs(args.lan.lan_tls_handshake_timeout_secs),
         login_frame_timeout: Duration::from_secs(args.lan.lan_login_frame_timeout_secs),
@@ -286,6 +330,9 @@ pub(crate) async fn run(args: Args) -> Result<()> {
         LanAttachmentLimits {
             max_pending_uploads: args.lan.lan_max_pending_uploads,
             max_reserved_bytes_per_user: args.lan.lan_max_reserved_bytes_per_user,
+            max_stored_bytes: args.lan.lan_max_attachment_bytes,
+            max_stored_bytes_per_user: args.lan.lan_max_attachment_bytes_per_user,
+            min_disk_free_bytes: args.lan.lan_min_disk_free_bytes,
         },
         attachment_jobs,
     )?;
@@ -327,6 +374,11 @@ pub(crate) async fn run(args: Args) -> Result<()> {
         let Some((socket, address)) = accept_client(&listener).await? else {
             continue;
         };
+        if server.device_auth.banned(address.ip()) {
+            eprintln!("preauth rejected: source banned after repeated device check failures");
+            drop(socket);
+            continue;
+        }
         let Some(preauth) = server.admission.try_acquire(address.ip()) else {
             eprintln!("preauth rejected: global or per-source preauth limit reached");
             drop(socket);
