@@ -7,8 +7,8 @@ use std::{path::PathBuf, sync::Arc};
 
 use anyhow::{Result, ensure};
 use lan_chat_client_core::{Client, Edition, Pick, Ui};
-use serde_json::Value;
-use tauri::{AppHandle, Emitter, Manager, State, Url};
+use serde_json::{Value, json};
+use tauri::{AppHandle, DragDropEvent, Emitter, Manager, State, Url, WindowEvent};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
@@ -131,6 +131,19 @@ fn main() {
             #[cfg(all(windows, feature = "desktop-updater"))]
             updates::install_desktop_update,
         ])
+        .on_window_event(|window, event| {
+            // 拖放的路径只登记在 Rust 侧；前端拿到一次性 id 和落点，用 id 发起上传。
+            if let WindowEvent::DragDrop(DragDropEvent::Drop { paths, position }) = event
+                && !paths.is_empty()
+            {
+                let id = window.state::<Arc<Client>>().register_drop(paths.clone());
+                if let Err(error) =
+                    window.emit("chat:drop", json!({"dropId": id, "position": position}))
+                {
+                    eprintln!("发送拖放事件失败: {error}");
+                }
+            }
+        })
         .setup(move |app| {
             let name = if edition == Edition::Online {
                 "LAN Chat Online"

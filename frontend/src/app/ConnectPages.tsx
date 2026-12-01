@@ -255,7 +255,8 @@ export function RemoteConnectionPage({ bridge, state, mode, onBack }: {
     if (joiningHost) {
       if (!selectedHost.known && !fingerprintConfirmed) return;
       bridge.dispatch(createCommand('session.connectDiscoveredHost', {
-        hostId: selectedHost.id, username: username.trim(), userCode: userCode.trim()
+        hostId: selectedHost.id, username: username.trim(), userCode: userCode.trim(),
+        ...(fingerprintConfirmed ? { fingerprintSha256: selectedHost.fingerprintSha256 } : {})
       }));
       return;
     }

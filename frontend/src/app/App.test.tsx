@@ -1,6 +1,12 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+const tauri = vi.hoisted(() => ({
+  isTauri: vi.fn(() => false),
+  invoke: vi.fn<(command: string, args?: Record<string, unknown>) => Promise<unknown>>()
+}));
+vi.mock('@tauri-apps/api/core', () => ({ isTauri: tauri.isTauri, invoke: tauri.invoke }));
+
 import { createFakeBridge } from '../bridge/chatBridge';
 import type { BridgeState, CommandResult } from '../bridge/types';
 import { App } from './App';
@@ -228,7 +234,7 @@ describe('App', () => {
 
     expect(bridge.commands.at(-1)).toMatchObject({
       type: 'session.connectDiscoveredHost',
-      payload: { hostId: 'a'.repeat(64), username: 'Bob', userCode: 'B001' }
+      payload: { hostId: 'a'.repeat(64), username: 'Bob', userCode: 'B001', fingerprintSha256: 'a'.repeat(64) }
     });
   });
 
@@ -349,7 +355,8 @@ describe('App', () => {
       if (args.operation === 'list') return ['default', 'persona', 'xiaojingyu'];
       return args.operation === 'read' ? { api_base: 'https://model.example.com/v1' } : null;
     });
-    vi.stubGlobal('__TAURI__', { core: { invoke } });
+    tauri.isTauri.mockReturnValue(true);
+    tauri.invoke.mockImplementation((command, args) => invoke(command, args as { operation: string }));
     try {
       render(<App bridge={bridge} />);
       fireEvent.click(await screen.findByRole('button', { name: '设置' }));
@@ -384,7 +391,8 @@ describe('App', () => {
       fireEvent.change(screen.getByLabelText('AstrBot 地址'), { target: { value: 'https://other.example.com' } });
       expect(screen.getByLabelText('AstrBot OpenAPI Key')).toHaveValue('');
     } finally {
-      vi.unstubAllGlobals();
+      tauri.isTauri.mockReturnValue(false);
+      tauri.invoke.mockReset();
     }
   });
 
