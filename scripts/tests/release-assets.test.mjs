@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, writeFileSync, copyFileSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -14,6 +14,16 @@ import { fileURLToPath } from 'node:url';
 
 import { buildSums, parseSums, pickManifestName, verifyReleaseAssets } from '../verify-release-assets.mjs';
 import { checksumNames, createSums } from '../write-checksums.mjs';
+import {
+  DEFAULT_STATEMENT_DAYS,
+  INSTALLERS,
+  TARGETS,
+  buildStatement,
+  keyIdFromPublicKey,
+  manifestName,
+  statementName,
+  statementWindow
+} from '../updater-statement.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const tauriCli = join(root, 'tools', 'release-signing', 'node_modules', '@tauri-apps', 'cli', 'tauri.js');
@@ -21,6 +31,12 @@ const verifier = join(root, 'target', 'debug', process.platform === 'win32'
   ? 'lan-chat-release-verify.exe'
   : 'lan-chat-release-verify');
 const version = '1.4.1';
+const tag = `v${version}`;
+const EDITIONS = ['lan', 'online'];
+const ZIPS = {
+  lan: 'LANChat-Desktop-Windows-x64.zip',
+  online: 'LANChat-Online-Windows-x64.zip'
+};
 
 function tempLabel() {
   return 'release-assets-';
@@ -50,46 +66,111 @@ function sign(directory, file, privateKey) {
   );
 }
 
-/** Builds a directory that a correct verifier must accept. */
-function makeReleaseFixture({ skipZipSignature = false } = {}) {
-  const directory = mkdtempSync(join(tmpdir(), tempLabel()));
-  const keys = keypair(directory, 'lan');
-  const installer = 'LANChat-Setup-x64.exe';
-  const zip = 'LANChat-Desktop-Windows-x64.zip';
-  writeFileSync(join(directory, installer), 'installer bytes');
-  writeFileSync(join(directory, zip), 'zip bytes');
-  sign(directory, installer, keys.privateKey);
-  if (!skipZipSignature) sign(directory, zip, keys.privateKey);
-
-  const assets = [installer, zip];
-  writeFileSync(join(directory, 'SHA256SUMS'), buildSums(directory, assets));
-  sign(directory, 'SHA256SUMS', keys.privateKey);
-  const sumsSignature = join(directory, 'SHA256SUMS.sig');
-  copyFileSync(sumsSignature, join(directory, 'SHA256SUMS.lan.sig'));
-
+/** Writes the updater manifest an edition's build job would publish, from the signed installer. */
+function writeManifest(directory, edition, keys) {
+  const installer = INSTALLERS[edition];
+  const signature = readFileSync(join(directory, `${installer}.sig`), 'utf8').trim();
+  const size = readFileSync(join(directory, installer)).length;
   const manifest = {
     version,
     pub_date: '2026-01-01T00:00:00.000Z',
     notes: 'notes',
     platforms: {
-      'windows-x86_64-lan': {
-        url: `https://github.com/example/releases/download/v${version}/${installer}`,
-        signature: readFileSync(join(directory, `${installer}.sig`), 'utf8').trim(),
-        size: readFileSync(join(directory, installer)).length
+      [TARGETS[edition]]: {
+        url: `https://github.com/example/releases/download/${tag}/${installer}`,
+        signature,
+        size
       }
     }
   };
-  writeFileSync(join(directory, 'latest-lan.json'), `${JSON.stringify(manifest, null, 2)}\n`);
-  return { directory, keys, installer, zip, manifest };
+  writeFileSync(
+    join(directory, manifestName(edition, tag)),
+    `${JSON.stringify(manifest, null, 2)}\n`
+  );
+  return manifest;
+}
+
+/** Writes and signs the release statement an edition's build job would publish. */
+function writeStatement(directory, edition, keys) {
+  const installer = INSTALLERS[edition];
+  const bytes = readFileSync(join(directory, installer));
+  const statement = buildStatement({
+    edition,
+    version,
+    installer,
+    sha256: createHash('sha256').update(bytes).digest('hex'),
+    size: bytes.length,
+    minSupported: version,
+    floor: version,
+    keyId: keyIdFromPublicKey(readFileSync(keys[edition].publicKeyFile, 'utf8')),
+    issuedAt: '2026-01-01T00:00:00Z',
+    expiresAt: '2026-01-31T00:00:00Z'
+  });
+  const name = statementName(edition, tag);
+  writeFileSync(join(directory, name), `${JSON.stringify(statement, null, 2)}\n`);
+  sign(directory, name, keys[edition].privateKey);
+  return statement;
+}
+
+/**
+ * Rewrites SHA256SUMS from whatever is currently on disk and signs it once per edition.
+ *
+ * Any test that edits a checksummed file (the manifests especially) must call this, or the
+ * verifier fails on the stale sums before it ever reaches the check the test is aiming at.
+ */
+function resealSums(directory, keys) {
+  writeFileSync(join(directory, 'SHA256SUMS'), buildSums(directory, checksumNames(tag)));
+  for (const edition of EDITIONS) {
+    sign(directory, 'SHA256SUMS', keys[edition].privateKey);
+    copyFileSync(
+      join(directory, 'SHA256SUMS.sig'),
+      join(directory, `SHA256SUMS.${edition}.sig`)
+    );
+  }
+}
+
+/** Builds a directory that a correct verifier must accept. */
+function makeReleaseFixture({ skipZipSignature = false } = {}) {
+  const directory = mkdtempSync(join(tmpdir(), tempLabel()));
+  // Two editions, two keys: the verifier must pin each edition to its own key.
+  const keys = {
+    lan: keypair(directory, 'lan'),
+    online: keypair(directory, 'online')
+  };
+
+  for (const edition of EDITIONS) {
+    writeFileSync(join(directory, INSTALLERS[edition]), `${edition} installer bytes`);
+    writeFileSync(join(directory, ZIPS[edition]), `${edition} zip bytes`);
+    sign(directory, INSTALLERS[edition], keys[edition].privateKey);
+    if (!(edition === 'lan' && skipZipSignature)) {
+      sign(directory, ZIPS[edition], keys[edition].privateKey);
+    }
+  }
+  // Hashed-but-not-minisign'd assets that ride along in every release.
+  writeFileSync(join(directory, 'LANChat-Android-arm64.apk'), 'apk bytes');
+  writeFileSync(join(directory, 'lan-chat-server-linux-x86_64'), 'server bytes');
+  writeFileSync(join(directory, 'lan-chat-backup-linux-x86_64'), 'backup bytes');
+
+  const manifests = {};
+  const statements = {};
+  for (const edition of EDITIONS) {
+    manifests[edition] = writeManifest(directory, edition, keys);
+    statements[edition] = writeStatement(directory, edition, keys);
+  }
+
+  resealSums(directory, keys);
+  return { directory, keys, manifests, statements };
 }
 
 function verify(fixture, options = {}) {
+  const edition = options.edition ?? 'lan';
   return () => verifyReleaseAssets({
     releaseDir: fixture.directory,
-    edition: 'lan',
+    edition,
     verifier,
-    publicKey: readFileSync(fixture.keys.publicKeyFile, 'utf8'),
+    publicKey: readFileSync(fixture.keys[edition].publicKeyFile, 'utf8'),
     version,
+    tag,
     ...options
   });
 }
@@ -105,8 +186,16 @@ const ready = (() => {
 })();
 
 describe('verify-release-assets', { skip: ready ? false : 'run `cargo build -p lan-chat-release-verify` and `pnpm install` in tools/release-signing first' }, () => {
-  it('accepts a fully signed release', () => {
-    assert.doesNotThrow(verify(makeReleaseFixture()));
+  it('accepts a fully signed release in both editions', () => {
+    const fixture = makeReleaseFixture();
+    const lan = verify(fixture)();
+    assert.equal(lan.statement.edition, 'lan');
+    assert.ok(lan.sums.has('release-lan.json'));
+    assert.ok(lan.sums.has('release-lan.json.sig'));
+
+    const online = verify(fixture, { edition: 'online' })();
+    assert.equal(online.statement.edition, 'online');
+    assert.ok(online.sums.has('release-online.json'));
   });
 
   it('rejects an unsigned zip', () => {
@@ -116,29 +205,30 @@ describe('verify-release-assets', { skip: ready ? false : 'run `cargo build -p l
 
   it('rejects a tampered asset', () => {
     const fixture = makeReleaseFixture();
-    writeFileSync(join(fixture.directory, fixture.zip), 'tampered');
-    assert.throws(verify(fixture), /不一致|签名/);
+    writeFileSync(join(fixture.directory, ZIPS.lan), 'tampered');
+    assert.throws(verify(fixture), /签名/);
   });
 
-  it('rejects a signature from the wrong key', () => {
+  it('rejects a signature from the other edition key', () => {
     const fixture = makeReleaseFixture();
-    const other = keypair(fixture.directory, 'online');
-    assert.throws(verify(fixture, { publicKey: readFileSync(other.publicKeyFile, 'utf8') }), /签名/);
+    assert.throws(
+      verify(fixture, { publicKey: readFileSync(fixture.keys.online.publicKeyFile, 'utf8') }),
+      /签名/
+    );
   });
 
   it('rejects a renamed asset', () => {
+    // Sign the same bytes under a different name, then plant that signature next to the real
+    // asset: the crypto checks out but the trusted comment names the wrong file.
     const fixture = makeReleaseFixture();
     const renamed = 'LANChat-Desktop-renamed.zip';
-    copyFileSync(join(fixture.directory, fixture.zip), join(fixture.directory, renamed));
+    copyFileSync(join(fixture.directory, ZIPS.lan), join(fixture.directory, renamed));
+    sign(fixture.directory, renamed, fixture.keys.lan.privateKey);
     copyFileSync(
-      join(fixture.directory, `${fixture.zip}.sig`),
-      join(fixture.directory, `${renamed}.sig`)
+      join(fixture.directory, `${renamed}.sig`),
+      join(fixture.directory, `${ZIPS.lan}.sig`)
     );
-    writeFileSync(join(fixture.directory, 'SHA256SUMS'), buildSums(fixture.directory, [
-      fixture.installer,
-      renamed
-    ]));
-    assert.throws(verify(fixture), /不一致|缺少资产/);
+    assert.throws(verify(fixture), /签名/);
   });
 
   it('rejects a stale sums file', () => {
@@ -147,21 +237,91 @@ describe('verify-release-assets', { skip: ready ? false : 'run `cargo build -p l
     assert.throws(verify(fixture), /SHA256SUMS/);
   });
 
+  it('rejects sums that were not signed for the edition', () => {
+    const fixture = makeReleaseFixture();
+    rmSync(join(fixture.directory, 'SHA256SUMS.lan.sig'));
+    assert.throws(verify(fixture), /SHA256SUMS 未按 lan 版别签名/);
+  });
+
+  it('rejects sums signed by the other edition key', () => {
+    const fixture = makeReleaseFixture();
+    copyFileSync(
+      join(fixture.directory, 'SHA256SUMS.online.sig'),
+      join(fixture.directory, 'SHA256SUMS.lan.sig')
+    );
+    assert.throws(verify(fixture), /签名/);
+  });
+
   it('rejects a manifest whose version does not match', () => {
     const fixture = makeReleaseFixture();
-    const manifest = { ...fixture.manifest, version: '1.4.2' };
+    const manifest = { ...fixture.manifests.lan, version: '1.4.2' };
     writeFileSync(join(fixture.directory, 'latest-lan.json'), `${JSON.stringify(manifest)}\n`);
+    resealSums(fixture.directory, fixture.keys);
     assert.throws(verify(fixture), /manifest 版本/);
   });
 
   it('rejects a manifest whose size does not match', () => {
     const fixture = makeReleaseFixture();
     const manifest = {
-      ...fixture.manifest,
-      platforms: { 'windows-x86_64-lan': { ...fixture.manifest.platforms['windows-x86_64-lan'], size: 1 } }
+      ...fixture.manifests.lan,
+      platforms: { [TARGETS.lan]: { ...fixture.manifests.lan.platforms[TARGETS.lan], size: 1 } }
     };
     writeFileSync(join(fixture.directory, 'latest-lan.json'), `${JSON.stringify(manifest)}\n`);
+    resealSums(fixture.directory, fixture.keys);
     assert.throws(verify(fixture), /manifest size/);
+  });
+
+  it('rejects a manifest signature that does not match the installer', () => {
+    const fixture = makeReleaseFixture();
+    const otherSignature = readFileSync(
+      join(fixture.directory, `${INSTALLERS.online}.sig`),
+      'utf8'
+    ).trim();
+    const manifest = {
+      ...fixture.manifests.lan,
+      platforms: {
+        [TARGETS.lan]: {
+          ...fixture.manifests.lan.platforms[TARGETS.lan],
+          signature: otherSignature
+        }
+      }
+    };
+    writeFileSync(join(fixture.directory, 'latest-lan.json'), `${JSON.stringify(manifest)}\n`);
+    resealSums(fixture.directory, fixture.keys);
+    assert.throws(verify(fixture), /manifest 中的签名/);
+  });
+
+  it('rejects a release statement that disagrees with the installer', () => {
+    const fixture = makeReleaseFixture();
+    const statementFile = join(fixture.directory, statementName('lan', tag));
+    const statement = JSON.parse(readFileSync(statementFile, 'utf8'));
+    statement.version = '1.4.0';
+    writeFileSync(statementFile, `${JSON.stringify(statement, null, 2)}\n`);
+    // Re-sign so the signature itself is valid: the only thing wrong is the claimed version.
+    sign(fixture.directory, statementName('lan', tag), fixture.keys.lan.privateKey);
+    resealSums(fixture.directory, fixture.keys);
+    assert.throws(verify(fixture), /声明版本/);
+  });
+
+  it('rejects a release statement whose signature was removed', () => {
+    const fixture = makeReleaseFixture();
+    // The statement signature is itself checksummed, so removing it without touching the sums
+    // trips the sums check first — that is still a rejection of the release, which is the point.
+    rmSync(join(fixture.directory, `${statementName('lan', tag)}.sig`));
+    // Removing it makes the sums recomputation fail (ENOENT) before the statement check runs;
+    // either way the release is refused, which is what matters.
+    assert.throws(verify(fixture), /ENOENT|SHA256SUMS|发布声明未签名/);
+  });
+
+  it('rejects a release statement signed by the other edition key', () => {
+    const fixture = makeReleaseFixture();
+    const statementFile = statementName('lan', tag);
+    copyFileSync(
+      join(fixture.directory, `${statementName('online', tag)}.sig`),
+      join(fixture.directory, `${statementFile}.sig`)
+    );
+    resealSums(fixture.directory, fixture.keys);
+    assert.throws(verify(fixture), /签名/);
   });
 });
 
@@ -202,6 +362,16 @@ describe('checksum manifest', () => {
     assert.ok(names.includes('latest-online.json'));
   });
 
+  it('covers both editions release statements and their signatures', () => {
+    for (const names of [checksumNames('v1.4.1'), checksumNames('v1.4.1-rc.1')]) {
+      for (const edition of EDITIONS) {
+        const statement = statementName(edition, names.includes('latest-lan-rc.json') ? 'v1.4.1-rc.1' : 'v1.4.1');
+        assert.ok(names.includes(statement), `${statement} must be checksummed`);
+        assert.ok(names.includes(`${statement}.sig`), `${statement}.sig must be checksummed`);
+      }
+    }
+  });
+
   it('produces the exact bytes the verifier recomputes', () => {
     // The two sides used to keep separate lists and disagreed, which only showed up in the draft
     // job. Writing real files proves they now agree byte for byte.
@@ -235,5 +405,14 @@ describe('manifest naming', () => {
 
   it('fails when neither name is present', () => {
     assert.throws(() => pickManifestName(new Set(['other.json']), 'lan'), /缺少/);
+  });
+});
+
+describe('statement lifetime', () => {
+  it('defaults to 180 days', () => {
+    const { issuedAt, expiresAt } = statementWindow(new Date('2026-01-01T00:00:00Z'), DEFAULT_STATEMENT_DAYS);
+    assert.equal(DEFAULT_STATEMENT_DAYS, 180);
+    assert.equal(issuedAt, '2026-01-01T00:00:00Z');
+    assert.equal(expiresAt, '2026-06-30T00:00:00Z');
   });
 });

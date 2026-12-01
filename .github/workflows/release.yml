@@ -136,6 +136,14 @@ jobs:
           }
           node scripts/make-updater-manifest.mjs $env:RELEASE_TAG release "docs/release-notes/v$env:RELEASE_VERSION.md" $env:EDITION
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # Sign the release statement with the same edition key that signed the installer. The
+          # statement is what clients trust for version and floor, so an unsigned one must never
+          # reach a release. Doing it here keeps key isolation: this job already holds the key.
+          $suffix = if ($env:RELEASE_TAG -cmatch '-rc\.[0-9]+$') { '-rc' } else { '' }
+          $statement = "release/release-$($env:EDITION)$suffix.json"
+          if (-not (Test-Path $statement)) { throw "Release statement is missing: $statement" }
+          node tools/release-signing/sign.mjs --file $statement --version $env:RELEASE_VERSION --edition $env:EDITION
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Remove-Item -LiteralPath $keyFile -Force
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -145,6 +153,7 @@ jobs:
             release/*.exe
             release/*.sig
             release/latest-*.json
+            release/release-*.json
           if-no-files-found: error
 
   android:

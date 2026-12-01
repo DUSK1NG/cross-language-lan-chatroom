@@ -78,3 +78,70 @@ function IsLanChatUpdate: Boolean;
 begin
   Result := ExpandConstant('{param:LANCHATUPDATE|0}') = '1';
 end;
+
+function ParseVersionPart(var Text: String): Integer;
+var
+  P: Integer;
+  Part: String;
+begin
+  P := Pos('.', Text);
+  if P = 0 then
+  begin
+    Part := Text;
+    Text := '';
+  end
+  else
+  begin
+    Part := Copy(Text, 1, P - 1);
+    Delete(Text, 1, P);
+  end;
+  Result := StrToIntDef(Part, 0);
+end;
+
+function CompareVersions(Left, Right: String): Integer;
+var
+  I, L, R: Integer;
+begin
+  Result := 0;
+  for I := 1 to 3 do
+  begin
+    L := ParseVersionPart(Left);
+    R := ParseVersionPart(Right);
+    if L < R then begin Result := -1; Exit; end;
+    if L > R then begin Result := 1; Exit; end;
+  end;
+end;
+
+function InstalledVersion: String;
+var
+  Key: String;
+begin
+  Result := '';
+#if Edition == "online"
+  Key := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{D8430C8E-C155-4D53-A708-73A98ADA144E}_is1';
+#else
+  Key := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{B9E987BA-7785-40E1-9D12-2E3C1AC7E1F8}_is1';
+#endif
+  if not RegQueryStringValue(HKCU, Key, 'DisplayVersion', Result) then
+    Result := '';
+end;
+
+function InitializeSetup: Boolean;
+var
+  Installed: String;
+begin
+  Result := True;
+  Installed := InstalledVersion;
+  if (Installed <> '') and (CompareVersions('{#AppVersion}', Installed) < 0) then
+  begin
+    if IsLanChatUpdate or WizardSilent then
+    begin
+      Log('Refusing downgrade from ' + Installed + ' to {#AppVersion}');
+      Result := False;
+    end
+    else
+      Result := MsgBox('你要安装的版本（{#AppVersion}）比当前已安装的版本（' + Installed +
+        '）旧，旧版可能缺少安全修复。' + #13#10 +
+        '请先自行备份聊天数据，再确认是否继续。', mbConfirmation, MB_YESNO) = IDYES;
+  end;
+end;
