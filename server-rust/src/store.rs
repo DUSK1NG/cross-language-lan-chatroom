@@ -568,6 +568,22 @@ impl Store {
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
+        // A message ID names one message per conversation. The unique key only stops the same
+        // sender from reusing it, so another sender's row has to be refused here, in the same
+        // transaction as the insert. Rows that already collide are left alone; they only block
+        // further senders from reusing the ID.
+        // shortcut: scans the conversation's active rows (at most ACTIVE_HISTORY_LIMIT), add an
+        // index on (conversation_key, message_id) if send latency in huge rooms matters.
+        let taken: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM chat_messages
+             WHERE kind=?1 AND conversation_key=?2 AND message_id=?3 AND sender_code<>?4)",
+            params![kind, key, message.message_id, author],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            !taken,
+            Rejected("Message ID is already used by another sender")
+        );
         let changed = db.execute(
             "INSERT INTO chat_messages
                 (message_id,kind,conversation_key,room,sender_username,sender_code,target_code,content,
