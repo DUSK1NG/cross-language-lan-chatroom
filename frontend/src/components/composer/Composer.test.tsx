@@ -1,6 +1,15 @@
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+const hostEvents = vi.hoisted(() => new Map<string, (event: { payload: unknown }) => void>());
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: async (name: string, listener: (event: { payload: unknown }) => void) => {
+    hostEvents.set(name, listener);
+    return () => { hostEvents.delete(name); };
+  }
+}));
+
+import { installDesktopRuntime } from '../../app/runtimeBridge';
 import type { AttachmentEvent, BridgeCommand, BridgeError, BridgeState, ChatBridgeClient, CommandResult } from '../../bridge/types';
 import { Composer as MessageComposer } from './Composer';
 
@@ -156,6 +165,34 @@ describe('Composer', () => {
 
     fireEvent.keyDown(screen.getByLabelText('消息输入框'), { key: 'Enter' });
     expect(bridge.commands[0]).toMatchObject({ type: 'chat.sendPrivate', payload: { targetUserCode: 'B002', content: 'hey' } });
+  });
+
+  it('uploads a host-registered drop by its id without sending any paths', () => {
+    const bridge = new ControllableBridge();
+    const onlineDm: BridgeState = {
+      ...connectedRoomState,
+      edition: 'online',
+      onlineFiles: true,
+      navigation: { page: 'workspace', activeConversation: { kind: 'dm', id: 'B002', title: 'Bob', userCode: 'B002' } }
+    };
+    const target = document.createElement('div');
+    target.dataset.fileDrop = 'true';
+    document.body.append(target);
+    const elementFromPoint = document.elementFromPoint;
+    document.elementFromPoint = () => target;
+    installDesktopRuntime();
+    try {
+      render(<MessageComposer state={onlineDm} bridge={bridge} draft="" onDraftChange={vi.fn()} onCommandResult={vi.fn()} />);
+      act(() => hostEvents.get('chat:drop')?.({ payload: { dropId: 'drop-1', position: { x: 10, y: 10 } } }));
+
+      expect(bridge.commands).toHaveLength(1);
+      expect(bridge.commands[0]).toMatchObject({ type: 'onlineFile.dropUpload', payload: { targetUserCode: 'B002', dropId: 'drop-1' } });
+      expect(bridge.commands[0].payload).not.toHaveProperty('paths');
+    } finally {
+      document.elementFromPoint = elementFromPoint;
+      target.remove();
+      delete window.runtime;
+    }
   });
 
   it('cancels the reply with Esc or its close button', () => {
