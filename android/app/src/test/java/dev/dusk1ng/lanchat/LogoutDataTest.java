@@ -30,6 +30,8 @@ public class LogoutDataTest {
                 .putString("draft:alice:bob", "draft text")
                 .putString("outbox:carol:m2", "{\"text\":\"other account\"}")
                 .putString("draft:carol:bob", "other draft")
+                .putString("peer-name:alice:bob", "Bobby")
+                .putString("peer-name:carol:bob", "Bobby")
                 .commit();
         MessagePushService.markUnread(context, "alice", "bob", "m1");
         MessagePushService.markUnread(context, "carol", "bob", "m2");
@@ -45,13 +47,15 @@ public class LogoutDataTest {
         assertEquals(0, MainActivity.clearLocalData(context, "Alice"));
 
         for (String key : preferences.getAll().keySet()) {
-            assertFalse(key, key.startsWith("outbox:alice:") || key.startsWith("draft:alice:") || key.startsWith("unread:alice:"));
+            assertFalse(key, key.startsWith("outbox:alice:") || key.startsWith("draft:alice:") || key.startsWith("unread:alice:")
+                    || key.startsWith("peer-name:alice:"));
         }
         assertFalse(image.exists());
         assertFalse(upload.exists());
         assertFalse(shared.exists());
         assertTrue(preferences.contains("outbox:carol:m2"));
         assertTrue(preferences.contains("draft:carol:bob"));
+        assertTrue(preferences.contains("peer-name:carol:bob"));
         assertEquals(1, MessagePushService.unreadCount(context, "carol", "bob"));
     }
 }
