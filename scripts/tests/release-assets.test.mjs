@@ -6,13 +6,19 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { buildSums, parseSums, pickManifestName, verifyReleaseAssets } from '../verify-release-assets.mjs';
+import {
+  assertNoUnexpectedAssets,
+  buildSums,
+  parseSums,
+  pickManifestName,
+  verifyReleaseAssets
+} from '../verify-release-assets.mjs';
 import { checksumNames, createSums } from '../write-checksums.mjs';
 import {
   DEFAULT_STATEMENT_DAYS,
@@ -122,7 +128,8 @@ function resealSums(directory, keys) {
   writeFileSync(join(directory, 'SHA256SUMS'), buildSums(directory, checksumNames(tag)));
   for (const edition of EDITIONS) {
     sign(directory, 'SHA256SUMS', keys[edition].privateKey);
-    copyFileSync(
+    // The real signing jobs move the signature too, so no bare SHA256SUMS.sig is left behind.
+    renameSync(
       join(directory, 'SHA256SUMS.sig'),
       join(directory, `SHA256SUMS.${edition}.sig`)
     );
@@ -132,10 +139,12 @@ function resealSums(directory, keys) {
 /** Builds a directory that a correct verifier must accept. */
 function makeReleaseFixture({ skipZipSignature = false } = {}) {
   const directory = mkdtempSync(join(tmpdir(), tempLabel()));
+  // Keys live outside the release directory: the verifier rejects files it does not expect.
+  const keyDirectory = mkdtempSync(join(tmpdir(), tempLabel()));
   // Two editions, two keys: the verifier must pin each edition to its own key.
   const keys = {
-    lan: keypair(directory, 'lan'),
-    online: keypair(directory, 'online')
+    lan: keypair(keyDirectory, 'lan'),
+    online: keypair(keyDirectory, 'online')
   };
 
   for (const edition of EDITIONS) {
@@ -370,6 +379,31 @@ describe('checksum manifest', () => {
         assert.ok(names.includes(`${statement}.sig`), `${statement}.sig must be checksummed`);
       }
     }
+  });
+
+  it('accepts exactly the published file set and rejects any other file', () => {
+    // create-release.mjs uploads the whole directory, so a file outside this set would reach the
+    // draft unsigned and unhashed.
+    for (const tag of ['v1.4.1', 'v1.4.1-rc.1']) {
+      const published = [
+        ...checksumNames(tag),
+        'SHA256SUMS',
+        'SHA256SUMS.lan.sig',
+        'SHA256SUMS.online.sig',
+        'LANChat-Desktop-Windows-x64.zip.sig',
+        'LANChat-Online-Windows-x64.zip.sig'
+      ];
+      assert.doesNotThrow(() => assertNoUnexpectedAssets(new Set(published), tag));
+      assert.throws(
+        () => assertNoUnexpectedAssets(new Set([...published, 'evil.exe']), tag),
+        /名单之外.*evil\.exe/
+      );
+    }
+    // A manifest for the other kind of tag is not part of this release either.
+    assert.throws(
+      () => assertNoUnexpectedAssets(new Set([...checksumNames('v1.4.1'), 'latest-lan-rc.json']), 'v1.4.1'),
+      /latest-lan-rc\.json/
+    );
   });
 
   it('produces the exact bytes the verifier recomputes', () => {
