@@ -62,6 +62,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 
 ## 日志
 
+## 2026-12-01 13:00 · 修服务端审查 S4：MLS 控制帧绑定房间、存储设上限
+
+- **执行者**：Claude Sonnet 5.5（Kiro Crew worker），worktree `.worktrees/mls-room-scope`，分支 `fix/s4-mls-room-scope`。
+- **做了什么**：只改 `server-rust/src/lan/mls.rs`。
+  - 房间绑定：`mls.group.proposal`、`mls.group.commit`、`mls.group.welcome` 都要求发送者当前就在帧里写的房间（`peer.room == room`），否则报 `MLS control frame must be sent from its own room`。此前 strict 模式（带 proposal_id）的 commit 和 welcome 没有这个检查。`mls.group.welcome.accept` 只激活发送者自己的待接受 welcome，不要求在房间内。
+  - 编号长度：group_id 和 proposal_id 上限 128 字节（原来 group_id 上限等于帧上限）。
+  - 存储上限（超限返回明确错误，不静默丢）：每个建组者 4 MiB、每个房间 16 MiB（proposal、commit、welcome 的载荷字节之和），每个建组者最多 512 个组。取值依据写在代码注释里；每个附件上传新建一个 MLS 组，所以建组前会清理 24 小时内无新帧且没有待接受 welcome 的旧组。
+  - 只有 `action=add` 的 proposal 才能开新组，纯 remove 不再创建空组。
+- **验证**：`cargo test --locked -j 1 -p lan-chat-server --features test-hooks scope_tests`（4 个新测试：跨房间被拒、同房间流程正常、建组者上限、过期清理）。全量测试、clippy 以 CI 为准，见 PR 描述。
+- **下一步**：PR 6 项必需检查通过后等独立审查。每房间 16 MiB、每建组者 4 MiB 的数值是估算（没有实测附件上传的真实帧大小），部署后如果正常使用触顶再调。
+- **阻塞与需要人拍板的事**：无。
 ## 2026-12-01 11:50 · 修复 master 供应链检查：前端 cross-spawn 升到 7.1.2
 
 - **执行者**：Claude Sonnet 5.5（Kiro Crew worker），worktree `.worktrees/cross-spawn`，分支 `fix/cross-spawn-advisory`。
