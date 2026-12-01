@@ -62,6 +62,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 
 ## 日志
 
+## 2026-12-01 21:30 · 发布准备：版本号 1.4.2 → 1.4.3
+
+- **执行者**：Claude Opus 5.5（Kiro Crew 主会话），worktree `.worktrees/release-v143`，分支 `chore/release-v1.4.3`（基于 `origin/master` `657ba73`）。
+- **做了什么**：根 `Cargo.toml` 工作区版本与 `Cargo.lock` 中 `lan-chat-backup`、`lan-chat-desktop`、`lan-chat-server` 改为 1.4.3，`node scripts/check-version.mjs --sync` 同步 `tauri.conf.json`、`frontend/package.json`、`installer/LANChat.iss`、`scripts/package-installer.ps1`；新增 `docs/release-notes/v1.4.3.md`，`frontend/src/changelog/releaseNotes.ts` 换成 1.4.3 说明。1.4.3 相对 1.4.2 只含人格账号同步（#60、#61、#62）。
+- **验证**：`node scripts/check-version.mjs` 输出「发布版本一致：1.4.3」。其余以 CI 为准。
+- **未做**：打标签、发布、部署服务端（服务端 v1.4.2 的部署由另一个会话进行中，见 `lanchat-tencent-deploy-result.md`）。
+- **下一步**：本 PR 合并后打 `v1.4.3` 标签，工作流生成草稿，核对后公开；服务端升级前需确认 `30-bot-key.conf` 指向的密钥文件可用。
+- **阻塞与需要人拍板的事**：无。
 ## 2026-12-01 19:35 — 账号人格同步 批次 2（Android）
 
 - **执行者**：Claude Sonnet 5.5（Kiro Crew worker），worktree `.worktrees/persona-android`，分支 `feat/persona-sync-android`，基于 `origin/master` `bbb11e3`。
