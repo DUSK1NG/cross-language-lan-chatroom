@@ -586,6 +586,7 @@ impl Online {
                 String::new()
             },
             target_user_code: target.clone(),
+            user_code: identity.code.clone(),
             ..Message::default()
         };
         for code in audience {

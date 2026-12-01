@@ -73,6 +73,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 - **验证**：`cargo test --locked -j 1 -p lan-chat-server --features test-hooks scope_tests`（4 个新测试：跨房间被拒、同房间流程正常、建组者上限、过期清理）。全量测试、clippy 以 CI 为准，见 PR 描述。
 - **下一步**：PR 6 项必需检查通过后等独立审查。每房间 16 MiB、每建组者 4 MiB 的数值是估算（没有实测附件上传的真实帧大小），部署后如果正常使用触顶再调。
 - **阻塞与需要人拍板的事**：无。
+## 2026-12-01 11:17 · 消息编号不可被他人复用，撤回只匹配本人消息（审查 S1）
+
+- **执行者**：Claude Sonnet 5.5（Kiro Crew worker），worktree `.worktrees/s1-message-id`，分支 `fix/s1-message-id`。
+- **做了什么**：`server-rust/src/store.rs` 的 `persist_chat`（LAN 与在线群/私信共用的插入点）在同一事务内检查同一 `kind + conversation_key` 下是否已有其他发送者用了该 `message_id`，有就返回 `Rejected("Message ID is already used by another sender")`，客户端收到带 `message_id` / `command_id` 的 `error`，不覆盖、不静默丢弃；同一发送者重发仍走原来的幂等回执。`server-rust/src/lan/messages.rs` 的撤回查询改为优先本人的行（其次当前房间、最新），非作者且无管理权限仍被拒绝。LAN 与在线的 `message_recalled` 事件用现有 `user_code` 字段带上作者代码（没有新协议字段、没有新 capability）。`crates/client-core`：`State::recall` 在事件带作者时只改该作者的行，没有作者（旧服务器）时退回只按编号；`merge` 与 LAN 历史刷新对所有版本都同时核对 `message_id` 和 `user_code`。在线的撤回和编辑本来就按 `sender_code` 限定，没有改。
+- **数据库迁移**：无。没有加唯一索引、没有改表结构。库里已有的同会话同编号不同发送者的旧行不会被改动或删除；之后其他发送者不能再往该编号写入，撤回时各自只命中自己的行。不同会话（房间）里相同编号仍然允许。
+- **验证**：`cargo test -p lan-chat-server --locked` 全部通过（单测 100，含新增 2 项；health 2、heartbeat 1、lan_desktop 1、lan_p0 8、online_hardening 2）；`cargo test -p lan-chat-client-core --locked --lib` 12 项通过（含新增 1 项）；`cargo clippy -p lan-chat-server -p lan-chat-client-core --all-targets --locked -- -D warnings` 无告警。在线群/私信的复用拒绝没有单独的测试，走同一个 `persist_chat`。
+- **已知限制**：检查按会话扫描活跃行（最多 `ACTIVE_HISTORY_LIMIT`），没有新索引；已归档的行不参与检查。旧客户端对带多余 `user_code` 的 `message_recalled` 的行为：Android 源码只读 `message_id`，桌面旧版未验证。Android 的撤回/合并仍按编号匹配，待另一个 Android 任务跟进。
+- **下一步**：独立审查后合并。
+- **阻塞/待拍板**：无。
+
 ## 2026-12-01 11:50 · 修复 master 供应链检查：前端 cross-spawn 升到 7.1.2
 
 - **执行者**：Claude Sonnet 5.5（Kiro Crew worker），worktree `.worktrees/cross-spawn`，分支 `fix/cross-spawn-advisory`。

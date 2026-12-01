@@ -468,12 +468,13 @@ impl State {
         }
     }
 
-    /// Live recall: the server event carries only the message id, so the stored row is rewritten
-    /// in place instead of hidden — the thread keeps a centred notice where the message was.
-    pub fn recall(&mut self, id: &str) {
+    /// Live recall: the stored row is rewritten in place instead of hidden — the thread keeps a
+    /// centred notice where the message was. Servers that name the author only recall that
+    /// author's row; an older server sends no author and the message id alone decides.
+    pub fn recall(&mut self, id: &str, author: &str) {
         for (key, rows) in self.histories.iter_mut() {
             let group = key.starts_with("group:");
-            for row in rows.iter_mut().filter(|row| row.message_id == id) {
+            for row in rows.iter_mut().filter(|row| recalls(row, id, author)) {
                 if row.system_message {
                     continue;
                 }
@@ -486,7 +487,11 @@ impl State {
                 row.delivery_state.clear();
             }
         }
-        for row in self.search.iter_mut().filter(|row| row.message_id == id) {
+        for row in self
+            .search
+            .iter_mut()
+            .filter(|row| recalls(row, id, author))
+        {
             if row.system_message {
                 continue;
             }
@@ -510,6 +515,10 @@ impl State {
     }
 }
 
+fn recalls(row: &Row, id: &str, author: &str) -> bool {
+    row.message_id == id && (author.is_empty() || row.user_code.eq_ignore_ascii_case(author))
+}
+
 /// Recalled messages keep their slot in the thread as a centred notice (Android parity):
 /// "X 撤回了一条消息" for somebody else's group message, the bare notice everywhere else.
 fn recalled_notice(name: &str, bare: bool) -> String {
@@ -522,8 +531,7 @@ fn recalled_notice(name: &str, bare: bool) -> String {
 
 pub fn merge(rows: &mut Vec<Row>, mut row: Row, online: bool) -> bool {
     if let Some(prior) = rows.iter_mut().find(|prior| {
-        prior.message_id == row.message_id
-            && (!online || prior.user_code.eq_ignore_ascii_case(&row.user_code))
+        prior.message_id == row.message_id && prior.user_code.eq_ignore_ascii_case(&row.user_code)
     }) {
         if row.created_at.is_empty() {
             row.created_at.clone_from(&prior.created_at);
@@ -598,6 +606,34 @@ mod tests {
         assert_eq!(names(&state), vec!["a", "b", "c"]);
         assert_eq!(state.rooms_offset, 3);
         assert!(!state.rooms_has_more);
+    }
+
+    #[test]
+    fn same_message_id_from_two_senders_stays_two_rows_and_recall_names_the_author() {
+        let mut state = State::new(Edition::Lan, ConnectionForm::default());
+        for (code, content) in [("ALICE1", "alice text"), ("BOB001", "bob text")] {
+            let message = Message {
+                kind: "chat".into(),
+                room: "lobby".into(),
+                message_id: "shared-id".into(),
+                user_code: code.into(),
+                username: code.into(),
+                content: content.into(),
+                ..Message::default()
+            };
+            state.add(message, Edition::Lan, None, false);
+        }
+        let key = Conversation::room("lobby").key();
+        assert_eq!(state.histories[&key].len(), 2);
+
+        state.recall("shared-id", "bob001");
+        let rows = &state.histories[&key];
+        assert!(!rows[0].system_message && rows[0].content == "alice text");
+        assert!(rows[1].system_message);
+
+        // A server that sends no author still recalls by message id alone.
+        state.recall("shared-id", "");
+        assert!(state.histories[&key].iter().all(|row| row.system_message));
     }
 
     /// 首页加载完成后，服务端主动推送的 offset=0 刷新必须整体替换，否则
