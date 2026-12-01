@@ -376,7 +376,12 @@ fn dead_token(status: StatusCode, body: &Value) -> bool {
     };
     body.pointer("/error/details")
         .and_then(Value::as_array)
-        .is_some_and(|details| details.iter().any(|detail| detail["errorCode"] == code))
+        .is_some_and(|details| {
+            details.iter().any(|detail| {
+                detail["@type"] == "type.googleapis.com/google.firebase.fcm.v1.FcmError"
+                    && detail["errorCode"] == code
+            })
+        })
 }
 
 fn delete_token(store: &Connection, token: &str, code: &str) -> Result<()> {
@@ -459,13 +464,32 @@ mod tests {
     fn registering_a_ninth_token_drops_the_oldest() {
         let dir = TempDir::new();
         let store = open(&dir);
-        for index in 0..9 {
+        for index in 0..8 {
             register(&store, "alice", &token(index));
         }
-        assert_eq!(
-            tokens(&store, "alice"),
-            (1..9).map(token).collect::<Vec<_>>()
-        );
+        // 等过一毫秒，让重新注册的 token(0) 的 updated_at 严格大于其余令牌。
+        thread::sleep(Duration::from_millis(2));
+        register(&store, "alice", &token(0));
+        register(&store, "alice", &token(8));
+        let mut kept = vec![token(0)];
+        kept.extend((2..9).map(token));
+        assert_eq!(tokens(&store, "alice"), kept);
+    }
+
+    #[test]
+    fn bad_request_payload_error_keeps_the_token() {
+        let dir = TempDir::new();
+        let store = open(&dir);
+        register(&store, "alice", &token(0));
+        let payload = json!({"error": {"code": 400, "status": "INVALID_ARGUMENT", "details": [{
+            "@type": "type.googleapis.com/google.rpc.BadRequest",
+            "fieldViolations": [{"field": "message.data[0].value", "description": "Invalid value"}]
+        }]}});
+        deliver(&store.0, &direct("alice"), |_| {
+            Ok(dead_token(StatusCode::BAD_REQUEST, &payload))
+        })
+        .expect("发送");
+        assert_eq!(tokens(&store, "alice"), vec![token(0)]);
     }
 
     #[test]
