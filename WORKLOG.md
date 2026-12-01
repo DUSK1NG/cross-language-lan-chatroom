@@ -81,6 +81,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 - **下一步**：独立审查后合并。
 - **阻塞/待拍板**：无。
 
+## 2026-12-01 09:40 · 发布流水线加固（审查 C1、C2、L4、L5、L7，安卓 A10）
+
+- **执行者**：Sonnet 5.5（Kiro Crew worker），worktree `.worktrees/release-hardening`，分支 `ci/release-workflow-hardening`。
+- **做了什么**：`.github/workflows/release.yml`：（C1）`draft` 只剩下载产物和 `create-release.mjs`，是唯一持 `contents: write` 与 `GH_TOKEN` 的作业；编译验签工具和验签移到新的只读作业 `verify`，`draft` 等它通过。（C2）原 `desktop` 作业拆成：`desktop` 只构建、无 Environment 无 secret，产物以 `desktop-build-<edition>` 交接；新 `sign-desktop`（沿用原按版别 Environment）只装签名器、签名、生成清单和发布声明，私钥文件删除放进 `finally`，失败也会删。（L4）并发组改为 `release-${{ inputs.tag || github.ref_name }}`。（L5）两个 `sign-sums-*` 的 checkout 加 `ref: refs/tags/<tag>`。（L7）三处 `rust-cache` 全部去掉。另：所有 checkout 加 `persist-credentials: false`；`checksums`、`verify`、`draft` 按名字白名单下载 artifact，未签名的 `desktop-build-*` 不会混进发布目录。`ci.yml` 的 OSV 扫描加 `--lockfile=android/app/gradle.lockfile`（A10）；扫描立刻报 7 条，全部来自 `androidLintTool`（AGP 自带 lint，不进 APK）或只在编译类路径出现的旧版本，新增 `android/app/osv-scanner.toml` 按公告号豁免，截止 2027-02-28（OSV 只读锁文件同目录的配置，根目录那份对它不生效）。`scripts/tests/release-workflow.test.mjs`：改写受拆分影响的断言，新增 3 项。审查后补：`scripts/verify-release-assets.mjs` 新增 `assertNoUnexpectedAssets`，发布目录里出现名单（`checksumNames` + `SHA256SUMS` 及两个版别签名 + 两个 zip 签名）之外的文件即失败，防止被投毒的构建作业夹带文件进草稿（`create-release.mjs` 会上传整个目录）；`scripts/tests/release-assets.test.mjs` 的夹具把密钥文件挪出发布目录、`SHA256SUMS.sig` 改为移动（与签名作业的 `mv` 一致），并新增 1 项测试。已与 master 合并（#48、#50 的日志条目都保留）。
+- **验证**：`node --test scripts/tests/release-workflow.test.mjs` 23/23（新测试在旧 `release.yml` 上 3 项均失败）；`actionlint 1.7.12` 对 `release.yml`、`ci.yml` 无告警；本机 `osv-scanner 2.7.1 scan source` 按 CI 的五个锁文件扫描，加豁免前 7 条，加后 No issues。`release-assets.test.mjs` 26/26（本机用主检出已编译的 verifier；另用一个临时的端到端用例确认接线，已删除）。**未验证**：`sign-desktop` 与 `verify`/`draft` 的新交接只在打 tag 时运行，没做 rc 演练；`pattern` 的花括号写法只在本机用 minimatch 9 测过匹配结果。
+- **下一步**：独立审查后合并；合并后建议发 `v1.4.2-rc.1` 走一遍四个环境并删除草稿和 tag，再正式发版。AGP 升级后删掉 `android/app/osv-scanner.toml` 里 lint 工具那几条。
+- **阻塞/待拍板**：无。未做：安卓作业里 gradle 编译与签名仍在同一作业（`release-android`），与 C2 同类，审查报告没有列，需要另议；C3 之外的 L6、L8-L10 不在本 PR。
+
 ## 2026-12-01 09:50 · MLS 身份校验入库，并补握手后断开计失败的回归测试
 
 - **执行者**：Sonnet 5.5（Kiro Crew worker）。
