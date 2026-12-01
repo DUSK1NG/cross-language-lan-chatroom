@@ -137,6 +137,7 @@ export type BridgeState = {
   edition?: 'lan' | 'online';
   onlineFiles?: boolean;
   onlineGroups?: boolean;
+  botPersonaSync?: boolean;
   groupManagement?: boolean;
   groupAttachments?: boolean;
   groupHasMore?: boolean;
@@ -190,6 +191,15 @@ export type BridgeCommand = {
   payload: Record<string, unknown>;
 };
 
+export type BotPersonaBody = {
+  persona_id: string;
+  bot_user_code: string;
+  system_prompt: string;
+  custom_error_message: string;
+};
+
+export type BotPersonaSummary = { persona_id: string; bot_user_code: string; revision: number };
+
 export type CommandResult = {
   id: string;
   ok: boolean;
@@ -200,6 +210,11 @@ export type CommandResult = {
     revision: number;
     settings: { endpoint: string; source_id: string; provider_id: string; persona_id: string };
     openapiKey?: string;
+  };
+  botPersona?: {
+    personas?: BotPersonaSummary[];
+    persona?: BotPersonaBody;
+    revision?: number;
   };
 };
 

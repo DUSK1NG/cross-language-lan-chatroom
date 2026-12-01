@@ -9,7 +9,7 @@ import { astrbotSettings } from './runtimeBridge';
 
 type Account = NonNullable<CommandResult['botSettings']>;
 const blank = { endpoint: '', source_id: '', provider_id: '', persona_id: '' };
-const inputClass = 'w-full rounded-md border border-control bg-input px-3 py-2 text-body text-ink';
+export const inputClass = 'w-full rounded-md border border-control bg-input px-3 py-2 text-body text-ink';
 const resources = [
   { name: 'source', title: '模型源', id: 'source_id', fields: [
     { key: 'api_base', label: '模型 API 地址', type: 'url' },

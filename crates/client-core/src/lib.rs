@@ -14,10 +14,12 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{SecondsFormat, Utc};
 use lan_chat_protocol::{
-    LAN_DIRECTORY_PAGE, LAN_HISTORY_PAGES, LAN_ROOM_ROLES, MAX_FRAME_BYTES, Message,
-    ONLINE_BOT_KEY_SYNC, ONLINE_BOT_SETTINGS, ONLINE_FILES, ONLINE_GROUP_ATTACHMENTS,
-    ONLINE_GROUP_MANAGEMENT, ONLINE_GROUPS, ONLINE_HISTORY_PAGES, ONLINE_IMAGES, ONLINE_SOCIAL,
-    OnlineBotSettings, OnlineBotSettingsWithKey, ROOM_PASSWORD,
+    BOT_PERSONA_ERROR_MAX_BYTES, BOT_PERSONA_ID_MAX_BYTES, BOT_PERSONA_PROMPT_MAX_BYTES,
+    BotPersona, BotPersonaRef, BotPersonaSummary, LAN_DIRECTORY_PAGE, LAN_HISTORY_PAGES,
+    LAN_ROOM_ROLES, MAX_FRAME_BYTES, Message, ONLINE_BOT_KEY_SYNC, ONLINE_BOT_PERSONA_SYNC,
+    ONLINE_BOT_SETTINGS, ONLINE_FILES, ONLINE_GROUP_ATTACHMENTS, ONLINE_GROUP_MANAGEMENT,
+    ONLINE_GROUPS, ONLINE_HISTORY_PAGES, ONLINE_IMAGES, ONLINE_SOCIAL, OnlineBotSettings,
+    OnlineBotSettingsWithKey, ROOM_PASSWORD,
 };
 use ring::digest::{SHA256, digest};
 use serde::Deserialize;
@@ -606,6 +608,16 @@ impl Client {
                         message.revision = payload.revision;
                         delayed = true;
                     }
+                    "botPersona.list" | "botPersona.get" | "botPersona.save"
+                    | "botPersona.delete" => {
+                        ensure!(
+                            session.has(ONLINE_BOT_PERSONA_SYNC),
+                            "服务器不支持账号人格同步"
+                        );
+                        message = persona_request(kind, &payload.content, payload.revision)?;
+                        message.command_id = id.clone();
+                        delayed = true;
+                    }
                     "history.groupMore" => {
                         let group = state
                             .active
@@ -954,6 +966,31 @@ impl Client {
                     };
                 }
             }
+            "bot_persona_list" | "bot_persona_get" | "bot_persona_save" | "bot_persona_delete" => {
+                if state.room_commands.remove(&message.command_id) {
+                    let persona = match message.kind.as_str() {
+                        "bot_persona_list" => {
+                            serde_json::from_str::<Vec<BotPersonaSummary>>(&message.content)
+                                .map(|personas| json!({ "personas": personas }))
+                        }
+                        "bot_persona_get" => serde_json::from_str::<BotPersona>(&message.content)
+                            .map(|persona| json!({ "revision": message.revision, "persona": persona })),
+                        _ => Ok(json!({ "revision": message.revision })),
+                    };
+                    match persona {
+                        Ok(bot_persona) => self.ui.emit(
+                            "chat:result",
+                            json!({
+                                "id": message.command_id, "ok": true, "botPersona": bot_persona
+                            }),
+                        ),
+                        Err(error) => self.result(
+                            &message.command_id,
+                            Err(anyhow::anyhow!("账号人格响应格式无效：{error}")),
+                        ),
+                    };
+                }
+            }
             "history_response" => {
                 let reference = if !message.group_id.is_empty() {
                     let Some(group) = state.groups.get(&message.group_id) else {
@@ -1183,6 +1220,50 @@ impl Client {
     }
 }
 
+/// 按服务端 `personas.rs` 的相同限制构造账号人格请求，超限在发送前报错。
+fn persona_request(kind: &str, content: &str, revision: i64) -> Result<Message> {
+    let mut message = Message::default();
+    match kind {
+        "botPersona.list" => message.kind = "bot_persona_list".into(),
+        "botPersona.get" | "botPersona.delete" => {
+            serde_json::from_str::<BotPersonaRef>(content).context("人格请求格式无效")?;
+            message.kind = if kind == "botPersona.get" {
+                "bot_persona_get"
+            } else {
+                "bot_persona_delete"
+            }
+            .into();
+            message.content = content.into();
+        }
+        _ => {
+            let persona: BotPersona = serde_json::from_str(content).context("人格内容格式无效")?;
+            ensure!(
+                !persona.persona_id.is_empty()
+                    && persona.persona_id.len() <= BOT_PERSONA_ID_MAX_BYTES
+                    && !persona.persona_id.chars().any(char::is_control),
+                "人格编号须为 1–256 字节的单行文本"
+            );
+            ensure!(
+                !persona.system_prompt.trim().is_empty()
+                    && persona.system_prompt.len() <= BOT_PERSONA_PROMPT_MAX_BYTES,
+                "系统提示词须非空且不超过 16 KiB"
+            );
+            ensure!(
+                persona.custom_error_message.len() <= BOT_PERSONA_ERROR_MAX_BYTES,
+                "自定义出错回复不超过 1 KiB"
+            );
+            message.kind = "bot_persona_save".into();
+            message.content = content.into();
+            message.revision = revision;
+            ensure!(
+                serde_json::to_vec(&message)?.len() <= MAX_FRAME_BYTES - 1024,
+                "人格内容编码后超过单帧长度"
+            );
+        }
+    }
+    Ok(message)
+}
+
 fn error_payload(code: &str, detail: &str, source: &str, id: &str, retryable: bool) -> Value {
     json!({"code":code,"message":detail,"source":source,"retryable":retryable,"commandId":id})
 }
@@ -1273,6 +1354,41 @@ mod tests {
             .and_then(|(_, payload)| payload["error"]["message"].as_str())
             .unwrap_or_else(|| panic!("命令 {id} 应当失败"))
             .to_owned()
+    }
+
+    #[test]
+    fn persona_request_applies_server_limits_before_sending() {
+        let save = |id: &str, prompt: &str, error: &str| {
+            let content = json!({
+                "persona_id": id, "bot_user_code": "botaa",
+                "system_prompt": prompt, "custom_error_message": error
+            })
+            .to_string();
+            persona_request("botPersona.save", &content, 2)
+        };
+        let message = save("工作助手", "你好", "").expect("valid persona");
+        assert_eq!(
+            (message.kind.as_str(), message.revision),
+            ("bot_persona_save", 2)
+        );
+        for (id, prompt, error, expected) in [
+            ("", "x", "", "人格编号"),
+            ("a\nb", "x", "", "人格编号"),
+            (&"a".repeat(257), "x", "", "人格编号"),
+            ("p", "  ", "", "系统提示词"),
+            ("p", &"x".repeat(16 * 1024 + 1), "", "系统提示词"),
+            ("p", "x", &"x".repeat(1025), "出错回复"),
+            // 每个引号经两层 JSON 转义后膨胀到 4 字节，16 KiB 的提示词会撑破单帧。
+            ("p", &"\"".repeat(16 * 1024), "", "单帧"),
+        ] {
+            let Err(error) = save(id, prompt, error) else {
+                panic!("{expected} 应当被拒绝");
+            };
+            let error = error.to_string();
+            assert!(error.contains(expected), "{error}");
+        }
+        let unknown = persona_request("botPersona.get", r#"{"persona_id":"p","extra":1}"#, 0);
+        assert!(unknown.is_err());
     }
 
     #[tokio::test]
