@@ -1,7 +1,7 @@
 use std::{
     fs::{self, OpenOptions},
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
@@ -12,6 +12,8 @@ use lan_chat_client_core::Client;
 use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter, Manager, Url, async_runtime::Mutex};
 use tauri_plugin_updater::{Update, UpdaterExt};
+
+mod statement;
 
 const EDITION: &str = if cfg!(feature = "online") {
     "online"
@@ -50,8 +52,55 @@ pub struct Updates(Mutex<Option<Pending>>);
 
 struct Pending {
     update: Update,
+    statement: statement::Statement,
     size: u64,
     bytes: Option<Vec<u8>>,
+}
+
+fn saved_floor(app: &AppHandle) -> Result<String> {
+    let path = app.path().app_local_data_dir()?.join(format!("updater-floor-{EDITION}.log"));
+    match fs::read_to_string(&path) {
+        Ok(text) => floor_from_log(&text, &path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(env!("CARGO_PKG_VERSION").to_owned()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn floor_from_log(text: &str, path: &Path) -> Result<String> {
+    let mut floor = env!("CARGO_PKG_VERSION").to_owned();
+    for line in text.lines() {
+        let parsed = statement::version(line).with_context(|| format!(
+            "更新版本记录文件 {} 含无法解析的内容 {line:?}，已停止更新检查。请删除该文件后重新检查更新", path.display()))?;
+        if parsed > statement::version(&floor)? { floor = line.into(); }
+    }
+    Ok(floor)
+}
+
+fn persist_floor(app: &AppHandle, floor: &str) -> Result<()> {
+    if statement::version(floor)? <= statement::version(&saved_floor(app)?)? { return Ok(()); }
+    let dir = app.path().app_local_data_dir()?;
+    fs::create_dir_all(&dir)?;
+    let mut file = OpenOptions::new().create(true).append(true).open(dir.join(format!("updater-floor-{EDITION}.log")))?;
+    writeln!(file, "{floor}")?;
+    file.sync_all()?;
+    Ok(())
+}
+
+async fn bounded_document(url: Url) -> Result<Vec<u8>> {
+    https(&url)?;
+    let mut response = https_client(reqwest::Client::builder(), tls_roots()?)
+        .timeout(std::time::Duration::from_secs(30)).build()?.get(url).send().await?.error_for_status()?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(bytes.len() + chunk.len() <= 16 * 1024, "更新声明过大");
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+fn validate_pending(app: &AppHandle, pending: &Pending) -> Result<()> {
+    pending.statement.validate(env!("CARGO_PKG_VERSION"), &pending.update.version, pending.size,
+        &saved_floor(app)?, chrono::Utc::now())
 }
 
 fn executable_dir() -> Result<PathBuf> {
@@ -131,6 +180,14 @@ pub async fn check_desktop_update(app: AppHandle) -> Result<Option<Value>, Strin
             (1..=MAX_INSTALLER_BYTES).contains(&size),
             "更新包大小超出范围"
         );
+        // Resolve beside the installer, never trust metadata to supply a different signing key.
+        let suffix = if update.download_url.path().contains("-rc.") { "-rc" } else { "" };
+        let name = format!("release-{EDITION}{suffix}.json");
+        let bytes = bounded_document(update.download_url.join(&name)?).await?;
+        let signature = bounded_document(update.download_url.join(&format!("{name}.sig"))?).await?;
+        let statement = statement::verify(&bytes, &signature, key)?;
+        statement.validate(env!("CARGO_PKG_VERSION"), &update.version, size, &saved_floor(&app)?, chrono::Utc::now())?;
+        persist_floor(&app, &statement.floor)?;
         let summary = json!({
             "version": update.version,
             "notes": update.body,
@@ -141,6 +198,7 @@ pub async fn check_desktop_update(app: AppHandle) -> Result<Option<Value>, Strin
         });
         *pending = Some(Pending {
             update,
+            statement,
             size,
             bytes: None,
         });
@@ -158,6 +216,7 @@ pub async fn download_desktop_update(app: AppHandle, version: String) -> Result<
         let mut pending = state.0.lock().await;
         let pending = pending.as_mut().context("请先检查更新")?;
         ensure!(pending.update.version == version, "待下载版本已变更");
+        validate_pending(&app, pending)?;
         pending.bytes = None;
         let mut response = https_client(reqwest::Client::builder(), tls_roots()?)
             .build()?
@@ -179,6 +238,8 @@ pub async fn download_desktop_update(app: AppHandle, version: String) -> Result<
         }
         ensure!(bytes.len() as u64 == pending.size, "更新包大小与清单不一致");
         pending.update.verify(&bytes)?;
+        validate_pending(&app, pending)?;
+        pending.statement.verify_bytes(&bytes)?;
         pending.bytes = Some(bytes);
         Ok(())
     }
@@ -194,8 +255,10 @@ pub async fn install_desktop_update(app: AppHandle, version: String) -> Result<(
         let pending = state.0.lock().await;
         let pending = pending.as_ref().context("请先检查并下载更新")?;
         ensure!(pending.update.version == version, "待安装版本已变更");
+        validate_pending(&app, pending)?;
         let bytes = pending.bytes.as_ref().context("更新包尚未下载完成")?;
         pending.update.verify(bytes)?;
+        pending.statement.verify_bytes(bytes)?;
         let sequence = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let dir = app
             .path()
@@ -224,4 +287,17 @@ pub async fn install_desktop_update(app: AppHandle, version: String) -> Result<(
     }
     .await
     .map_err(|error: anyhow::Error| format!("{error:#}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_floor_log_names_the_file_and_the_fix() {
+        let path = Path::new("updater-floor-lan.log");
+        assert_eq!(floor_from_log("99.0.0\n", path).unwrap(), "99.0.0");
+        let message = format!("{:#}", floor_from_log("99.0.0\ngarbage\n", path).unwrap_err());
+        assert!(message.contains("updater-floor-lan.log") && message.contains("garbage") && message.contains("删除该文件"), "{message}");
+    }
 }

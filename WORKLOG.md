@@ -62,6 +62,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 
 ## 日志
 
+## 2026-12-01 08:50 · 发布声明（签名的 release-<edition>[-rc].json）入库
+
+- **执行者**：Sonnet 5.5（Kiro Crew worker）。
+- **做了什么**：把 11-30 另一会话留在主 worktree 的未提交改动里「发布声明」部分单独提成 PR：更新包旁新增带 minisign 签名的 `release-<edition>[-rc].json`（版本、安装器 SHA-256、大小、floor、min_supported、key_id、签发/过期时间）；桌面端验签并做版本单调与 floor 检查，floor 记在 `updater-floor-<edition>.log`；安装器静默/更新模式拒绝降级，交互安装弹窗确认；`verify-release-assets` / `write-checksums` 纳入声明及其签名。该批改动里的 MLS 身份校验、loadgen、备份演练脚本、计划文档不在本 PR。顺带修两处：声明默认有效期 30 天改为 180 天（`LANCHAT_STATEMENT_DAYS`），客户端允许 `issued_at` 比本机时间晚最多 24 小时；floor 文件有无法解析的行时，错误里写明文件路径和恢复方法（删除该文件后重新检查更新）。
+- **验证**：`node --test scripts/tests/release-assets.test.mjs` 25/25、`release-workflow.test.mjs` 20/20；Rust 单测与 clippy 靠 CI（本机内存紧，desktop 无法本地构建）。未做 rc 演练：签名与草稿只在打 tag 时运行。
+- **下一步**：发版间隔超过 180 天前，需再发一版或补发声明，否则所有客户端的更新检查会因声明过期失败；签名步骤拆出 desktop 作业留给发布流水线 PR；MLS 身份校验另开 PR。
+- **阻塞/待拍板**：无。
 ## 2026-12-01 08:30 · 在线登录/注册来源表写满后降级到前缀桶（审查 S6）
 
 - **执行者**：kirocrew-worker（Claude Opus 5.5），worktree `.worktrees/online-auth`，分支 `fix/online-auth-source-table`。

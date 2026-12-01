@@ -22,7 +22,13 @@ export function checksumNames(tag) {
     'lan-chat-backup-linux-x86_64',
     'lan-chat-server-linux-x86_64',
     `latest-lan${suffix}.json`,
-    `latest-online${suffix}.json`
+    `latest-online${suffix}.json`,
+    // The signed release statements are what clients trust for version/floor, so they must be
+    // covered by the signed checksum manifest like every other published document.
+    `release-lan${suffix}.json`,
+    `release-lan${suffix}.json.sig`,
+    `release-online${suffix}.json`,
+    `release-online${suffix}.json.sig`
   ];
 }
 
