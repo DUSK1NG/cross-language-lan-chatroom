@@ -396,6 +396,58 @@ describe('App', () => {
     }
   });
 
+  it('reads, saves and deletes account personas, and shows server errors', async () => {
+    const bridge = createFakeBridge({
+      ...disconnectedState,
+      edition: 'online',
+      botPersonaSync: true,
+      connection: { phase: 'connected', statusText: '已连接', retryable: false },
+      navigation: { page: 'workspace' }
+    });
+    const persona = { persona_id: '工作助手', bot_user_code: 'botaa', system_prompt: '你好', custom_error_message: '' };
+    const listeners = new Set<(result: CommandResult) => void>();
+    vi.spyOn(bridge, 'subscribeCommandResult').mockImplementation((listener) => {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    });
+    const dispatch = vi.spyOn(bridge, 'dispatch').mockImplementation((command) => {
+      const reply: Record<string, Partial<CommandResult>> = {
+        'botSettings.get': { ok: true, botSettings: { revision: 1, settings: { endpoint: '', source_id: '', provider_id: '', persona_id: '' } } },
+        'botPersona.list': { ok: true, botPersona: { personas: [{ persona_id: '工作助手', bot_user_code: 'botaa', revision: 4 }] } },
+        'botPersona.get': { ok: true, botPersona: { revision: 4, persona } },
+        'botPersona.save': { ok: false, error: { code: 'command_failed', message: '人格不存在或已在其他设备更新，请重新读取账号人格', source: 'controller', retryable: false } },
+        'botPersona.delete': { ok: true, botPersona: { revision: 0 } }
+      };
+      queueMicrotask(() => listeners.forEach((listener) => listener({ id: command.id, ok: false, ...reply[command.type] })));
+    });
+    render(<App bridge={bridge} />);
+    fireEvent.click(await screen.findByRole('button', { name: '设置' }));
+    fireEvent.click(screen.getByRole('button', { name: '机器人' }));
+    const form = within(await screen.findByRole('form', { name: '账号人格' }));
+    expect(form.getByRole('button', { name: '从账号删除人格' })).toBeDisabled();
+    fireEvent.keyDown(form.getByRole('button', { name: '读取列表' }), { key: 'ArrowDown' });
+    fireEvent.click(await within(await screen.findByRole('menu')).findByRole('menuitem', { name: '工作助手（机器人 botaa）' }));
+    await waitFor(() => expect(form.getByLabelText('系统提示词')).toHaveValue('你好'));
+
+    // 改成别的编号后删除不可用；改回原编号后仍按已读版本保存。
+    fireEvent.change(form.getByLabelText('人格编号'), { target: { value: '别的' } });
+    expect(form.getByRole('button', { name: '从账号删除人格' })).toBeDisabled();
+    fireEvent.change(form.getByLabelText('人格编号'), { target: { value: '工作助手' } });
+    fireEvent.click(form.getByRole('button', { name: '保存人格到账号' }));
+    expect(dispatch).toHaveBeenLastCalledWith(expect.objectContaining({
+      type: 'botPersona.save', payload: { revision: 4, content: JSON.stringify(persona) }
+    }));
+    expect(await form.findByText(/已在其他设备更新/)).toBeVisible();
+
+    fireEvent.click(form.getByRole('button', { name: '从账号删除人格' }));
+    expect(dispatch).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'botPersona.delete' }));
+    fireEvent.click(form.getByRole('button', { name: '确认删除' }));
+    expect(dispatch).toHaveBeenLastCalledWith(expect.objectContaining({
+      type: 'botPersona.delete', payload: { content: JSON.stringify({ persona_id: '工作助手' }) }
+    }));
+    await waitFor(() => expect(form.getByLabelText('人格编号')).toHaveValue(''));
+  });
+
   it('shows performance and graphics status and dispatches performance mode changes', async () => {
     const bridge = createFakeBridge({
       ...disconnectedState,

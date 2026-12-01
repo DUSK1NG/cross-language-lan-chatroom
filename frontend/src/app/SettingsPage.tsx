@@ -12,6 +12,7 @@ import { SegmentedRadio, Select, Switch } from '../components/ui/controls';
 import { IconButton } from '../components/ui/icon-button';
 import { cn } from '../lib/cn';
 import { desktopUpdateRuntime, type DesktopUpdate } from './runtimeBridge';
+import { BotPersonaSection } from './BotPersonaSection';
 import { BotSettingsSection } from './BotSettingsSection';
 
 type SettingsPageProps = { bridge: ChatBridgeClient; state: BridgeState; onBack(): void; onShowReleaseNotes?(): void };
@@ -128,7 +129,10 @@ export function SettingsPage({ bridge, state, onBack, onShowReleaseNotes }: Sett
             )}
             {category === 'privacy' && <PrivacySection bridge={bridge} state={state} />}
             {category === 'bot' && state.edition === 'online' && (
-              <BotSettingsSection key={state.identity.userCode} bridge={bridge} />
+              <>
+                <BotSettingsSection key={state.identity.userCode} bridge={bridge} />
+                {state.botPersonaSync && <BotPersonaSection key={`persona-${state.identity.userCode}`} bridge={bridge} />}
+              </>
             )}
             {category === 'about' && (
               <Group title="LAN Chat">

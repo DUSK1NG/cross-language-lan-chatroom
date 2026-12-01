@@ -352,6 +352,7 @@ impl State {
             "onlineGroups":connected && self.session.as_ref().is_some_and(|session| session.has(lan_chat_protocol::ONLINE_GROUPS)),
             "groupManagement":connected && self.session.as_ref().is_some_and(|session| session.has(lan_chat_protocol::ONLINE_GROUP_MANAGEMENT)),
             "groupAttachments":connected && self.session.as_ref().is_some_and(|session| session.has(lan_chat_protocol::ONLINE_GROUP_ATTACHMENTS)),
+            "botPersonaSync":connected && self.session.as_ref().is_some_and(|session| session.has(lan_chat_protocol::ONLINE_BOT_PERSONA_SYNC)),
             "lanRoomRoles":connected && self.session.as_ref().is_some_and(|session| session.has(lan_chat_protocol::LAN_ROOM_ROLES)),
             "identity": {"displayName":self.identity.username,"userCode":self.identity.user_code,"admin":self.identity.is_admin},
             "navigation": navigation, "rooms":rooms,"directMessages":direct,"activeMessages":visible,"members":members,

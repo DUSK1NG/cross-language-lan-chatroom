@@ -71,6 +71,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 - **未做**：桌面端（另一个 PR）；没有给 Android 增加人格编号以外的机器人账号校验，格式错误由服务端返回。
 - **下一步**：CI 通过后独立审查，合并；部署由用户批准后单独进行。
 
+## 2026-12-01 19:30 · 人格提示词账号同步，批次 2：桌面端
+
+- **执行者**：Claude Sonnet 5.5（Kiro Crew 主会话，接手并整理子代理中途停下后留在 worktree 里的改动），worktree `.worktrees/persona-desktop`，分支 `feat/persona-sync-desktop`（基于 `origin/master` `bbb11e3`）。
+- **做了什么**：`crates/client-core/src/session.rs` 登录时声明 `online-bot-persona-sync-v1`；`lib.rs` 新增命令 `botPersona.list/get/save/delete`，由 `persona_request` 按服务端相同限制（编号 1–256 字节单行、提示词非空且不超过 16 KiB、出错回复不超过 1 KiB、编码后整帧不超过 `MAX_FRAME_BYTES - 1024`）在发送前报错，响应作为 `botPersona` 回传；`state.rs` 在状态里加入 `botPersonaSync`。前端新增 `frontend/src/app/BotPersonaSection.tsx`（读取列表、读取、保存到账号、二次确认删除，修订号冲突时显示服务器错误），`SettingsPage.tsx` 在 `botPersonaSync` 为真时显示，`bridge/types.ts` 补类型，`BotSettingsSection.tsx` 导出 `inputClass`。`docs/release-runbook.md` 在「AstrBot 手动接入」补一段账号人格区域的用法。
+- **验证**：`cargo test -p lan-chat-client-core -j 1 persona_request` 1 项通过；`cargo clippy -p lan-chat-client-core -j 1 --all-targets -- -D warnings` 通过。`cargo fmt --check` 只报 `mls.rs`、`transfers.rs` 里原有的差异，不在本次改动内。新增测试 2 个：`client-core` 的 `tests::persona_request_applies_server_limits_before_sending`、前端 `App.test.tsx` 的 `reads, saves and deletes account personas, and shows server errors`。
+- **未验证**：前端测试和类型检查没有在本机运行（本机没有 pnpm 和 node_modules），以 CI 的 React frontend 作业为准；没有连接真实服务器或 AstrBot。
+- **未做**：Android 在 PR #61；部署。
+- **下一步**：必需检查通过、独立审查后合并。
+- **阻塞与需要人拍板的事**：无。
+
 ## 2026-12-01 17:45 · 人格提示词账号同步，批次 1：协议、服务端、AstrBot 插件
 
 - **执行者**：Claude Sonnet 5.5（Kiro Crew worker），worktree `.worktrees/persona-sync`，分支 `feat/persona-account-sync`（基于 `origin/master` `dbbf597`）。
