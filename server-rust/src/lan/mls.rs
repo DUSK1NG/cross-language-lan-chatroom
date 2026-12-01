@@ -16,6 +16,20 @@ const PROPOSAL_CONFLICT: Rejected = Rejected("MLS group proposal conflict");
 const COMMIT_CONFLICT: Rejected = Rejected("MLS group commit conflict");
 const WELCOME_CONFLICT: Rejected = Rejected("MLS group welcome conflict");
 
+fn validate_package_identity(encoded: &str, author: &str) -> Result<()> {
+    let bytes = STANDARD.decode(encoded)?;
+    let message = mls_rs::MlsMessage::from_bytes(&[&[0, 1, 0, 5], bytes.as_slice()].concat())?;
+    let verifier = mls_rs::external_client::ExternalClient::builder()
+        .crypto_provider(mls_rs_crypto_rustcrypto::RustCryptoProvider::default())
+        .identity_provider(mls_rs::identity::basic::BasicIdentityProvider)
+        .build();
+    let package = verifier.validate_key_package(message, None)?;
+    ensure!(package.signing_identity().credential.as_basic().is_some_and(|credential|
+        credential.identifier().eq_ignore_ascii_case(author.as_bytes())),
+        Rejected("MLS key package identity mismatch"));
+    Ok(())
+}
+
 impl Hub {
     pub(super) fn mls(&mut self, id: Uuid, command: &Message) -> Result<()> {
         let peer = &self.clients[&id];
@@ -28,6 +42,7 @@ impl Hub {
         match command.kind.as_str() {
             "mls.key_package.publish" => {
                 opaque(&command.key_package, "Invalid MLS key package")?;
+                validate_package_identity(&command.key_package, &author)?;
                 self.store.0.execute(
                     "INSERT INTO mls_key_packages (user_code,key_package,updated_at) VALUES (?,?,?)
                      ON CONFLICT(user_code) DO UPDATE SET key_package=excluded.key_package,updated_at=excluded.updated_at",
@@ -584,4 +599,24 @@ fn opaque(value: &str, reason: &'static str) -> Result<()> {
         Rejected(reason)
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+    use mls_rs::{CipherSuite, CipherSuiteProvider, CryptoProvider, identity::{SigningIdentity, basic::{BasicCredential, BasicIdentityProvider}}};
+
+    #[test]
+    fn rejects_impersonated_and_corrupted_key_packages() -> Result<()> {
+        let provider = mls_rs_crypto_rustcrypto::RustCryptoProvider::default();
+        let (secret, public) = provider.cipher_suite_provider(CipherSuite::P256_AES128).unwrap().signature_key_generate()?;
+        let client = mls_rs::Client::builder().crypto_provider(provider).identity_provider(BasicIdentityProvider)
+            .signing_identity(SigningIdentity::new(BasicCredential::new(b"a001".to_vec()).into_credential(), public), secret, CipherSuite::P256_AES128).build();
+        let mut bytes = client.generate_key_package_message(Default::default(), Default::default(), None)?.to_bytes()?[4..].to_vec();
+        assert!(validate_package_identity(&STANDARD.encode(&bytes), "A001").is_ok());
+        assert!(validate_package_identity(&STANDARD.encode(&bytes), "b001").is_err());
+        *bytes.last_mut().unwrap() ^= 1;
+        assert!(validate_package_identity(&STANDARD.encode(&bytes), "a001").is_err());
+        Ok(())
+    }
 }

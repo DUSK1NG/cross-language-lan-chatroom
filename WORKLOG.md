@@ -62,6 +62,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 
 ## 日志
 
+## 2026-12-01 09:50 · MLS 身份校验入库，并修握手后立即断开不计失败
+
+- **执行者**：Sonnet 5.5（Kiro Crew worker）。
+- **做了什么**：把 11-30 另一会话留在主 worktree 的未提交改动里「MLS 身份校验」部分单独提成 PR：客户端 `crates/client-core/src/mls.rs`、`transfers.rs` 在添加成员时校验 KeyPackage 凭据与预期用户代码一致，解密附件清单时校验 MLS 发送者与服务端标注的发送者一致；服务端 `server-rust/src/lan/mls.rs` 发布 KeyPackage 时用 `mls-rs` 的 ExternalClient 校验签名并要求凭据与发布者一致，`server-rust/Cargo.toml` 与 `Cargo.lock` 新增 `mls-rs`、`mls-rs-crypto-rustcrypto`（版本与 client-core 一致）。`server-rust/src/main.rs` 里对端先断开的连接错误不再刷日志。
+- **顺带修**：原改动在 TLS 握手后、登录帧前对端断开时直接返回，不计预认证失败，攻击者可反复握手后断开而不被封禁（服务端审查第 4 节）。现已去掉这个提前返回，这种情况照常计入 `preauth_fail_limit` 并触发封禁。
+- **验证**：`cargo test --locked -p lan-chat-protocol -p lan-chat-server -p lan-chat-client-core --features lan-chat-server/test-hooks` 全部通过；`cargo clippy --locked -p lan-chat-client-core -p lan-chat-server --all-targets --features lan-chat-server/test-hooks -- -D warnings` 通过。新增集成测试 `disconnect_right_after_tls_handshake_counts_toward_preauth_ban`：把提前返回加回去时失败，去掉后通过。
+- **下一步**：S4（MLS 控制帧房间约束与清理）在本 PR 合并后基于 `lan/mls.rs` 开工；合并后重跑 `cargo audit`。
+- **阻塞/待拍板**：无。
 ## 2026-12-01 08:50 · 发布声明（签名的 release-<edition>[-rc].json）入库
 
 - **执行者**：Sonnet 5.5（Kiro Crew worker）。
