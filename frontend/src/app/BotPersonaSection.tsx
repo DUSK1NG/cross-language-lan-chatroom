@@ -18,7 +18,7 @@ export function BotPersonaSection({ bridge }: { bridge: ChatBridgeClient }) {
   const [busy, setBusy] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [status, setStatus] = useState('');
-  const pending = useRef<{ id: string; accept(data: NonNullable<CommandResult['botPersona']>): void }>();
+  const pending = useRef<{ id: string; accept(data: NonNullable<CommandResult['botPersona']>): void } | undefined>(undefined);
 
   useEffect(() => bridge.subscribeCommandResult((result) => {
     const request = pending.current;
