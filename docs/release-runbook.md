@@ -165,9 +165,11 @@ git push origin vX.Y.Z
 
 点击「保存到账号」同步地址及配置编号。启用密钥同步时，OpenAPI Key 也会按账号加密保存，另一台设备登录同一账号后打开机器人设置即可使用。清空密钥后保存可以移除账号上的密钥。新建的模型和人格可在 AstrBot 的配置中选用。
 
-在线服通过 `--bot-key-file` 或 `CHAT_BOT_KEY_FILE` 指定一个包含 32 字节随机数据的文件以启用密钥同步。文件仅允许服务账号读取，独立于 SQLite 和应用发行包保管。恢复备份时使用原加密密钥文件。
+在线服通过 `--bot-key-file` 或 `CHAT_BOT_KEY_FILE` 指定一个包含 32 字节随机数据的文件以启用密钥同步。文件仅允许服务账号读取，独立于 SQLite 和应用发行包保管。恢复备份时使用原加密密钥文件。人格提示词的账号同步使用同一个密钥文件，未配置时服务器拒绝人格同步请求，也不会声明 `online-bot-persona-sync-v1`。
 
 在 AstrBot 管理面板新增 LAN Chat 消息平台，填写服务器地址 `host`、端口 `port`、证书对应的主机名 `tls_name`、账号名 `username` 和用户代码 `user_code`。使用私有 CA 或局域网自签证书时，在 `certificate` 填写 AstrBot 所在机器可读的证书路径。在线模式需开启 `online`，填写已注册账号的密码和 `allowed_user_codes` 白名单。
+
+在线模式下，适配器按 `persona_sync_interval`（秒，默认 300，最小 60，0 关闭）向 `allowed_user_codes` 中的每个账号拉取授权给本机器人账号的人格，修订号变化时写入 AstrBot 的同名人格，不存在则创建。服务器需启用密钥文件。账号是这些人格的唯一来源，AstrBot 中对它们的修改会在账号里的修订号变化或适配器重启后被覆盖；账号里删除人格不会删除 AstrBot 中的同名人格。
 
 保存后在管理面板手动启用适配器。线上服务器已有配置时，运行 `sudo systemctl start lan-chat-astrbot.service` 手动启动，使用 `systemctl is-active lan-chat-astrbot.service` 检查状态。
 

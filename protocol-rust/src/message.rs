@@ -47,6 +47,40 @@ pub struct OnlineBotSettingsWithKey {
     pub openapi_key: String,
 }
 
+/// `bot_persona_save` 的 `content`，也是 `bot_persona_get` / `bot_persona_fetch` 的回复内容。
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BotPersona {
+    pub persona_id: String,
+    pub bot_user_code: String,
+    pub system_prompt: String,
+    pub custom_error_message: String,
+}
+
+/// `bot_persona_get` / `bot_persona_delete` / `bot_persona_fetch` 的请求 `content`。
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BotPersonaRef {
+    pub persona_id: String,
+}
+
+/// `bot_persona_list` 回复 `content` 的数组元素。
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BotPersonaSummary {
+    pub persona_id: String,
+    pub bot_user_code: String,
+    pub revision: i64,
+}
+
+/// `bot_persona_index` 回复 `content` 的数组元素。
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BotPersonaRevision {
+    pub persona_id: String,
+    pub revision: i64,
+}
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct OnlineGroup {

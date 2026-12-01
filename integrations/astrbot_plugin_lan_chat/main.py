@@ -19,9 +19,16 @@ from astrbot.api.platform import (
 from astrbot.api.star import Star
 from astrbot.core.platform.message_session import MessageSession
 
+# AstrBot constructs platform adapters without a Context, so the plugin instance
+# (which receives one) hands the persona manager to the adapter through this module.
+persona_manager = None
+
 MAX_FRAME_BYTES = 65536
 USER_CODE = re.compile(r"[A-Za-z0-9]{3,16}")
 LOBBY = "lobby"
+ONLINE_BOT_PERSONA_SYNC = "online-bot-persona-sync-v1"
+MIN_PERSONA_SYNC_INTERVAL = 60
+PERSONA_RESPONSES = ("error", "bot_persona_index", "bot_persona_fetch")
 REPLY_PAUSE_SECONDS = 0.55
 STRUCTURED_REPLY = re.compile(r"(?m)^[ \t]*(?:[-+*][ \t]+|\d+[.)、][ \t]+|[#>|]|[：:][ \t]*$)")
 REPLY_TOKENS = re.compile(
@@ -109,6 +116,7 @@ class LanChatEvent(AstrMessageEvent):
         "online": False,
         "password": "",
         "allowed_user_codes": [],
+        "persona_sync_interval": 300,
     },
 )
 class LanChatPlatform(Platform):
@@ -136,6 +144,16 @@ class LanChatPlatform(Platform):
             ):
                 raise ValueError("Online LAN Chat requires a nonempty allowed_user_codes list")
             self.allowed_user_codes = {code.casefold() for code in allowed}
+        interval = platform_config.get("persona_sync_interval", 300)
+        if isinstance(interval, bool) or not isinstance(interval, int) or (
+            interval != 0 and interval < MIN_PERSONA_SYNC_INTERVAL
+        ):
+            raise ValueError(
+                f"LAN Chat persona_sync_interval must be 0 or at least {MIN_PERSONA_SYNC_INTERVAL} seconds"
+            )
+        self.persona_sync_interval = interval if self.online else 0
+        self.persona_revisions: dict[tuple[str, str], int] = {}
+        self.persona_pending: dict[str, asyncio.Future] = {}
         self.reply_locks = {code: asyncio.Lock() for code in self.allowed_user_codes}
 
     def meta(self) -> PlatformMetadata:
@@ -167,6 +185,8 @@ class LanChatPlatform(Platform):
                     "username": self.config["username"],
                     "account_password": self.config["password"],
                 }
+                if self.persona_sync_interval:
+                    login["capabilities"] = [ONLINE_BOT_PERSONA_SYNC]
             await write_frame(writer, login)
             response = await read_frame(reader)
             if not self.online and response["type"] == "login_pending":
@@ -176,12 +196,22 @@ class LanChatPlatform(Platform):
                 raise RuntimeError(f"LAN Chat login failed: {response.get('content', response['type'])}")
             if self.online and response["user_code"].casefold() != self.user_code.casefold():
                 raise RuntimeError("Online LAN Chat login returned a different bot user code")
+            persona_sync = bool(self.persona_sync_interval)
+            if persona_sync and ONLINE_BOT_PERSONA_SYNC not in response.get("capabilities", []):
+                logger.error("LAN Chat: server does not support persona sync, it is disabled for this connection")
+                persona_sync = False
             self.writer = writer
             logger.info(f"LAN Chat: connected as {self.config['username']}#{self.user_code}")
             async with asyncio.TaskGroup() as tasks:
                 tasks.create_task(self.keep_alive(writer))
+                if persona_sync:
+                    tasks.create_task(self.sync_personas(writer))
                 while True:
                     data = await read_frame(reader)
+                    pending = self.persona_pending.get(data.get("message_id"))
+                    if pending is not None and data["type"] in PERSONA_RESPONSES:
+                        pending.set_result(data)
+                        continue
                     if self.online and data["type"] == "dm_backlog_end":
                         await write_frame(writer, {"type": "dm_ack_batch", "message_id": data["message_id"]})
                         continue
@@ -200,6 +230,64 @@ class LanChatPlatform(Platform):
         while True:
             await asyncio.sleep(240)
             await write_frame(writer, {"type": "dm_contacts" if self.online else "users_request"})
+
+    async def sync_personas(self, writer: asyncio.StreamWriter):
+        while True:
+            for owner in sorted(self.allowed_user_codes):
+                await self.sync_owner_personas(writer, owner)
+            await asyncio.sleep(self.persona_sync_interval)
+
+    async def persona_request(self, writer: asyncio.StreamWriter, message: dict) -> dict:
+        message_id = uuid4().hex
+        future = asyncio.get_running_loop().create_future()
+        self.persona_pending[message_id] = future
+        try:
+            await write_frame(writer, dict(message, message_id=message_id))
+            return await future
+        finally:
+            del self.persona_pending[message_id]
+
+    async def sync_owner_personas(self, writer: asyncio.StreamWriter, owner: str):
+        index = await self.persona_request(
+            writer, {"type": "bot_persona_index", "target_user_code": owner}
+        )
+        if index["type"] == "error":
+            logger.error(f"LAN Chat: persona index from {owner} failed: {index['content']}")
+            return
+        for entry in json.loads(index["content"]):
+            persona_id = entry["persona_id"]
+            if self.persona_revisions.get((owner, persona_id)) == entry["revision"]:
+                continue
+            fetched = await self.persona_request(writer, {
+                "type": "bot_persona_fetch",
+                "target_user_code": owner,
+                "content": json.dumps({"persona_id": persona_id}, ensure_ascii=False),
+            })
+            if fetched["type"] == "error":
+                logger.error(f"LAN Chat: persona {persona_id} from {owner} failed: {fetched['content']}")
+                continue
+            try:
+                await self.write_persona(json.loads(fetched["content"]))
+            except Exception:
+                logger.exception(f"LAN Chat: writing persona {persona_id} from {owner} failed")
+                continue
+            self.persona_revisions[(owner, persona_id)] = fetched["revision"]
+
+    async def write_persona(self, persona: dict):
+        if persona_manager is None:
+            raise RuntimeError("AstrBot persona manager is unavailable: the LAN Chat plugin is not loaded")
+        persona_id = persona["persona_id"]
+        error_message = persona["custom_error_message"] or None
+        if any(existing.persona_id == persona_id for existing in await persona_manager.get_all_personas()):
+            await persona_manager.update_persona(
+                persona_id,
+                system_prompt=persona["system_prompt"],
+                custom_error_message=error_message,
+            )
+        else:
+            await persona_manager.create_persona(
+                persona_id, persona["system_prompt"], custom_error_message=error_message
+            )
 
     def receive(self, data: dict) -> bool:
         kind = data["type"]
@@ -277,4 +365,7 @@ class LanChatPlatform(Platform):
 
 
 class LanChatPlugin(Star):
-    pass
+    def __init__(self, context, config=None):
+        super().__init__(context, config)
+        global persona_manager
+        persona_manager = context.persona_manager

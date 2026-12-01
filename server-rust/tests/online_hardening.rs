@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use lan_chat_protocol::{HEARTBEAT, Message, read_message, write_message};
+use lan_chat_protocol::{HEARTBEAT, Message, ONLINE_BOT_PERSONA_SYNC, read_message, write_message};
 use rcgen::{
     CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, KeyPair, KeyUsagePurpose,
 };
@@ -360,9 +360,11 @@ async fn rate_limiting_per_account_session_cap_and_android_safe_errors() -> Resu
 #[tokio::test]
 async fn disconnect_right_after_tls_handshake_counts_toward_preauth_ban() -> Result<()> {
     let root = std::env::temp_dir().join(format!("lan-chat-e2e-hangup-{}", Uuid::new_v4()));
-    let (mut child, address, connector) =
-        start_online_server(&root, &["--preauth-fail-limit", "2", "--preauth-ban-secs", "60"])
-            .await?;
+    let (mut child, address, connector) = start_online_server(
+        &root,
+        &["--preauth-fail-limit", "2", "--preauth-ban-secs", "60"],
+    )
+    .await?;
 
     // Two clients finish TLS and hang up before sending a login frame.
     for _ in 0..2 {
@@ -379,9 +381,73 @@ async fn disconnect_right_after_tls_handshake_counts_toward_preauth_ban() -> Res
             break;
         }
     }
-    assert!(banned, "hanging up after the handshake must count as a preauth failure");
+    assert!(
+        banned,
+        "hanging up after the handshake must count as a preauth failure"
+    );
 
     child.kill().await?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn persona_sync_capability_and_commands_require_a_bot_key() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("lan-chat-e2e-persona-{}", Uuid::new_v4()));
+    fs::create_dir_all(&root)?;
+    let key_file = root.join("bot.key");
+    fs::write(&key_file, [9u8; 32])?;
+    let key_file = key_file.to_str().context("key path")?;
+
+    for (name, with_key) in [("without-key", false), ("with-key", true)] {
+        let extra: &[&str] = if with_key {
+            &["--bot-key-file", key_file]
+        } else {
+            &[]
+        };
+        let (mut child, address, connector) = start_online_server(&root.join(name), extra).await?;
+        let mut peer = tls_connect(&connector, address).await?;
+        write_message(
+            &mut peer,
+            &Message {
+                kind: "account_register".into(),
+                username: "Alice".into(),
+                user_code: "ALICE1".into(),
+                account_password: "pass12345".into(),
+                capabilities: vec![ONLINE_BOT_PERSONA_SYNC.into()],
+                ..Message::default()
+            },
+        )
+        .await?;
+        let login = timeout(WAIT, read_message(&mut peer)).await??;
+        assert_eq!(login.kind, "login_ok");
+        assert_eq!(
+            login
+                .capabilities
+                .iter()
+                .any(|cap| cap == ONLINE_BOT_PERSONA_SYNC),
+            with_key
+        );
+        write_message(
+            &mut peer,
+            &Message {
+                kind: "bot_persona_list".into(),
+                command_id: "list".into(),
+                ..Message::default()
+            },
+        )
+        .await?;
+        let reply = timeout(WAIT, read_message(&mut peer)).await??;
+        assert_eq!(
+            reply.kind,
+            if with_key {
+                "bot_persona_list"
+            } else {
+                "error"
+            }
+        );
+        child.kill().await?;
+    }
     fs::remove_dir_all(root)?;
     Ok(())
 }
