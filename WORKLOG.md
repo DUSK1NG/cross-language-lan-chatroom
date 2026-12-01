@@ -72,6 +72,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 - **下一步**：独立审查后合并。
 - **阻塞/待拍板**：无。
 
+## 2026-12-01 11:50 · 修复 master 供应链检查：前端 cross-spawn 升到 7.1.2
+
+- **执行者**：Claude Sonnet 5.5（Kiro Crew worker），worktree `.worktrees/cross-spawn`，分支 `fix/cross-spawn-advisory`。
+- **做了什么**：OSV 新公告 GHSA-ghv9-86vm-4v8m 使 master（83eae01）的 Supply chain 检查变红，原因是 `frontend/pnpm-lock.yaml` 锁着 cross-spawn 7.0.6（修复版本 7.1.0）。在 `frontend` 下用 `pnpm update cross-spawn` 在 eslint 声明的 `^7.0.6` 范围内升到 7.1.2，只改锁文件里 cross-spawn 的 4 行；没有加 overrides，没有用 OSV 豁免，其他依赖版本不变。
+- **验证**：`pnpm install --frozen-lockfile`、`pnpm run typecheck`、`pnpm run build` 在本机均退出码 0。Supply chain 与其他必需检查以 PR 上的 CI 为准。
+- **下一步**：PR 的 6 个必需检查通过后 squash 合并，解除 #51、#52、#54 的阻塞。
+- **阻塞与需要人拍板的事**：无。
 ## 2026-12-01 11:05 · Android UI/UX：通知文案与图标、复制反馈、传输取消（审查 UI-2、UI-4、UI-5）
 
 - **执行者**：Claude Sonnet 5.5（Kiro Crew worker），worktree `.worktrees/android-ux`，分支 `feat/android-ux-notify-cancel`。
