@@ -74,6 +74,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 - **下一步**：PR 交另一会话审查，通过后合并。
 - **阻塞/待拍板**：无。
 
+## 2026-12-01 08:07 · 服务端 S7：FCM 推送令牌每账号上限与无效令牌清理
+
+- **执行者**：Claude Opus 5.5（Kiro Crew worker，worktree `.worktrees/push-tokens`，分支 `fix/push-token-limit`）。
+- **做了什么**：只改 `server-rust/src/push.rs`。`online_push_devices` 加 `updated_at`（Unix 毫秒）；启动时幂等迁移：表不存在则建新表，旧表缺列才 `ALTER TABLE ... ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0`，存量行记 0、超限时按插入顺序最先淘汰；无降迁移。注册令牌后每账号只保留最新 8 个（`updated_at`、`rowid` 倒序）。FCM 返回 400 且 detail 为 `FcmError`、`errorCode=INVALID_ARGUMENT` 时删除令牌，与 404 `UNREGISTERED` 同样处理。切换账号时同一令牌改绑新账号的行为不变；推送内容不变。
+- **验证**：`cargo test -p lan-chat-server --locked push::` 新增 5 项（9 个令牌剩最新 8 个，重新注册的令牌不被淘汰；模拟 400 INVALID_ARGUMENT 后令牌被删；BadRequest 类型的 400 不删令牌；旧表迁移与重复打开；令牌改绑后只推给新账号）；`cargo clippy -p lan-chat-server --all-targets --locked -- -D warnings` 通过；`cargo fmt --check` 通过。审查后补的 2 处（重新注册排序、400 要求 `FcmError` 类型）因本机内存紧张只在 CI 验证。真实 FCM 未联调。
+- **相邻路径**：注册令牌、切换账号由新测试覆盖；注销令牌（`enabled=false`）代码未改，未单独测；服务端没有账号删除路径，令牌不随账号清理；推送队列满（256，`try_send` 失败只打日志）未改，每条通知最多 8 次请求，未压测。
+- **下一步**：PR 审查通过后合并。
+- **阻塞/待拍板**：无。
+
 ## 2026-11-30 15:42 · 合并主 worktree 遗留的 UI 动画与文档清理
 
 - **执行者**：Sonnet 5.5（OpenCode）。
