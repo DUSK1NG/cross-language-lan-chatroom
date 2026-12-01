@@ -62,6 +62,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 
 ## 日志
 
+## 2026-12-01 08:58 · Android：自己发出的气泡入场动效被回显重绘打断
+
+- **执行者**：Claude Sonnet 5.5（Kiro Crew worker），worktree `.worktrees/android-bubble`，分支 `fix/android-self-bubble-motion`。
+- **做了什么**：只改 `MainActivity.java`。服务器回显本人消息时时间戳（群里还有作者名）与本地副本不同，`addMessage` 判断"只有送达状态变了"失败，走 `renderMessages(false)` 整表重绘，删掉正在播放的 `MessageArrival`。现在 `updatesInPlace` 对本人消息忽略时间、送达状态、作者名的差异，只更新可见的时间/状态文本；文字、图片、撤回、编辑版本变化仍整表重绘。`appendsAtEnd`：本人刚发出的实时消息直接追加到末尾，不再因手机时钟比服务器慢而落入整表重绘。系统"移除动画"（`ValueAnimator.areAnimatorsEnabled()` 为 false）时不创建 `MessageArrival`。`ChatMessage` 由 private 改为包内可见以便测试。
+- **验证**：新增 `MessageEchoTest` 2 项（回显就地更新、编辑与他人消息不就地；时钟落后时本人消息仍追加）。本机无 JDK/Android SDK，未本机构建，以 PR 的 CI 为准。动效本身、四种气泡模式、系统关闭动画均未在真机验证。
+- **已知限制**：就地更新后，本人气泡的位置按发送顺序而非服务器时间，下一次整表重绘（切会话、收到历史等）才按服务器时间归位。
+- **下一步**：独立审查后合并。
+- **阻塞/待拍板**：无。
+
 ## 2026-12-01 08:07 · 服务端 S7：FCM 推送令牌每账号上限与无效令牌清理
 
 - **执行者**：Claude Opus 5.5（Kiro Crew worker，worktree `.worktrees/push-tokens`，分支 `fix/push-token-limit`）。

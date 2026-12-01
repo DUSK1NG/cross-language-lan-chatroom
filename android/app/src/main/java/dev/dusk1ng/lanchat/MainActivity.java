@@ -356,7 +356,7 @@ public final class MainActivity extends Activity {
     private record Group(Contact contact, int memberCount, String role, String announcement,
                          String invitedBy, long joinedAfter) {}
     private record PendingText(Contact peer, String text, Instant time) {}
-    private record ChatMessage(String id, String author, String authorName, String text, int imageSize, Instant time, String delivery,
+    record ChatMessage(String id, String author, String authorName, String text, int imageSize, Instant time, String delivery,
                                long revision, boolean recalled, ChatConnection.Attachment attachment) {
         ChatMessage withDelivery(String state) {
             return new ChatMessage(id, author, authorName, text, imageSize, time, state, revision, recalled, attachment);
@@ -364,6 +364,12 @@ public final class MainActivity extends Activity {
 
         ChatMessage withRecalled() {
             return new ChatMessage(id, author, authorName, RECALLED_TEXT, 0, time, delivery, revision, true, null);
+        }
+
+        /** True when {@code other} differs only in what a bubble can show without being rebuilt: time, delivery state, author name. */
+        boolean sameBubble(ChatMessage other) {
+            return new ChatMessage(id, author, other.authorName, text, imageSize, other.time, other.delivery, revision,
+                    recalled, attachment).equals(other);
         }
     }
     private static final Comparator<ChatMessage> MESSAGE_ORDER = Comparator
@@ -1045,20 +1051,37 @@ public final class MainActivity extends Activity {
         ChatMessage previous = history.get(messageKey(row));
         ChatMessage current = history.merge(messageKey(row), row, MainActivity::mergeMessage);
         if (!isActive(peer)) return previous == null;
-        if (previous == null && (last == null || MESSAGE_ORDER.compare(row, last) > 0)) {
+        boolean self = ownCode.equalsIgnoreCase(row.author());
+        if (previous == null && appendsAtEnd(row, last, live, self)) {
             if (history.size() > visibleHistoryLimit) visibleHistoryLimit++;
             appendMessage(row, live);
             scroll.followArrivals(live);
         } else if (!current.equals(previous)) {
-            if (previous != null && current.withDelivery(previous.delivery()).equals(previous)) {
-                // Only the delivery state changed: update the status in place so the arriving bubble keeps animating.
+            if (updatesInPlace(previous, current, self)) {
+                // Only time or delivery state changed: update the status in place so the arriving bubble keeps animating.
                 TextView time = visibleMessageTimes.get(messageKey(current));
-                if (time != null) setMessageStatus(time, current, ownCode.equalsIgnoreCase(current.author()));
+                if (time != null) setMessageStatus(time, current, self);
             } else {
                 renderMessages(false);
             }
         }
         return previous == null;
+    }
+
+    /** A new row goes to the end of the list when it sorts last, or when the user just sent it (the phone clock may run behind the server's). */
+    static boolean appendsAtEnd(ChatMessage row, ChatMessage last, boolean live, boolean self) {
+        return last == null || MESSAGE_ORDER.compare(row, last) > 0 || (live && self);
+    }
+
+    /**
+     * The server echoes our own message with its own timestamp (and, in groups, our profile name).
+     * Rebuilding the list for that would delete the bubble that is still animating in, so such an
+     * echo only refreshes the visible time and status. The time may then sort differently until the
+     * next full render, which orders by the server's time.
+     */
+    static boolean updatesInPlace(ChatMessage previous, ChatMessage current, boolean self) {
+        return previous != null && (current.withDelivery(previous.delivery()).equals(previous)
+                || (self && previous.sameBubble(current)));
     }
 
     private void showHome(boolean directory) {
@@ -2581,7 +2604,9 @@ public final class MainActivity extends Activity {
             appendRecalledNotice(row, self);
             return;
         }
-        LinearLayout line = animate ? new MessageArrival(this, self) : new LinearLayout(this);
+        // With "remove animations" on in system settings (animator scale 0) the bubble just appears.
+        boolean play = animate && ValueAnimator.areAnimatorsEnabled();
+        LinearLayout line = play ? new MessageArrival(this, self) : new LinearLayout(this);
         line.setTag(messageKey(row));
         line.setGravity(self ? Gravity.END : Gravity.START);
         line.setClipChildren(false);
