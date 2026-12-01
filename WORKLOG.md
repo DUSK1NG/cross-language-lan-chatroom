@@ -73,6 +73,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
   - A6：AstrBot 模型源 `api_base` 只接受 https。A7：复制消息带 `EXTRA_IS_SENSITIVE`。
   - A8：`MainActivity.errorText` 把四类网络异常映射成中文短句；只有应用/服务器自己的中文 `IOException` 文本原样显示，其余为通用文案。
   - A9：`ChatConnection.parse` 把 `StackOverflowError` 转成 `IOException`。
+  - 审查修改：认证失效只在「本次登录用的就是已保存凭据」（`AccountSwitchPolicy.isSavedLogin`）时清数据，且提示写明已删除的未发送条数；否则显示「用户名或密码不正确」且不清数据。缓存清理逐个删除并统计失败数；`errorText(null)` 不再崩溃。
 - **验证**：本机无 JDK/Android SDK，未本机构建；以 PR 的 CI Android 作业为准。新增 Robolectric 测试 `LogoutDataTest`、`ChatConnectionTest`、`ErrorTextTest`。真机项（FLAG_SECURE、D2D 迁移、剪贴板预览、大图内存）未在真机验证。
 - **下一步**：PR 审查通过后合并；随下一个 Android 版本发布。
 - **阻塞/待拍板**：无。

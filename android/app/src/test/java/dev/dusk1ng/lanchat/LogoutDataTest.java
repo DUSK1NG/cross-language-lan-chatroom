@@ -42,7 +42,7 @@ public class LogoutDataTest {
         Files.createDirectories(shared.toPath());
         Files.write(new File(shared, "YWxpY2U.image.png").toPath(), new byte[]{1});
 
-        MainActivity.clearLocalData(context, "Alice");
+        assertEquals(0, MainActivity.clearLocalData(context, "Alice"));
 
         for (String key : preferences.getAll().keySet()) {
             assertFalse(key, key.startsWith("outbox:alice:") || key.startsWith("draft:alice:") || key.startsWith("unread:alice:"));

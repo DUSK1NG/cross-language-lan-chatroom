@@ -14,6 +14,16 @@ public final class AccountSwitchPolicy {
     }
 
     /**
+     * A server rejection only means the saved login has expired when this attempt used exactly the
+     * saved credentials. Any other rejected attempt is a mistyped manual login and must not delete
+     * the saved account's local data.
+     */
+    public static boolean isSavedLogin(String savedUsername, String savedPassword, String username, String password) {
+        return savedUsername != null && savedPassword != null && username != null && password != null
+                && savedUsername.equalsIgnoreCase(username) && savedPassword.equals(password);
+    }
+
+    /**
      * @param savedUsername username of the locally saved account, or {@code null} when there is none
      * @param newUsername   username being logged in
      * @return true when the new login targets a different account than the saved one

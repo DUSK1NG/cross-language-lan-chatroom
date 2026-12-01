@@ -765,13 +765,18 @@ public final class MainActivity extends Activity {
                     disconnect();
                     if (error instanceof ChatConnection.AuthenticationException) {
                         // Only a rejected saved login is an expired session; a mistyped manual login keeps local data.
-                        String expired = savedAccount == null ? null
+                        boolean expiredLogin = savedAccount != null && AccountSwitchPolicy.isSavedLogin(
+                                savedAccount.username(), savedAccount.password(), name, password);
+                        String expired = !expiredLogin ? null
                                 : ownCode != null ? ownCode : preferences().getString(MessagePushService.ACCOUNT, null);
+                        int unsent = expired == null ? 0 : unsentCount(expired);
                         syncNotificationsBeforeLogout();
                         clearSession();
                         forgetAccount();
                         if (expired != null) clearLocalDataOrWarn(expired);
-                        showLogin("登录已失效，请重新登录");
+                        if (!expiredLogin) showLogin("用户名或密码不正确");
+                        else showLogin(unsent == 0 ? "登录已失效，请重新登录"
+                                : "登录已失效，" + unsent + " 条未发送消息已从本机删除，请重新登录");
                     } else if (error instanceof JSONException) {
                         showConnectionStatus("服务器登录响应无效");
                     } else if (savedAccount != null && foreground) {
@@ -3639,7 +3644,7 @@ public final class MainActivity extends Activity {
         addSpaced(options, permission, 8);
         addSpaced(options, button("机器人设置", false, this::showBotSettings), 16);
         Button logout = button("退出登录", false, () -> {
-            int unsent = unsentCount();
+            int unsent = unsentCount(ownCode);
             if (unsent == 0) {
                 logOut();
                 return;
@@ -4109,8 +4114,8 @@ public final class MainActivity extends Activity {
         SessionCredentials.clear(this);
     }
 
-    private int unsentCount() {
-        String prefix = accountKey("outbox", "");
+    private int unsentCount(String userCode) {
+        String prefix = "outbox:" + key(userCode) + ":";
         return (int) preferences().getAll().keySet().stream().filter(name -> name.startsWith(prefix)).count();
     }
 
@@ -4125,19 +4130,16 @@ public final class MainActivity extends Activity {
     }
 
     private void clearLocalDataOrWarn(String account) {
-        try {
-            clearLocalData(this, account);
-        } catch (IOException error) {
-            toast("部分本机缓存未能删除");
-        }
+        int failed = clearLocalData(this, account);
+        if (failed > 0) toast(failed + " 个本机缓存文件未能删除");
     }
 
     /**
      * Deletes what this device keeps for an account after it signs out: unsent texts, drafts and
      * unread markers of that account, plus every cached chat image, shared copy and transfer file.
-     * Cached files are not per-account, so they all go.
+     * Cached files are not per-account, so they all go. Every file is tried; returns how many could not be deleted.
      */
-    static void clearLocalData(Context context, String userCode) throws IOException {
+    static int clearLocalData(Context context, String userCode) {
         SharedPreferences preferences = context.getSharedPreferences(MessagePushService.PREFERENCES, MODE_PRIVATE);
         // Same layout as accountKey(): "<type>:<user code>:<value>".
         String account = ":" + key(userCode) + ":";
@@ -4147,20 +4149,40 @@ public final class MainActivity extends Activity {
         }
         editor.apply();
         MessagePushService.clearUnread(context, userCode);
-        for (File file : context.getCacheDir().listFiles()) {
+        File[] cached = context.getCacheDir().listFiles();
+        if (cached == null) return 1;
+        int failed = 0;
+        for (File file : cached) {
             String name = file.getName();
             if (name.equals("shared-images") && file.isDirectory()) {
-                for (File copy : file.listFiles()) Files.delete(copy.toPath());
-                Files.delete(file.toPath());
+                File[] copies = file.listFiles();
+                if (copies == null) {
+                    failed++;
+                    continue;
+                }
+                for (File copy : copies) failed += deleteCached(copy);
+                failed += deleteCached(file);
             } else if (name.endsWith(".image") || (name.endsWith(".part")
                     && (name.startsWith("image-") || name.startsWith("upload-") || name.startsWith("download-")))) {
-                Files.deleteIfExists(file.toPath());
+                failed += deleteCached(file);
             }
+        }
+        return failed;
+    }
+
+    private static int deleteCached(File file) {
+        try {
+            Files.deleteIfExists(file.toPath());
+            return 0;
+        } catch (IOException error) {
+            return 1;
         }
     }
 
     /** Short Chinese text for an error. Never shows the platform's text, which can name hosts, addresses or classes. */
     static String errorText(Throwable error) {
+        // Firebase reports a cancelled task with a null exception.
+        if (error == null) return "请稍后重试";
         if (error instanceof UnknownHostException) return "找不到服务器，请检查地址和网络";
         if (error instanceof SocketTimeoutException) return "连接服务器超时";
         if (error instanceof SSLHandshakeException) return "无法建立安全连接，请检查服务器证书";
