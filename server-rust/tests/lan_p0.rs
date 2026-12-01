@@ -492,6 +492,11 @@ async fn lan_rejects_invalid_admission_configuration() -> Result<()> {
         "--lan-max-preauth-per-ip",
         "--lan-tls-handshake-timeout-secs",
         "--lan-login-frame-timeout-secs",
+        "--lan-auth-concurrency",
+        "--lan-auth-fail-limit",
+        "--lan-auth-ban-secs",
+        "--lan-max-attachment-bytes",
+        "--lan-max-attachment-bytes-per-user",
     ] {
         let mut command = Command::new(env!("CARGO_BIN_EXE_lan-chat-server"));
         command
@@ -512,6 +517,211 @@ async fn lan_rejects_invalid_admission_configuration() -> Result<()> {
         assert!(stderr.contains("须"), "{stderr}");
     }
 
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lan_device_check_failures_ban_source_without_stalling_sessions() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("lan-p0-device-ban-{}", Uuid::new_v4()));
+    let (mut child, address, connector) = start_lan_server_with_args(
+        &root,
+        &[
+            "--lan-max-preauth",
+            "32",
+            "--lan-max-preauth-per-ip",
+            "32",
+            "--max-clients",
+            "4",
+            "--lan-auth-concurrency",
+            "2",
+            "--lan-auth-fail-limit",
+            "2",
+        ],
+    )
+    .await?;
+    let mut owner = connect_with_capabilities(
+        &connector,
+        address,
+        "Owner",
+        OWNER_CODE,
+        "",
+        &[lan_chat_protocol::HEARTBEAT],
+    )
+    .await?;
+    next_kind(&mut owner, "login_ok").await?;
+
+    let mut alice = connect(&connector, address, "Alice", GUEST_CODE, "device-a").await?;
+    let pending = next_kind(&mut alice, "login_pending").await?;
+    wait_for_approval(&mut owner, &pending.message_id).await?;
+    approve(&mut owner, &pending.message_id).await?;
+    next_kind(&mut alice, "login_ok").await?;
+    drop(alice);
+
+    // More wrong-secret logins than the server has worker threads on CI: before the fix each
+    // bcrypt ran on a tokio worker and the owner's pings stalled behind them.
+    let attempts = (0..6)
+        .map(|_| {
+            let connector = connector.clone();
+            tokio::spawn(async move {
+                let mut peer = connect(&connector, address, "Alice", GUEST_CODE, "wrong").await?;
+                Ok::<_, anyhow::Error>(
+                    timeout(Duration::from_secs(20), read_message(&mut peer)).await??,
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut slowest = Duration::ZERO;
+    while !attempts.iter().all(|attempt| attempt.is_finished()) {
+        let started = tokio::time::Instant::now();
+        write_message(
+            &mut owner,
+            &Message {
+                kind: "ping".into(),
+                ..Message::default()
+            },
+        )
+        .await?;
+        next_kind(&mut owner, "pong").await?;
+        slowest = slowest.max(started.elapsed());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for attempt in attempts {
+        assert_eq!(attempt.await??.kind, "login_error");
+    }
+    assert!(
+        slowest < Duration::from_millis(200),
+        "pong took {slowest:?}"
+    );
+
+    // The source is now banned: a new connection is closed before TLS, the session stays.
+    let mut refused = TcpStream::connect(address).await?;
+    expect_disconnected(&mut refused, Duration::from_secs(1)).await?;
+    write_message(
+        &mut owner,
+        &Message {
+            kind: "ping".into(),
+            ..Message::default()
+        },
+    )
+    .await?;
+    next_kind(&mut owner, "pong").await?;
+
+    drop(owner);
+    child.kill().await?;
+    child.wait().await?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn lan_unbound_session_reads_private_history_only_after_login() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("lan-p0-unbound-history-{}", Uuid::new_v4()));
+    let (mut child, address, connector) = start_lan_server_with_args(
+        &root,
+        &[
+            "--lan-max-preauth",
+            "8",
+            "--lan-max-preauth-per-ip",
+            "8",
+            "--max-clients",
+            "4",
+        ],
+    )
+    .await?;
+    let mut owner = connect(&connector, address, "Owner", OWNER_CODE, "owner-device").await?;
+    next_kind(&mut owner, "login_ok").await?;
+
+    // Alice has an account but never bound a device.
+    let db = Connection::open(root.join("chat.db"))?;
+    db.busy_timeout(WAIT)?;
+    db.execute(
+        "INSERT INTO accounts (username,normalized_username,user_code,normalized_code,password_hash,created_at)
+         VALUES ('Alice','alice',?,'alice1','','2026-12-01T00:00:00Z')",
+        [GUEST_CODE],
+    )?;
+
+    let send = |kind: &str, target: &str, content: &str| Message {
+        kind: kind.into(),
+        target_user_code: target.into(),
+        content: content.into(),
+        message_id: Uuid::new_v4().to_string(),
+        ..Message::default()
+    };
+    write_message(
+        &mut owner,
+        &send("private_chat", GUEST_CODE, "before login"),
+    )
+    .await?;
+    next_kind(&mut owner, "private_chat").await?;
+    write_message(&mut owner, &send("chat", "", "lobby before login")).await?;
+    next_kind(&mut owner, "chat").await?;
+
+    let mut alice = connect(&connector, address, "Alice", GUEST_CODE, "").await?;
+    let pending = next_kind(&mut alice, "login_pending").await?;
+    wait_for_approval(&mut owner, &pending.message_id).await?;
+    approve(&mut owner, &pending.message_id).await?;
+    next_kind(&mut alice, "login_ok").await?;
+    let held: i64 = db.query_row(
+        "SELECT COUNT(*) FROM offline_messages WHERE target_code='alice1'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(
+        held, 1,
+        "an unbound login must not take the offline message"
+    );
+
+    write_message(&mut owner, &send("private_chat", GUEST_CODE, "after login")).await?;
+    assert_eq!(
+        next_kind(&mut alice, "private_chat").await?.content,
+        "after login"
+    );
+
+    let history = |private: bool, target: &str| Message {
+        kind: "history_request".into(),
+        private,
+        target_user_code: target.into(),
+        room: if private {
+            String::new()
+        } else {
+            "lobby".into()
+        },
+        ..Message::default()
+    };
+    let contents = |message: Message| {
+        message
+            .messages
+            .into_iter()
+            .map(|item| item.content)
+            .collect::<Vec<_>>()
+    };
+    write_message(&mut alice, &history(true, OWNER_CODE)).await?;
+    assert_eq!(
+        contents(next_kind(&mut alice, "history_response").await?),
+        ["after login"]
+    );
+    // Channel history is not limited by the device binding.
+    write_message(&mut alice, &history(false, "")).await?;
+    assert!(
+        contents(next_kind(&mut alice, "history_response").await?)
+            .iter()
+            .any(|content| content == "lobby before login")
+    );
+
+    // A bound session that logs in later still reads the whole conversation.
+    drop(owner);
+    let mut owner = connect(&connector, address, "Owner", OWNER_CODE, "owner-device").await?;
+    next_kind(&mut owner, "login_ok").await?;
+    write_message(&mut owner, &history(true, GUEST_CODE)).await?;
+    assert_eq!(
+        contents(next_kind(&mut owner, "history_response").await?),
+        ["before login", "after login"]
+    );
+
+    drop((owner, alice, db));
+    child.kill().await?;
+    child.wait().await?;
     fs::remove_dir_all(root)?;
     Ok(())
 }

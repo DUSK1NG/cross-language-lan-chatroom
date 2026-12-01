@@ -20,7 +20,7 @@ pub(super) async fn worker(
             } else {
                 "room"
             };
-            let result = reader.lan_history(kind, &job.conversation, &job.request);
+            let result = reader.history(kind, &job.conversation, &job.request, job.after_id);
             let mut hub = server.lock_hub();
             hub.history_result(job, result);
             reader
@@ -38,7 +38,7 @@ impl Hub {
             Rejected("历史记录页大小须在 0–100 之间")
         );
         let mut request = request.clone();
-        let (conversation, room_generation) = if request.private {
+        let (conversation, room_generation, after_id) = if request.private {
             let target = user_code(&request.target_user_code)?;
             ensure!(
                 peer.identity.code != target,
@@ -47,19 +47,27 @@ impl Hub {
             let key = conversation(&peer.identity.code, &target);
             request.target_user_code = target;
             request.room.clear();
-            (key, None)
+            // Anyone who knows the name and user code can log in to an unbound account, so such
+            // a session sees only private messages sent after it logged in.
+            let after_id = if peer.device_bound {
+                0
+            } else {
+                peer.login_floor
+            };
+            (key, None, after_id)
         } else {
             let denied = Rejected("You do not have access to this channel");
             let room = self.rooms.get(&request.room).ok_or(denied)?;
             ensure!(room.can_read(&request.room, peer), denied);
             request.target_user_code.clear();
-            (request.room.clone(), Some(room.generation))
+            (request.room.clone(), Some(room.generation), 0)
         };
         self.history
             .try_send(HistoryJob {
                 peer: id,
                 conversation,
                 room_generation,
+                after_id,
                 request,
             })
             .map_err(|_| Rejected("History service is busy"))?;
