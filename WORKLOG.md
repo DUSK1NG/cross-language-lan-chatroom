@@ -62,6 +62,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 
 ## 日志
 
+## 2026-12-01 19:35 — 账号人格同步 批次 2（Android）
+
+- **执行者**：Claude Sonnet 5.5（Kiro Crew worker），worktree `.worktrees/persona-android`，分支 `feat/persona-sync-android`，基于 `origin/master` `bbb11e3`。
+- **做了什么**：`ChatConnection` 登录声明 `online-bot-persona-sync-v1`；`ChatConnection.encode` 在发送前检查 org.json 编码后的整帧不超过 64 KiB（`MAX_FRAME_BYTES`），超过抛出明确错误；新增 `AccountPersona`（按服务端相同限制校验：编号 1–256 字节单行、提示词非空且 ≤16 KiB、出错回复 ≤1 KiB，并构造 `bot_persona_save` 请求）；`MainActivity.BotSettings` 在服务端下发该 capability 时显示“账号人格”卡片：读取列表（`bot_persona_list`）→ 选中后读取（`bot_persona_get`）、保存到账号（`bot_persona_save`，新建 revision 为 0，已读取的人格携带读取到的 revision）、从账号删除（`bot_persona_delete`，二次确认）。版本冲突直接显示服务端错误，不自动合并。
+- **验证**：新增 3 个 Robolectric 单测（`AccountPersonaTest`：请求字段与 revision、按 UTF-8 字节的限制、`/` 转义后超 64 KiB 的帧被拒绝）。本机没有 Java，`gradlew assembleDebug` 无法启动，未在本机编译或运行；以 CI 的 “Android debug and Rust JNI” 作业为准。
+- **未验证**：没有在真机或模拟器上操作界面，没有连接真实服务器或 AstrBot。
+- **未做**：桌面端（另一个 PR）；没有给 Android 增加人格编号以外的机器人账号校验，格式错误由服务端返回。
+- **下一步**：CI 通过后独立审查，合并；部署由用户批准后单独进行。
+
 ## 2026-12-01 19:30 · 人格提示词账号同步，批次 2：桌面端
 
 - **执行者**：Claude Sonnet 5.5（Kiro Crew 主会话，接手并整理子代理中途停下后留在 worktree 里的改动），worktree `.worktrees/persona-desktop`，分支 `feat/persona-sync-desktop`（基于 `origin/master` `bbb11e3`）。

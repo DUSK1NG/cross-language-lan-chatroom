@@ -156,7 +156,7 @@ final class ChatConnection implements Closeable {
         request.put("account_password", password);
         if (code != null) request.put("user_code", code);
         request.put("capabilities", new JSONArray().put("online-group-management-v1")
-                .put("online-group-attachments-v1").put("online-bot-settings-v1").put("online-bot-key-sync-v1"));
+                .put("online-group-attachments-v1").put("online-bot-settings-v1").put("online-bot-key-sync-v1").put("online-bot-persona-sync-v1"));
         send(request);
         JSONObject response = receive();
         if (!response.getString("type").equals("login_ok")) {
@@ -285,8 +285,17 @@ final class ChatConnection implements Closeable {
         }
     }
 
-    synchronized void send(JSONObject packet) throws IOException {
+    /** org.json can encode a frame larger than the server measures (it escapes {@code /} and control characters). */
+    static byte[] encode(JSONObject packet) throws IOException {
         byte[] payload = packet.toString().getBytes(StandardCharsets.UTF_8);
+        if (payload.length > MAX_FRAME_BYTES) {
+            throw new IOException("消息编码后为 " + payload.length + " 字节，超过 64 KiB 单帧上限，请缩短内容");
+        }
+        return payload;
+    }
+
+    synchronized void send(JSONObject packet) throws IOException {
+        byte[] payload = encode(packet);
         TransportCodec.writeFrameLength(payload.length, writeHeader);
         output.write(writeHeader);
         output.write(payload);
