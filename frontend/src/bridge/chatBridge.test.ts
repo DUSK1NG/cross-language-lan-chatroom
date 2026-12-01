@@ -1,5 +1,17 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+const tauri = vi.hoisted(() => ({
+  invoke: vi.fn<(command: string, args?: Record<string, unknown>) => Promise<unknown>>(),
+  listeners: new Map<string, (event: { payload: unknown }) => void>()
+}));
+vi.mock('@tauri-apps/api/core', () => ({ isTauri: () => true, invoke: tauri.invoke }));
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: async (name: string, listener: (event: { payload: unknown }) => void) => {
+    tauri.listeners.set(name, listener);
+    return () => { tauri.listeners.delete(name); };
+  }
+}));
+
 import { createDesktopBridge } from './chatBridge';
 import type { BridgeState } from './types';
 
@@ -14,22 +26,15 @@ const state: BridgeState = {
 };
 
 afterEach(() => {
-  delete window.__TAURI__;
+  tauri.invoke.mockReset();
+  tauri.listeners.clear();
   delete window.runtime;
 });
 
 function installDesktop() {
   const dispatch = vi.fn(async (_command: string, _args?: Record<string, unknown>) => undefined);
-  const listeners = new Map<string, (event: { payload: unknown }) => void>();
-  window.__TAURI__ = {
-    core: { invoke: async <T,>(command: string, args?: Record<string, unknown>) =>
-      (command === 'chat_state' ? state : await dispatch(command, args)) as T },
-    event: { listen: async <T,>(name: string, listener: (event: { payload: T }) => void) => {
-      listeners.set(name, (event) => listener({ payload: event.payload as T }));
-      return () => { listeners.delete(name); };
-    }}
-  };
-  return { dispatch, emit: (name: string, payload: unknown) => listeners.get(name)?.({ payload }) };
+  tauri.invoke.mockImplementation(async (command, args) => (command === 'chat_state' ? state : await dispatch(command, args)));
+  return { dispatch, emit: (name: string, payload: unknown) => tauri.listeners.get(name)?.({ payload }) };
 }
 
 describe('createDesktopBridge', () => {

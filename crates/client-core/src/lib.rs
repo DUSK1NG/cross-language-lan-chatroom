@@ -65,6 +65,8 @@ pub struct Client {
     server_file: PathBuf,
     state: Mutex<State>,
     lifecycle: tokio::sync::Mutex<()>,
+    /// 最近一次窗口拖放的文件：一次性 id 与宿主登记的路径。前端只拿到 id。
+    dropped: Mutex<Option<(String, Vec<PathBuf>)>>,
     ui: Arc<dyn Ui>,
 }
 
@@ -94,7 +96,8 @@ struct Payload {
     message_id: String,
     attachment_id: String,
     image_size: i64,
-    paths: Vec<PathBuf>,
+    drop_id: String,
+    fingerprint_sha256: String,
     content: String,
     openapi_key: Option<String>,
     query: String,
@@ -151,8 +154,24 @@ impl Client {
             server_file,
             state: Mutex::new(State::new(edition, saved).with_trusted_dir(trusted)),
             lifecycle: tokio::sync::Mutex::new(()),
+            dropped: Mutex::new(None),
             ui,
         })
+    }
+
+    /// 登记一次窗口拖放的文件，返回给前端的一次性 id；新的拖放会顶替尚未使用的旧拖放。
+    pub fn register_drop(&self, paths: Vec<PathBuf>) -> String {
+        let id = Uuid::new_v4().to_string();
+        *self.dropped.lock().expect("dropped files") = Some((id.clone(), paths));
+        id
+    }
+
+    /// 取出与 id 匹配的拖放路径。无论是否匹配，登记都在这次调用后作废。
+    fn take_drop(&self, id: &str) -> Result<Vec<PathBuf>> {
+        match self.dropped.lock().expect("dropped files").take() {
+            Some((registered, paths)) if registered == id => Ok(paths),
+            _ => bail!("拖入的文件已失效，请重新拖入"),
+        }
     }
 
     pub fn state(&self) -> Value {
@@ -213,6 +232,7 @@ impl Client {
                     payload.form.tls_server_name = "localhost".into();
                     payload.form.ca_file = self.host_dir.join("certs/server-lan.crt");
                 }
+                let mut trust = None;
                 if kind == "session.connectDiscoveredHost" {
                     let discovered = self
                         .state
@@ -223,25 +243,42 @@ impl Client {
                         .cloned()
                         .filter(|host| host.recent())
                         .context("房主已离开，请重新搜索")?;
-                    fs::create_dir_all(
-                        discovered
-                            .path
-                            .parent()
-                            .expect("trusted certificate parent"),
-                    )?;
-                    fs::write(&discovered.path, discovered.certificate)?;
                     payload.form.server_ip = discovered.address;
                     payload.form.server_port = discovered.port;
-                    payload.form.ca_file = discovered.path;
                     payload.form.tls_server_name = "localhost".into();
+                    if discovered.path.is_file() {
+                        payload.form.ca_file = discovered.path;
+                    } else {
+                        ensure!(
+                            payload.fingerprint_sha256 == discovered.id,
+                            "请先核对并确认房主证书指纹"
+                        );
+                        // 未信任的证书先放在 trusted-hosts 之外；TLS 与登录成功后才移入。
+                        let pending = self
+                            .dir
+                            .join(format!(".pending-host-{}.crt", Uuid::new_v4()));
+                        fs::write(&pending, discovered.certificate)?;
+                        payload.form.ca_file = pending;
+                        trust = Some(discovered.path);
+                    }
                 }
-                self.connect(Login {
-                    form: payload.form,
-                    password: payload.password,
-                    register: payload.register,
-                    host,
-                })
-                .await?;
+                let pending = trust.is_some().then(|| payload.form.ca_file.clone());
+                let result = self
+                    .connect(Login {
+                        form: payload.form,
+                        password: payload.password,
+                        register: payload.register,
+                        host,
+                        trust,
+                    })
+                    .await;
+                // 会话没有启动时由这里清理；启动后由会话在结束时清理。
+                if result.is_err()
+                    && let Some(pending) = pending
+                {
+                    fs::remove_file(pending)?;
+                }
+                result?;
             }
             "session.disconnect" => {
                 self.close().await?;
@@ -279,7 +316,19 @@ impl Client {
                         .create(true)
                         .append(true)
                         .open(path)?;
-                    writeln!(file, "{}", json!({"at":now(),"error":command.payload}))?;
+                    // 只记录错误名和栈，各截断到 2048 字节，避免把消息内容或大段文本写进日志。
+                    let field = |name: &str| {
+                        truncate(
+                            command
+                                .payload
+                                .get(name)
+                                .and_then(Value::as_str)
+                                .unwrap_or(""),
+                            2048,
+                        )
+                    };
+                    let error = json!({"name":field("name"),"stack":field("stack")});
+                    writeln!(file, "{}", json!({"at":now(),"error":error}))?;
                 }
             }
             "performance.reportFrameTimes" => (),
@@ -289,6 +338,12 @@ impl Client {
             | "onlineFile.dropUpload"
             | "image.chooseUpload"
             | "image.read" => {
+                // 拖放 id 先兑现再做其他检查：无论后面成败，这次拖放都只能用一次。
+                let dropped = if kind == "onlineFile.dropUpload" {
+                    Some(self.take_drop(&payload.drop_id)?)
+                } else {
+                    None
+                };
                 let session = self.active_session()?;
                 if kind == "attachment.chooseUpload" {
                     ensure!(self.edition == Edition::Lan, "在线文件请选择在线传输入口");
@@ -361,10 +416,9 @@ impl Client {
                         "当前服务端不支持群文件"
                     );
                     self.validate_online_scope(&payload.target_user_code, &payload.group_id)?;
-                    let paths = if kind == "onlineFile.chooseUpload" {
-                        self.choose(Pick::OnlineFiles).await?
-                    } else {
-                        payload.paths
+                    let paths = match dropped {
+                        Some(paths) => paths,
+                        None => self.choose(Pick::OnlineFiles).await?,
                     };
                     for path in paths {
                         self.upload_online(
@@ -1055,7 +1109,8 @@ impl Client {
         let session = {
             let mut state = self.state.lock().expect("client state");
             let session = state.session.take();
-            let mut next = State::new(self.edition, state.saved.clone());
+            let mut next = State::new(self.edition, state.saved.clone())
+                .with_trusted_dir(self.dir.join("trusted-hosts"));
             next.logging = state.logging;
             next.performance.clone_from(&state.performance);
             *state = next;
@@ -1140,8 +1195,216 @@ fn checksum(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// 按字节上限截断，退到最近的 UTF-8 字符边界。
+fn truncate(text: &str, limit: usize) -> &str {
+    let mut end = text.len().min(limit);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 fn filename(path: &Path) -> Result<&str> {
     path.file_name()
         .and_then(|name| name.to_str())
         .context("文件名不是有效 UTF-8")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr, TcpListener};
+
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    use super::*;
+
+    struct Recorder(Mutex<Vec<(String, Value)>>);
+
+    impl Ui for Recorder {
+        fn emit(&self, event: &str, payload: Value) {
+            self.0.lock().expect("events").push((event.into(), payload));
+        }
+
+        fn choose(&self, _kind: Pick) -> Result<Vec<PathBuf>> {
+            bail!("测试不打开文件对话框")
+        }
+
+        fn save(&self, _filename: &str) -> Result<Option<PathBuf>> {
+            bail!("测试不打开保存对话框")
+        }
+
+        fn copy(&self, _text: &str) -> Result<()> {
+            bail!("测试不使用剪贴板")
+        }
+    }
+
+    fn client(edition: Edition) -> (Arc<Client>, Arc<Recorder>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("lan-chat-client-core-{}", Uuid::new_v4()));
+        let ui = Arc::new(Recorder(Mutex::default()));
+        let client = Client::new(
+            edition,
+            dir.clone(),
+            dir.join("host"),
+            dir.join("no-server"),
+            ui.clone(),
+        )
+        .expect("client");
+        (Arc::new(client), ui, dir)
+    }
+
+    async fn dispatch(client: &Arc<Client>, id: &str, kind: &str, payload: Value) {
+        client
+            .dispatch(&json!({"id":id,"type":kind,"payload":payload}).to_string())
+            .await
+            .expect("dispatch");
+    }
+
+    fn failure(ui: &Recorder, id: &str) -> String {
+        ui.0.lock()
+            .expect("events")
+            .iter()
+            .find(|(event, payload)| {
+                event == "chat:result" && payload["id"] == id && payload["ok"] == false
+            })
+            .and_then(|(_, payload)| payload["error"]["message"].as_str())
+            .unwrap_or_else(|| panic!("命令 {id} 应当失败"))
+            .to_owned()
+    }
+
+    #[tokio::test]
+    async fn drop_upload_accepts_only_a_registered_single_use_id() {
+        let (client, ui, dir) = client(Edition::Online);
+        let secret = dir.join("device-secret");
+
+        dispatch(
+            &client,
+            "forged",
+            "onlineFile.dropUpload",
+            json!({"dropId":"forged","paths":[secret],"targetUserCode":"B002"}),
+        )
+        .await;
+        assert!(failure(&ui, "forged").contains("已失效"));
+
+        let id = client.register_drop(vec![secret]);
+        dispatch(
+            &client,
+            "first",
+            "onlineFile.dropUpload",
+            json!({"dropId":id,"targetUserCode":"B002"}),
+        )
+        .await;
+        // id 被兑现后才检查连接，所以第一次失败在「未连接」而不是「已失效」。
+        assert!(failure(&ui, "first").contains("未连接"));
+
+        dispatch(
+            &client,
+            "again",
+            "onlineFile.dropUpload",
+            json!({"dropId":id,"targetUserCode":"B002"}),
+        )
+        .await;
+        assert!(failure(&ui, "again").contains("已失效"));
+        fs::remove_dir_all(dir).expect("清理临时目录");
+    }
+
+    #[tokio::test]
+    async fn discovered_host_needs_confirmation_and_is_not_trusted_after_failed_handshake() {
+        let (client, ui, dir) = client(Edition::Lan);
+        // 接受 TCP 后立即断开，让 TLS 握手失败。
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("listener");
+        let port = listener.local_addr().expect("listener address").port();
+        std::thread::spawn(move || drop(listener.accept()));
+        let pem = rcgen::generate_simple_self_signed(vec!["localhost".into()])
+            .expect("测试证书")
+            .cert
+            .pem();
+        let fingerprint = checksum(pem.as_bytes());
+        let announce = serde_json::from_value(json!({
+            "service":"lan-chat","version":1,"hostName":"Alice PC","port":port,
+            "certificateBase64":STANDARD.encode(&pem),"fingerprintSha256":fingerprint
+        }))
+        .expect("announcement");
+        assert!(
+            client
+                .state
+                .lock()
+                .expect("client state")
+                .discovered
+                .accept(announce, IpAddr::V4(Ipv4Addr::LOCALHOST))
+        );
+        let login = json!({"hostId":fingerprint,"username":"Bob","userCode":"B001"});
+
+        dispatch(
+            &client,
+            "unconfirmed",
+            "session.connectDiscoveredHost",
+            login.clone(),
+        )
+        .await;
+        assert!(failure(&ui, "unconfirmed").contains("指纹"));
+
+        let mut confirmed = login;
+        confirmed["fingerprintSha256"] = json!(fingerprint);
+        dispatch(
+            &client,
+            "confirmed",
+            "session.connectDiscoveredHost",
+            confirmed,
+        )
+        .await;
+        for _ in 0..1000 {
+            if client.state.lock().expect("client state").phase == "error" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(client.state.lock().expect("client state").phase, "error");
+        client.close().await.expect("close");
+
+        let trusted = dir.join("trusted-hosts");
+        assert!(!trusted.exists() || fs::read_dir(&trusted).expect("trusted").next().is_none());
+        let leftovers = fs::read_dir(&dir)
+            .expect("data dir")
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".pending-host-")
+            })
+            .count();
+        assert_eq!(leftovers, 0);
+        fs::remove_dir_all(dir).expect("清理临时目录");
+    }
+
+    #[tokio::test]
+    async fn frontend_error_log_keeps_only_bounded_name_and_stack() {
+        let (client, _ui, dir) = client(Edition::Lan);
+        dispatch(
+            &client,
+            "logging",
+            "settings.setConnectionLogging",
+            json!({"enabled":true}),
+        )
+        .await;
+        dispatch(
+            &client,
+            "error",
+            "diagnostics.frontendError",
+            json!({"name":"界".repeat(1000),"stack":"x".repeat(10_000),"reason":"聊天内容"}),
+        )
+        .await;
+
+        let log = fs::read_to_string(dir.join("frontend-errors.log")).expect("log");
+        let lines = log.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].len() <= 4 * 1024 + 128);
+        let entry: Value = serde_json::from_str(lines[0]).expect("log line");
+        let error = entry["error"].as_object().expect("error object");
+        assert_eq!(error.keys().collect::<Vec<_>>(), ["name", "stack"]);
+        // 「界」占 3 字节，2048 字节内最多 682 个字符。
+        assert_eq!(error["name"].as_str().map(str::len), Some(2046));
+        assert_eq!(error["stack"].as_str().map(str::len), Some(2048));
+        fs::remove_dir_all(dir).expect("清理临时目录");
+    }
 }

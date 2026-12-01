@@ -69,6 +69,51 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 - **验证**：`node --test scripts/tests/release-assets.test.mjs` 25/25、`release-workflow.test.mjs` 20/20；Rust 单测与 clippy 靠 CI（本机内存紧，desktop 无法本地构建）。未做 rc 演练：签名与草稿只在打 tag 时运行。
 - **下一步**：发版间隔超过 180 天前，需再发一版或补发声明，否则所有客户端的更新检查会因声明过期失败；签名步骤拆出 desktop 作业留给发布流水线 PR；MLS 身份校验另开 PR。
 - **阻塞/待拍板**：无。
+## 2026-12-01 08:30 · 在线登录/注册来源表写满后降级到前缀桶（审查 S6）
+
+- **执行者**：kirocrew-worker（Claude Opus 5.5），worktree `.worktrees/online-auth`，分支 `fix/online-auth-source-table`。
+- **做了什么**：`server-rust/src/online/auth.rs` 的 `SourceWindowTable` 加一张溢出表。主表（登录 4096 / 注册 2048）写满且无可回收条目时，新来源改按 IPv6 /48、IPv4 /24 计数，与同前缀的新来源共享原有每来源额度；该前缀桶窗口内，同前缀新来源一直用它，主表腾出空位也不另发新额度。溢出表（同容量）也写满且无可回收条目时才拒绝。成功登录的退还同样作用于溢出桶。已在主表中的来源、同一 /64 的额度不变。
+- **验证**：`cargo test -p lan-chat-server --locked --bins online::auth` 8/8（新增 3 项：登录表 4096 个 /64 填满后新 IPv4 通过、同 /48 超额被拒；注册表 2048 同样；溢出桶不因主表过期而重置、两表都满时拒绝）；`--test online_hardening` 2/2；`cargo clippy -p lan-chat-server --all-targets --features lan-chat-server/test-hooks -D warnings` 通过；`cargo fmt --check` 通过。
+- **下一步**：PR 审查后合并。线上多 /48 真实网络测试未做。
+- **阻塞/待拍板**：无。
+
+## 2026-12-01 08:15 · 桌面端 IPC 安全修复（审查报告 D1、L1、L2、L3）
+
+- **执行者**：Claude Opus 5.5（Kiro Crew worker），worktree `.worktrees/desktop-ipc`，分支 `fix/desktop-ipc-drop`。
+- **做了什么**：
+  1. D1：`apps/desktop/src-tauri/src/main.rs` 监听 `WindowEvent::DragDrop`，把拖放路径登记进 `Client::register_drop`，只向前端发 `chat:drop {dropId, position}`；`crates/client-core/src/lib.rs` 的 `onlineFile.dropUpload` 只接受 `dropId`，任何一次调用都会让登记作废，载荷不再有 `paths`。前端 `runtimeBridge.ts`、`Composer.tsx` 改为传 id。
+  2. L1：`tauri.conf.json` 关闭 `withGlobalTauri`；`chatBridge.ts`、`runtimeBridge.ts` 改用 `@tauri-apps/api/core`、`event`（新增依赖 `@tauri-apps/api` 2.12.5，与 `tauri` 2.12.7 同属 2.12）。
+  3. L2：`session.connectDiscoveredHost` 对未信任主机要求载荷 `fingerprintSha256` 等于发现到的指纹；证书先写到数据目录的 `.pending-host-*.crt`，TLS 与登录成功后才移入 `trusted-hosts`（`session.rs`），会话未成功结束时删除。顺带修正 `stop_session` 重建状态时丢失 trusted-hosts 目录的问题（否则断开后发现的证书路径变成相对路径）。
+  4. L3：`diagnostics.frontendError` 在 Rust 侧只写 `name`、`stack`，各截断到 2048 字节。
+- **验证**：`cargo test -p lan-chat-client-core --locked` 11/11（新增 3 项：拖放 id、发现主机指纹与握手失败、前端错误日志）；`cargo clippy -p lan-chat-client-core --all-targets --locked -- -D warnings` 通过；`cargo fmt --all -- --check` 通过；前端 `tsc6 --noEmit`、`eslint`、Vitest 198/198、`vite build` 通过。`lan-chat-desktop`（`main.rs`）本机无头环境不能构建，以 CI Windows desktop 作业为准。真机拖放、首次连接成功后证书移入 trusted-hosts 未手动验证。
+- **下一步**：PR 交另一会话审查，通过后合并。
+- **阻塞/待拍板**：无。
+
+## 2026-12-01 08:07 · 服务端 S7：FCM 推送令牌每账号上限与无效令牌清理
+
+- **执行者**：Claude Opus 5.5（Kiro Crew worker，worktree `.worktrees/push-tokens`，分支 `fix/push-token-limit`）。
+- **做了什么**：只改 `server-rust/src/push.rs`。`online_push_devices` 加 `updated_at`（Unix 毫秒）；启动时幂等迁移：表不存在则建新表，旧表缺列才 `ALTER TABLE ... ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0`，存量行记 0、超限时按插入顺序最先淘汰；无降迁移。注册令牌后每账号只保留最新 8 个（`updated_at`、`rowid` 倒序）。FCM 返回 400 且 detail 为 `FcmError`、`errorCode=INVALID_ARGUMENT` 时删除令牌，与 404 `UNREGISTERED` 同样处理。切换账号时同一令牌改绑新账号的行为不变；推送内容不变。
+- **验证**：`cargo test -p lan-chat-server --locked push::` 新增 5 项（9 个令牌剩最新 8 个，重新注册的令牌不被淘汰；模拟 400 INVALID_ARGUMENT 后令牌被删；BadRequest 类型的 400 不删令牌；旧表迁移与重复打开；令牌改绑后只推给新账号）；`cargo clippy -p lan-chat-server --all-targets --locked -- -D warnings` 通过；`cargo fmt --check` 通过。审查后补的 2 处（重新注册排序、400 要求 `FcmError` 类型）因本机内存紧张只在 CI 验证。真实 FCM 未联调。
+- **相邻路径**：注册令牌、切换账号由新测试覆盖；注销令牌（`enabled=false`）代码未改，未单独测；服务端没有账号删除路径，令牌不随账号清理；推送队列满（256，`try_send` 失败只打日志）未改，每条通知最多 8 次请求，未压测。
+- **下一步**：PR 审查通过后合并。
+- **阻塞/待拍板**：无。
+
+## 2026-12-01 08:05 · Android 安全修复（审查报告 A1、A3–A9）
+
+- **执行者**：Claude Opus 5.5（Kiro Crew worker），worktree `.worktrees/android-security`，分支 `fix/android-security`。
+- **做了什么**：
+  - A1：退出登录与「登录已失效」（仅已保存登录被拒时）删除当前账号的 `outbox:`/`draft:`/`unread:` 键和缓存目录下 `*.image`、`image-/upload-/download-*.part`、`shared-images/`（`MainActivity.clearLocalData`、`MessagePushService.clearUnread`）。切换账号不清。**行为变化**：有未发送消息时退出前弹确认「有 N 条未发送消息，退出后会删除」；自动的认证失效分支无确认。
+  - A3：新增 `android/app/src/main/res/xml/data_extraction_rules.xml`，云备份与设备迁移都排除 sharedpref 和 file；Manifest 加 `android:dataExtractionRules`。
+  - A4：设置页新增默认关闭的「隐私模式」，开启时主窗口与大图查看窗口加 `FLAG_SECURE`。
+  - A5：大图在 `imageLoads` 线程按屏幕长边降采样解码，失败或 OOM 时提示「无法打开这张图片」。
+  - A6：AstrBot 模型源 `api_base` 只接受 https。A7：复制消息带 `EXTRA_IS_SENSITIVE`。
+  - A8：`MainActivity.errorText` 把四类网络异常映射成中文短句；只有应用/服务器自己的中文 `IOException` 文本原样显示，其余为通用文案。
+  - A9：`ChatConnection.parse` 把 `StackOverflowError` 转成 `IOException`。
+  - 审查修改：认证失效只在「本次登录用的就是已保存凭据」（`AccountSwitchPolicy.isSavedLogin`）时清数据，且提示写明已删除的未发送条数；否则显示「用户名或密码不正确」且不清数据。缓存清理逐个删除并统计失败数；`errorText(null)` 不再崩溃。
+- **验证**：本机无 JDK/Android SDK，未本机构建；以 PR 的 CI Android 作业为准。新增 Robolectric 测试 `LogoutDataTest`、`ChatConnectionTest`、`ErrorTextTest`。真机项（FLAG_SECURE、D2D 迁移、剪贴板预览、大图内存）未在真机验证。
+- **下一步**：PR 审查通过后合并；随下一个 Android 版本发布。
+- **阻塞/待拍板**：无。
+
 ## 2026-11-30 15:42 · 合并主 worktree 遗留的 UI 动画与文档清理
 
 - **执行者**：Sonnet 5.5（OpenCode）。

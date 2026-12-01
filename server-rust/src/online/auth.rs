@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -159,8 +159,44 @@ struct SourceBucket {
     window_end: Instant,
 }
 
+/// 主表写满后新来源改用的聚合键：IPv6 /48、IPv4 /24。
+fn coarse_source(source: IpAddr) -> IpAddr {
+    match source {
+        IpAddr::V4(v4) => IpAddr::V4(Ipv4Addr::from(u32::from(v4) & 0xffff_ff00)),
+        IpAddr::V6(_) => normalize_source(source, 48),
+    }
+}
+
+/// Take a slot for a new key in a full map: drop expired buckets, then recycle one
+/// single-probe bucket. Blocked/high-frequency buckets are never evicted, so key flooding
+/// cannot reset an active limit.
+fn make_room(
+    entries: &mut HashMap<IpAddr, SourceBucket>,
+    max_entries: usize,
+    now: Instant,
+) -> bool {
+    if entries.len() >= max_entries {
+        entries.retain(|_, bucket| now < bucket.window_end);
+    }
+    if entries.len() < max_entries {
+        return true;
+    }
+    let Some(evict_key) = entries
+        .iter()
+        .filter(|(_, bucket)| bucket.count <= 1)
+        .min_by_key(|(_, bucket)| bucket.window_end)
+        .map(|(key, _)| *key)
+    else {
+        return false;
+    };
+    entries.remove(&evict_key);
+    true
+}
+
 struct SourceWindowTable {
     entries: HashMap<IpAddr, SourceBucket>,
+    /// 主表满时按 `coarse_source` 计数的溢出桶，容量同主表。
+    overflow: HashMap<IpAddr, SourceBucket>,
     max_entries: usize,
     limit: u32,
     window: Duration,
@@ -173,6 +209,7 @@ impl SourceWindowTable {
     fn new(max_entries: usize, limit: u32, window: Duration, rejected_error: Rejected) -> Self {
         Self {
             entries: HashMap::new(),
+            overflow: HashMap::new(),
             max_entries,
             limit,
             window,
@@ -182,52 +219,63 @@ impl SourceWindowTable {
         }
     }
 
+    /// 已有来源用自己的桶；主表写满时新来源降级到 /48、/24 溢出桶，与同前缀的新来源共享额度，
+    /// 这样一个前缀刷满主表也挡不住其他前缀。溢出表也写满且无可回收条目时才拒绝。
     fn check_and_consume(&mut self, source: IpAddr, now: Instant) -> Result<()> {
-        if let Some(bucket) = self.entries.get_mut(&source) {
-            if now >= bucket.window_end {
-                bucket.count = 0;
-                bucket.window_end = now + self.window;
-            }
-            if bucket.count >= self.limit {
-                self.rejected_limit += 1;
-                bail!(self.rejected_error);
-            }
-            bucket.count += 1;
-            return Ok(());
+        if self.entries.contains_key(&source) {
+            return self.consume(false, source, now);
         }
+        let coarse = coarse_source(source);
+        // While its prefix bucket is active, a new source stays on it even if the main table
+        // frees up, so an overflowed /64 cannot pick up a fresh budget in the same window.
+        if self
+            .overflow
+            .get(&coarse)
+            .is_some_and(|bucket| now < bucket.window_end)
+        {
+            return self.consume(true, coarse, now);
+        }
+        if make_room(&mut self.entries, self.max_entries, now) {
+            return self.consume(false, source, now);
+        }
+        if !self.overflow.contains_key(&coarse)
+            && !make_room(&mut self.overflow, self.max_entries, now)
+        {
+            self.rejected_capacity += 1;
+            bail!(self.rejected_error);
+        }
+        self.consume(true, coarse, now)
+    }
 
-        if self.entries.len() >= self.max_entries {
-            self.entries.retain(|_, bucket| now < bucket.window_end);
+    fn consume(&mut self, overflow: bool, key: IpAddr, now: Instant) -> Result<()> {
+        let map = if overflow {
+            &mut self.overflow
+        } else {
+            &mut self.entries
+        };
+        let bucket = map.entry(key).or_insert(SourceBucket {
+            count: 0,
+            window_end: now + self.window,
+        });
+        if now >= bucket.window_end {
+            bucket.count = 0;
+            bucket.window_end = now + self.window;
         }
-        if self.entries.len() >= self.max_entries {
-            // Do not evict blocked/high-frequency entries; only allow a full table to recycle
-            // single-probe entries or fail closed so key-flooding cannot bypass active limits.
-            if let Some(evict_key) = self
-                .entries
-                .iter()
-                .filter(|(_, bucket)| bucket.count <= 1)
-                .min_by_key(|(_, bucket)| bucket.window_end)
-                .map(|(key, _)| *key)
-            {
-                self.entries.remove(&evict_key);
-            } else {
-                self.rejected_capacity += 1;
-                bail!(self.rejected_error);
-            }
+        if bucket.count >= self.limit {
+            self.rejected_limit += 1;
+            bail!(self.rejected_error);
         }
-        self.entries.insert(
-            source,
-            SourceBucket {
-                count: 1,
-                window_end: now + self.window,
-            },
-        );
+        bucket.count += 1;
         Ok(())
     }
 
     /// 成功登录退还一次来源计数，避免共享出口（NAT）被自己的成功连接挤掉。
     fn refund(&mut self, source: IpAddr, now: Instant) {
-        if let Some(bucket) = self.entries.get_mut(&source)
+        let bucket = match self.entries.get_mut(&source) {
+            Some(bucket) => Some(bucket),
+            None => self.overflow.get_mut(&coarse_source(source)),
+        };
+        if let Some(bucket) = bucket
             && now < bucket.window_end
         {
             bucket.count = bucket.count.saturating_sub(1);
@@ -909,6 +957,119 @@ mod tests {
         let reg = register_msg("NewUser", "NEW01", "password123");
         let reg_res = auth_full.reserve_attempt(ip, &reg, false).unwrap();
         drop(reg_res);
+    }
+
+    fn v6_64(prefix48: u16, subnet: u16) -> IpAddr {
+        IpAddr::V6(std::net::Ipv6Addr::new(
+            0x2001, 0xdb8, prefix48, subnet, 0, 0, 0, 0,
+        ))
+    }
+
+    #[test]
+    fn full_login_table_degrades_new_sources_to_coarse_buckets() {
+        let mut limiter = RateLimiter::new(&AuthConfig::default());
+        let limit = AuthConfig::default().login_source_limit;
+        let now = Instant::now();
+        for subnet in 0..MAX_SOURCE_LOGIN_ENTRIES as u16 {
+            for _ in 0..2 {
+                assert!(limiter.consume_source(false, v6_64(0, subnet), now).is_ok());
+            }
+        }
+        assert_eq!(
+            limiter.metrics().source_login_entries,
+            MAX_SOURCE_LOGIN_ENTRIES
+        );
+
+        // A new IPv4 user still logs in; its count lives on the /24 and is refunded there.
+        let ipv4: IpAddr = "198.51.100.7".parse().unwrap();
+        assert!(limiter.consume_source(false, ipv4, now).is_ok());
+        let ipv4_24: IpAddr = "198.51.100.0".parse().unwrap();
+        assert_eq!(limiter.source_login.overflow[&ipv4_24].count, 1);
+        limiter.refund_source(false, ipv4, now);
+        assert_eq!(limiter.source_login.overflow[&ipv4_24].count, 0);
+
+        // More /64s from the flooding /48 share one bucket with the normal per-source limit.
+        for subnet in 0..limit as u16 {
+            assert!(
+                limiter
+                    .consume_source(false, v6_64(0, 0x8000 + subnet), now)
+                    .is_ok()
+            );
+        }
+        assert!(
+            limiter
+                .consume_source(false, v6_64(0, 0x9000), now)
+                .is_err()
+        );
+        // Another /48 has its own bucket; a /64 already in the table keeps its own limit.
+        assert!(limiter.consume_source(false, v6_64(1, 0), now).is_ok());
+        for _ in 2..limit {
+            assert!(limiter.consume_source(false, v6_64(0, 0), now).is_ok());
+        }
+        assert!(limiter.consume_source(false, v6_64(0, 0), now).is_err());
+        assert_eq!(limiter.metrics().rejected_source_login_capacity, 0);
+    }
+
+    #[test]
+    fn full_register_table_degrades_new_sources_to_coarse_buckets() {
+        let mut limiter = RateLimiter::new(&AuthConfig::default());
+        let limit = AuthConfig::default().register_source_limit;
+        let now = Instant::now();
+        for subnet in 0..MAX_SOURCE_REGISTER_ENTRIES as u16 {
+            for _ in 0..2 {
+                assert!(limiter.consume_source(true, v6_64(0, subnet), now).is_ok());
+            }
+        }
+        assert!(
+            limiter
+                .consume_source(true, "203.0.113.9".parse().unwrap(), now)
+                .is_ok()
+        );
+        for subnet in 0..limit as u16 {
+            assert!(
+                limiter
+                    .consume_source(true, v6_64(0, 0x8000 + subnet), now)
+                    .is_ok()
+            );
+        }
+        assert!(limiter.consume_source(true, v6_64(0, 0x9000), now).is_err());
+        assert_eq!(limiter.metrics().rejected_source_register_capacity, 0);
+    }
+
+    #[test]
+    fn overflowed_source_keeps_prefix_bucket_and_full_overflow_fails_closed() {
+        let config = AuthConfig {
+            login_source_limit: 3,
+            ..AuthConfig::default()
+        };
+        let window = config.login_source_window;
+        let mut limiter = RateLimiter::new(&config).with_table_caps(2, 2);
+        let t0 = Instant::now();
+        for subnet in 1..=2 {
+            for _ in 0..2 {
+                assert!(limiter.consume_source(false, v6_64(1, subnet), t0).is_ok());
+            }
+        }
+
+        let late = v6_64(2, 1);
+        let t1 = t0 + window / 2;
+        for _ in 0..3 {
+            assert!(limiter.consume_source(false, late, t1).is_ok());
+        }
+        assert!(limiter.consume_source(false, late, t1).is_err());
+
+        // Both tables full of active, multi-hit buckets: a third prefix is rejected.
+        for _ in 0..2 {
+            assert!(limiter.consume_source(false, v6_64(3, 1), t1).is_ok());
+        }
+        assert!(limiter.consume_source(false, v6_64(4, 1), t1).is_err());
+        assert_eq!(limiter.metrics().rejected_source_login_capacity, 1);
+
+        // Main-table buckets expire first, but the overflowed /64 gets no fresh budget
+        // until its /48 bucket's window ends.
+        let t2 = t0 + window + Duration::from_secs(1);
+        assert!(limiter.consume_source(false, late, t2).is_err());
+        assert!(limiter.consume_source(false, late, t1 + window).is_ok());
     }
 
     #[tokio::test]
