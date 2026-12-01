@@ -77,9 +77,11 @@ impl Mls {
         Ok(())
     }
 
-    pub fn add(&mut self, id: &str, package: &[u8]) -> Result<AddMember> {
+    pub fn add(&mut self, id: &str, package: &[u8], expected: &str) -> Result<AddMember> {
+        let package = wrap(package, 5)?;
+        check_identity(package.as_key_package().context("MLS KeyPackage 无效")?.signing_identity(), expected)?;
         let group = self.groups.get_mut(id).context("MLS 群组不存在")?;
-        let proposal = group.propose_add(wrap(package, 5)?, Vec::new())?;
+        let proposal = group.propose_add(package, Vec::new())?;
         let commit = group.commit(Vec::new())?;
         let welcome = commit
             .welcome_messages
@@ -130,10 +132,12 @@ impl Mls {
             .to_bytes()?)
     }
 
-    pub fn unprotect(&mut self, id: &str, ciphertext: &[u8]) -> Result<Vec<u8>> {
+    pub fn unprotect(&mut self, id: &str, ciphertext: &[u8], expected: &str) -> Result<Vec<u8>> {
         let ReceivedMessage::ApplicationMessage(message) = self.receive(id, ciphertext)? else {
             anyhow::bail!("MLS 消息不是应用数据");
         };
+        let sender = self.groups[id].member_at_index(message.sender_index).context("MLS 发送者不存在")?;
+        check_identity(sender.signing_identity(), expected)?;
         Ok(message.data().to_vec())
     }
 
@@ -146,6 +150,12 @@ impl Mls {
     }
 }
 
+fn check_identity(identity: &SigningIdentity, expected: &str) -> Result<()> {
+    let credential = identity.credential.as_basic().context("MLS 身份不是 BasicCredential")?;
+    ensure!(!expected.is_empty() && credential.identifier().eq_ignore_ascii_case(expected.as_bytes()), "MLS 身份与认证用户不匹配");
+    Ok(())
+}
+
 // The original attachment protocol carries raw KeyPackage and Welcome records.
 fn bare(message: &MlsMessage, kind: u8) -> Result<Vec<u8>> {
     let data = message.to_bytes()?;
@@ -155,4 +165,25 @@ fn bare(message: &MlsMessage, kind: u8) -> Result<Vec<u8>> {
 
 fn wrap(data: &[u8], kind: u8) -> Result<MlsMessage> {
     Ok(MlsMessage::from_bytes(&[&[0, 1, 0, kind], data].concat())?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_package_and_application_sender_are_bound_to_accounts() -> Result<()> {
+        let mut alice = Mls::new("a001")?;
+        let mut bob = Mls::new("b001")?;
+        alice.create("test")?;
+        let package = bob.key_package()?;
+        assert!(alice.add("test", &package, "mallory").is_err());
+        let add = alice.add("test", &package, "B001")?;
+        bob.join("test", &add.welcome)?;
+        let cipher = alice.protect("test", b"hello")?;
+        assert_eq!(bob.unprotect("test", &cipher, "A001")?, b"hello");
+        let cipher = alice.protect("test", b"forged attribution")?;
+        assert!(bob.unprotect("test", &cipher, "b001").is_err());
+        Ok(())
+    }
 }

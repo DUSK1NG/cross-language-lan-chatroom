@@ -356,3 +356,32 @@ async fn rate_limiting_per_account_session_cap_and_android_safe_errors() -> Resu
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[tokio::test]
+async fn disconnect_right_after_tls_handshake_counts_toward_preauth_ban() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("lan-chat-e2e-hangup-{}", Uuid::new_v4()));
+    let (mut child, address, connector) =
+        start_online_server(&root, &["--preauth-fail-limit", "2", "--preauth-ban-secs", "60"])
+            .await?;
+
+    // Two clients finish TLS and hang up before sending a login frame.
+    for _ in 0..2 {
+        drop(tls_connect(&connector, address).await?);
+    }
+
+    // The server records the failures asynchronously; once the limit is reached this source is
+    // refused before TLS.
+    let mut banned = false;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if tls_connect(&connector, address).await.is_err() {
+            banned = true;
+            break;
+        }
+    }
+    assert!(banned, "hanging up after the handshake must count as a preauth failure");
+
+    child.kill().await?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
