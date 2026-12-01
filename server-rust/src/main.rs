@@ -564,20 +564,13 @@ fn is_peer_disconnect_chain(error: &anyhow::Error) -> bool {
 
 /// 对端在认证帧到达前主动断开：Windows 上常见 10053/10054，其它平台是 EOF 或复位。
 fn is_peer_disconnect(error: &io::Error) -> bool {
-    if matches!(
+    matches!(
         error.kind(),
         io::ErrorKind::UnexpectedEof
             | io::ErrorKind::ConnectionAborted
             | io::ErrorKind::ConnectionReset
             | io::ErrorKind::BrokenPipe
-    ) {
-        return true;
-    }
-    #[cfg(windows)]
-    if matches!(error.raw_os_error(), Some(10053 | 10054 | 10058)) {
-        return true;
-    }
-    false
+    ) || (cfg!(windows) && matches!(error.raw_os_error(), Some(10053 | 10054 | 10058)))
 }
 
 pub(crate) async fn accept_client(
