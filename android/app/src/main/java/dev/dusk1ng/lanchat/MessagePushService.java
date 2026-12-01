@@ -87,6 +87,16 @@ public final class MessagePushService extends FirebaseMessagingService {
         context.getSharedPreferences(PREFERENCES, MODE_PRIVATE).edit().remove(unreadKey(recipient, sender)).apply();
     }
 
+    static synchronized void clearUnread(Context context, String recipient) {
+        SharedPreferences preferences = context.getSharedPreferences(PREFERENCES, MODE_PRIVATE);
+        String prefix = "unread:" + recipient.toLowerCase(Locale.ROOT) + ":";
+        SharedPreferences.Editor editor = preferences.edit();
+        for (String key : preferences.getAll().keySet()) {
+            if (key.startsWith(prefix)) editor.remove(key);
+        }
+        editor.apply();
+    }
+
     static int unreadCount(Context context, String recipient, String sender) {
         return context.getSharedPreferences(PREFERENCES, MODE_PRIVATE)
                 .getStringSet(unreadKey(recipient, sender), Collections.emptySet()).size();

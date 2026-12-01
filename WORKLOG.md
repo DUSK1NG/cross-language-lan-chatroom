@@ -71,6 +71,22 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 - **下一步**：PR 审查通过后合并。
 - **阻塞/待拍板**：无。
 
+## 2026-12-01 08:05 · Android 安全修复（审查报告 A1、A3–A9）
+
+- **执行者**：Claude Opus 5.5（Kiro Crew worker），worktree `.worktrees/android-security`，分支 `fix/android-security`。
+- **做了什么**：
+  - A1：退出登录与「登录已失效」（仅已保存登录被拒时）删除当前账号的 `outbox:`/`draft:`/`unread:` 键和缓存目录下 `*.image`、`image-/upload-/download-*.part`、`shared-images/`（`MainActivity.clearLocalData`、`MessagePushService.clearUnread`）。切换账号不清。**行为变化**：有未发送消息时退出前弹确认「有 N 条未发送消息，退出后会删除」；自动的认证失效分支无确认。
+  - A3：新增 `android/app/src/main/res/xml/data_extraction_rules.xml`，云备份与设备迁移都排除 sharedpref 和 file；Manifest 加 `android:dataExtractionRules`。
+  - A4：设置页新增默认关闭的「隐私模式」，开启时主窗口与大图查看窗口加 `FLAG_SECURE`。
+  - A5：大图在 `imageLoads` 线程按屏幕长边降采样解码，失败或 OOM 时提示「无法打开这张图片」。
+  - A6：AstrBot 模型源 `api_base` 只接受 https。A7：复制消息带 `EXTRA_IS_SENSITIVE`。
+  - A8：`MainActivity.errorText` 把四类网络异常映射成中文短句；只有应用/服务器自己的中文 `IOException` 文本原样显示，其余为通用文案。
+  - A9：`ChatConnection.parse` 把 `StackOverflowError` 转成 `IOException`。
+  - 审查修改：认证失效只在「本次登录用的就是已保存凭据」（`AccountSwitchPolicy.isSavedLogin`）时清数据，且提示写明已删除的未发送条数；否则显示「用户名或密码不正确」且不清数据。缓存清理逐个删除并统计失败数；`errorText(null)` 不再崩溃。
+- **验证**：本机无 JDK/Android SDK，未本机构建；以 PR 的 CI Android 作业为准。新增 Robolectric 测试 `LogoutDataTest`、`ChatConnectionTest`、`ErrorTextTest`。真机项（FLAG_SECURE、D2D 迁移、剪贴板预览、大图内存）未在真机验证。
+- **下一步**：PR 审查通过后合并；随下一个 Android 版本发布。
+- **阻塞/待拍板**：无。
+
 ## 2026-11-30 15:42 · 合并主 worktree 遗留的 UI 动画与文档清理
 
 - **执行者**：Sonnet 5.5（OpenCode）。
