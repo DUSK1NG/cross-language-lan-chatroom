@@ -62,6 +62,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 
 ## 日志
 
+## 2026-12-01 12:45 · Android：撤回按「发送者 + 消息编号」匹配（配合 S1）
+
+- **执行者**：Claude Sonnet 5.5（Kiro Crew worker），worktree `.worktrees/android-recall`，分支 `fix/android-recall-author`。
+- **做了什么**：只改 `MainActivity.java`。`message_recalled` 以前只按 `message_id` 撤回所有会话里的同编号消息；现在事件带 `user_code` 时只撤该发送者的那条（`MainActivity.recalls`，忽略大小写），不带 `user_code` 的旧服务端事件保持按编号匹配。自己的待发送消息（`confirmText`）只在事件无 `user_code` 或发送者是自己时确认；撤回时的引用条清除同样按发送者匹配。编辑与回显合并本来就以 `messageKey`（作者 + 编号）为键，未改；#50 的回显就地更新和入场动效未改。
+- **验证**：新增 `RecallMatchTest` 1 项（带发送者只匹配该发送者、大小写不敏感、编号不同不匹配、无发送者按编号匹配）。本机无 JDK/Android SDK，未本机构建，以 PR 的 CI 为准；未在真机验证，处理撤回事件的整段流程只有代码检查。
+- **下一步**：独立审查后合并。
+- **阻塞/待拍板**：无。
 ## 2026-12-01 11:17 · 消息编号不可被他人复用，撤回只匹配本人消息（审查 S1）
 
 - **执行者**：Claude Sonnet 5.5（Kiro Crew worker），worktree `.worktrees/s1-message-id`，分支 `fix/s1-message-id`。
