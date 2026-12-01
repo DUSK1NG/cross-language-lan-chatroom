@@ -514,7 +514,7 @@ impl Control<'_> {
             params![cmd.group_id, self.epoch, target])?;
         tx.execute(
             "INSERT INTO mls_group_members (group_id,user_code,active,joined_epoch,removed_epoch) VALUES (?,?,1,?,NULL)
-             ON CONFLICT(group_id,user_code) DO UPDATE SET active=1,joined_epoch=excluded.joined_epoch,removed_epoch=NULL",
+             ON CONFLICT(group_id,user_code) DO UPDATE SET active=1,removed_epoch=NULL",
             params![cmd.group_id, target, self.epoch],
         )?;
         tx.commit()?;
@@ -946,6 +946,80 @@ mod scope_tests {
         };
         rejected(f.hub.mls(f.alice, &legacy_welcome), WELCOME_GROUP_MISSING);
         assert_eq!(count(&f.hub, "mls_groups"), 0);
+    }
+
+    #[test]
+    fn creator_keeps_the_quota_after_being_removed_and_added_again() {
+        let mut f = fixture();
+        let (alice, bob) = (f.alice, f.bob);
+        let proposal = |action: &str, target: &str, epoch: u64| Message {
+            action: action.into(),
+            target_user_code: target.into(),
+            proposal: "AAAA".into(),
+            epoch,
+            proposal_id: format!("p{epoch}"),
+            ..frame("mls.group.proposal", "alpha", GROUP)
+        };
+        let commit = |epoch: u64| Message {
+            commit: "BBBB".into(),
+            epoch,
+            proposal_id: format!("p{epoch}"),
+            ..frame("mls.group.commit", "alpha", GROUP)
+        };
+        let welcome = |target: &str, epoch: u64| Message {
+            target_user_code: target.into(),
+            welcome: "CCCC".into(),
+            welcome_digest: hash("CCCC"),
+            epoch,
+            proposal_id: format!("p{epoch}"),
+            ..frame("mls.group.welcome", "alpha", GROUP)
+        };
+        let accept = |target: &str, epoch: u64| Message {
+            target_user_code: target.into(),
+            welcome_digest: hash("CCCC"),
+            epoch,
+            proposal_id: format!("p{epoch}"),
+            ..frame("mls.group.welcome.accept", "alpha", GROUP)
+        };
+        // Alice opens the group and adds Bob; Bob removes Alice and adds her again.
+        f.hub.mls(alice, &proposal("add", "bob", 1)).unwrap();
+        f.hub.mls(alice, &commit(1)).unwrap();
+        f.hub.mls(alice, &welcome("bob", 1)).unwrap();
+        f.hub.mls(bob, &accept("bob", 1)).unwrap();
+        f.hub.mls(bob, &proposal("remove", "alice", 2)).unwrap();
+        f.hub.mls(bob, &commit(2)).unwrap();
+        f.hub.mls(bob, &proposal("add", "alice", 3)).unwrap();
+        f.hub.mls(bob, &commit(3)).unwrap();
+        f.hub.mls(bob, &welcome("alice", 3)).unwrap();
+        f.hub.mls(alice, &accept("alice", 3)).unwrap();
+        let creators: i64 = f
+            .hub
+            .store
+            .0
+            .query_row(
+                "SELECT COUNT(*) FROM mls_group_members WHERE group_id=? AND joined_epoch=0",
+                [GROUP],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(creators, 1);
+
+        // Bob's frames in the group are still counted against Alice's 4 MiB.
+        let mut stored = 0;
+        let error = loop {
+            let payload = format!("{stored:04}{}", "A".repeat(60_000));
+            let message = Message {
+                proposal: payload,
+                proposal_id: format!("big-{stored}"),
+                ..proposal("remove", "alice", 4)
+            };
+            match f.hub.mls(bob, &message) {
+                Ok(()) => stored += 1,
+                Err(error) => break error,
+            }
+        };
+        assert!(format!("{error:#}").contains(STORAGE_FULL.0), "{error:#}");
+        assert!((60..=70).contains(&stored), "stored {stored} proposals");
     }
 
     #[test]

@@ -71,7 +71,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
   - 存储上限（超限返回明确错误，不静默丢）：每个建组者 4 MiB、每个房间 16 MiB（proposal、commit、welcome 的载荷字节之和），每个建组者最多 512 个组。取值依据写在代码注释里；每个附件上传新建一个 MLS 组，所以建组前会清理 24 小时内无新帧且没有待接受 welcome 的旧组。
 - 拒绝旧式帧：proposal 必须带 `action`（`add` 或 `remove`），否则报 `MLS group proposal requires an action`；welcome 只允许发给已存在的组，否则报 `MLS group welcome requires an existing group`。只有 `action=add` 的 proposal 才能开新组，纯 remove 不再创建空组。
   - 判断依据（独立审查 M1）：旧式帧没有建组者，不受每建组者上限约束，单用户可占满房间 16 MiB。查了 tag v1.0.0 到 v1.4.1 和 git 历史：v1.0.0、v1.0.1、v1.1.0、v1.2.0 的客户端没有任何 `mls.group.*` 发送代码；v1.2.1 和 v1.3.0-rc.1 的 C++ 客户端（`client-cpp/gui/src/gui_connection_worker.cpp`）发 proposal 时都设 `action` 为 add 或 remove，welcome 总是跟在 proposal 和 commit 之后；v1.4.0、v1.4.1 的 Rust 客户端（`crates/client-core/src/transfers.rs`）同样带 `action: "add"`。没有发布过的客户端发旧式帧，所以直接拒绝，不加 `creator` 列。
-- **验证**：`cargo test --locked -j 1 -p lan-chat-server --features test-hooks scope_tests`（6 个新测试：跨房间被拒、同房间流程正常、建组者上限、过期清理、旧式帧被拒、房间 16 MiB 上限对没有存量的另一用户生效）。全量测试、clippy 以 CI 为准，见 PR 描述。
+- 建组者认定（独立复查 N1）：`accept()` 在成员行冲突时不再覆盖 `joined_epoch`（只写 `active=1,removed_epoch=NULL`）。`joined_epoch` 在代码里只用来认定建组者（建组时写 0，`reserve()` 和每建组者组数统计读取），此前建组者被移除再加回后组里没有 `joined_epoch=0` 的行，两个互相配合的账号可以绕过 4 MiB 上限写满房间 16 MiB。
+- **验证**：`cargo test --locked -j 1 -p lan-chat-server --features test-hooks scope_tests`（7 个新测试：跨房间被拒、同房间流程正常、建组者上限、过期清理、旧式帧被拒、房间 16 MiB 上限对没有存量的另一用户生效、建组者被移除再加回后配额仍记在建组者头上）。全量测试、clippy 以 CI 为准，见 PR 描述。
 - **下一步**：PR 6 项必需检查通过后等独立审查。每房间 16 MiB、每建组者 4 MiB 的数值是估算（没有实测附件上传的真实帧大小），部署后如果正常使用触顶再调。
 - **阻塞与需要人拍板的事**：无。
 ## 2026-12-01 12:45 · Android：撤回按「发送者 + 消息编号」匹配（配合 S1）
