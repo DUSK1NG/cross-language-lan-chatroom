@@ -62,6 +62,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 
 ## 日志
 
+## 2026-12-01 08:30 · 在线登录/注册来源表写满后降级到前缀桶（审查 S6）
+
+- **执行者**：kirocrew-worker（Claude Opus 5.5），worktree `.worktrees/online-auth`，分支 `fix/online-auth-source-table`。
+- **做了什么**：`server-rust/src/online/auth.rs` 的 `SourceWindowTable` 加一张溢出表。主表（登录 4096 / 注册 2048）写满且无可回收条目时，新来源改按 IPv6 /48、IPv4 /24 计数，与同前缀的新来源共享原有每来源额度；该前缀桶窗口内，同前缀新来源一直用它，主表腾出空位也不另发新额度。溢出表（同容量）也写满且无可回收条目时才拒绝。成功登录的退还同样作用于溢出桶。已在主表中的来源、同一 /64 的额度不变。
+- **验证**：`cargo test -p lan-chat-server --locked --bins online::auth` 8/8（新增 3 项：登录表 4096 个 /64 填满后新 IPv4 通过、同 /48 超额被拒；注册表 2048 同样；溢出桶不因主表过期而重置、两表都满时拒绝）；`--test online_hardening` 2/2；`cargo clippy -p lan-chat-server --all-targets --features lan-chat-server/test-hooks -D warnings` 通过；`cargo fmt --check` 通过。
+- **下一步**：PR 审查后合并。线上多 /48 真实网络测试未做。
+- **阻塞/待拍板**：无。
+
 ## 2026-12-01 08:17 · LAN 审批前设备校验限流、未绑定会话私聊历史、附件磁盘上限（审查 S2/S3/S5）
 
 - **执行者**：Claude（Kiro Crew worker），分支 `fix/lan-host-auth-limits`。
