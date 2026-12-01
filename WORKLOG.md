@@ -62,6 +62,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 
 ## 日志
 
+## 2026-12-01 15:28 · 发布准备：版本号 1.4.1 → 1.4.2
+
+- **执行者**：Claude Sonnet 5.5（Kiro Crew worker），worktree `.worktrees/release-v142`，分支 `chore/release-v1.4.2`（基于 `origin/master` `c6392ed`）。
+- **做了什么**：只做发布所需的版本号与说明。`Cargo.toml` 工作区版本 1.4.2；`node scripts/check-version.mjs --sync` 同步 `Cargo.lock`（桌面与服务端）、`tauri.conf.json`、`frontend/package.json`、`installer/LANChat.iss`、`scripts/package-installer.ps1`；`Cargo.lock` 里的 `lan-chat-backup` 不在同步脚本范围内（`tools/backup` 用 `version.workspace`），用 `cargo metadata --offline` 更新，否则发布流水线 `linux-server` 作业的 `cargo build --locked` 会报锁文件需要更新。新增 `docs/release-notes/v1.4.2.md`（`make-updater-manifest` 与 `create-release` 必需），`frontend/src/changelog/releaseNotes.ts` 的当前版本说明改为 1.4.2。Android 版本由 `Cargo.toml` 推出：versionName 0.4.2、versionCode 18，`android/app/build.gradle` 未改。
+- **未改**：`tools/release-signing/Cargo.toml` 与 `package.json` 的 1.4.1 是该工具自己的版本，不参与版本一致性检查，保持不变。
+- **验证**：`node scripts/check-version.mjs` 输出「发布版本一致：1.4.2」；`cargo metadata --offline --locked` 通过；`node --test scripts/check-version.test.mjs scripts/tests/release-assets.test.mjs scripts/tests/create-release.test.mjs scripts/tests/release-workflow.test.mjs` 50 项通过。前端 vitest 与 Android 构建未在本机运行，以 PR 的 CI 为准。
+- **下一步**：PR 6 项必需检查通过、独立审查后合并；之后在合并提交上打 `v1.4.2` 标签。发布流水线只创建草稿，公开需要另行执行 `gh release edit v1.4.2 --draft=false --latest`。
+- **阻塞与需要人拍板的事**：#49、#52 改过的发布流程还没有在真实标签上跑过（v1.4.1 用的是改动前的流程）；标签推送后不可删改。
+- **已知风险（PR #58 审查）**：R1 `scripts/make-updater-manifest.mjs` 的 `min_supported` 默认等于本次版本，而客户端要求当前版本不低于它，按默认值生成的声明会拒绝所有旧客户端的自动更新（1.4.1 客户端不读声明，不受影响）；发 1.4.3 之前必须修。R2 Android 的改动（#44、#50、#53、#56）没有经过真机验证就发布，只有 Robolectric 与 debug 构建。
+
 ## 2026-12-01 13:00 · 修服务端审查 S4：MLS 控制帧绑定房间、存储设上限
 
 - **执行者**：Claude Sonnet 5.5（Kiro Crew worker），worktree `.worktrees/mls-room-scope`，分支 `fix/s4-mls-room-scope`。
