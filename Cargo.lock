@@ -2779,8 +2779,13 @@ name = "lan-chat-desktop"
 version = "1.4.1"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
+ "chrono",
  "lan-chat-client-core",
+ "minisign-verify",
  "reqwest",
+ "ring",
+ "serde",
  "serde_json",
  "tauri",
  "tauri-build",

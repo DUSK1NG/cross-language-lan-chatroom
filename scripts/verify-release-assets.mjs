@@ -12,6 +12,7 @@ import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { checksumNames } from './write-checksums.mjs';
+import { readStatement, statementName } from './updater-statement.mjs';
 
 const EDITIONS = ['lan', 'online'];
 const DESKTOP = {
@@ -166,7 +167,35 @@ export function verifyReleaseAssets({ releaseDir, edition, verifier, publicKey, 
   if (platform.signature !== signature) {
     throw new Error('manifest 中的签名与安装器签名文件不一致');
   }
-  return { assets: [...required, ...hashed], sums: parseSums(actual) };
+
+  // The release statement is the document clients trust for `version`, `floor` and integrity.
+  // It must be present, signed by this edition's key, and agree with the manifest and the bytes
+  // on disk. Checking it here is what makes "manifest says 9.9.9, points at an old installer"
+  // fail the publish instead of reaching users.
+  const statementFile = statementName(edition, releaseTag);
+  if (!present.has(statementFile)) throw new Error(`缺少发布声明: ${statementFile}`);
+  const statementSignatureFile = `${statementFile}.sig`;
+  if (!present.has(statementSignatureFile)) throw new Error(`发布声明未签名: ${statementFile}`);
+  verifySignature({
+    verifier,
+    publicKey,
+    signature: join(releaseDir, statementSignatureFile),
+    file: join(releaseDir, statementFile),
+    version,
+    name: statementFile
+  });
+  const statement = readStatement(readFileSync(join(releaseDir, statementFile), 'utf8'), {
+    edition,
+    version,
+    size,
+    sha256: createHash('sha256').update(readFileSync(join(releaseDir, installer))).digest('hex'),
+    installerName: installer
+  });
+  if (!checksummed.includes(statementFile)) throw new Error(`发布声明未进清单: ${statementFile}`);
+  if (!checksummed.includes(statementSignatureFile)) {
+    throw new Error(`发布声明签名未进清单: ${statementSignatureFile}`);
+  }
+  return { assets: [...required, ...hashed, statementFile], sums: parseSums(actual), statement };
 }
 
 export function main(argv = process.argv.slice(2), env = process.env) {
