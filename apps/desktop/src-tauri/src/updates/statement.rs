@@ -42,7 +42,7 @@ fn key_payload(key: &str) -> Result<Vec<u8>> {
     let mut text = key.trim().to_owned();
     for _ in 0..3 {
         if text.contains('\n') {
-            text = text.lines().filter(|line| !line.trim().is_empty()).next_back().context("公钥为空")?.trim().into();
+            text = text.lines().rfind(|line| !line.trim().is_empty()).context("公钥为空")?.trim().into();
         }
         let bytes = STANDARD.decode(&text)?;
         if bytes.len() == 42 { return Ok(bytes); }
