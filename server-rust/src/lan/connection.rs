@@ -3,7 +3,7 @@ use super::{
 };
 use crate::{
     Budget,
-    admission::AdmissionPermit,
+    admission::{AdmissionPermit, normalize_source},
     pong, read_timeout, reason, send,
     store::{Identity, Rejected},
     wants_heartbeat,
@@ -13,17 +13,141 @@ use lan_chat_protocol::{
     HEARTBEAT, LAN_DIRECTORY_PAGE, LAN_HISTORY_PAGES, LAN_ROOM_ROLES, MAX_COMMAND_ID_BYTES,
     MAX_FRAME_BYTES, Message, ROOM_PASSWORD, read_lan_command, read_message,
 };
-use std::{collections::HashSet, future::pending, io, net::SocketAddr, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    future::pending,
+    io,
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 use subtle::ConstantTimeEq;
 use tokio::{
     io::AsyncReadExt,
     net::TcpStream,
-    sync::{mpsc, oneshot},
+    sync::{Semaphore, mpsc, oneshot},
     task::spawn_blocking,
     time::timeout,
 };
 use tokio_rustls::TlsAcceptor;
 use uuid::Uuid;
+
+const DEVICE_AUTH_QUEUE_WAIT: Duration = Duration::from_secs(3);
+const DEVICE_AUTH_FAIL_WINDOW: Duration = Duration::from_secs(60);
+const DEVICE_AUTH_MAX_SOURCES: usize = 4096;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DeviceAuthLimits {
+    pub(super) concurrency: usize,
+    pub(super) fail_limit: u32,
+    pub(super) ban: Duration,
+    pub(super) ipv6_prefix: u8,
+}
+
+impl Default for DeviceAuthLimits {
+    fn default() -> Self {
+        Self {
+            concurrency: 4,
+            fail_limit: 8,
+            ban: Duration::from_secs(120),
+            ipv6_prefix: 64,
+        }
+    }
+}
+
+struct DeviceAuthFailure {
+    count: u32,
+    window_start: Instant,
+    banned_until: Option<Instant>,
+}
+
+/// Pre-approval device-secret check. bcrypt runs on the blocking pool behind a small global
+/// semaphore, and a source that keeps failing is refused for a while (same scheme as the
+/// online `AuthControl`).
+pub(super) struct DeviceAuth {
+    limits: DeviceAuthLimits,
+    slots: Semaphore,
+    failures: Mutex<HashMap<IpAddr, DeviceAuthFailure>>,
+}
+
+impl DeviceAuth {
+    pub(super) fn new(limits: DeviceAuthLimits) -> Self {
+        Self {
+            limits,
+            slots: Semaphore::new(limits.concurrency),
+            failures: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn failure_map(&self) -> std::sync::MutexGuard<'_, HashMap<IpAddr, DeviceAuthFailure>> {
+        self.failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(super) fn banned(&self, ip: IpAddr) -> bool {
+        let source = normalize_source(ip, self.limits.ipv6_prefix);
+        let now = Instant::now();
+        self.failure_map()
+            .get(&source)
+            .and_then(|failure| failure.banned_until)
+            .is_some_and(|until| now < until)
+    }
+
+    fn record_failure(&self, ip: IpAddr) {
+        let source = normalize_source(ip, self.limits.ipv6_prefix);
+        let now = Instant::now();
+        let mut map = self.failure_map();
+        if map.len() >= DEVICE_AUTH_MAX_SOURCES {
+            map.retain(|_, failure| {
+                failure.banned_until.is_some_and(|until| now < until)
+                    || now.duration_since(failure.window_start) < DEVICE_AUTH_FAIL_WINDOW
+            });
+            if map.len() >= DEVICE_AUTH_MAX_SOURCES {
+                return;
+            }
+        }
+        let failure = map.entry(source).or_insert(DeviceAuthFailure {
+            count: 0,
+            window_start: now,
+            banned_until: None,
+        });
+        let expired = failure.banned_until.is_some_and(|until| now >= until)
+            || (failure.banned_until.is_none()
+                && now.duration_since(failure.window_start) >= DEVICE_AUTH_FAIL_WINDOW);
+        if expired {
+            failure.count = 0;
+            failure.window_start = now;
+            failure.banned_until = None;
+        }
+        failure.count = failure.count.saturating_add(1);
+        if failure.count >= self.limits.fail_limit {
+            failure.banned_until = Some(now + self.limits.ban);
+        }
+    }
+
+    async fn verify(&self, ip: IpAddr, device_hash: String, device_secret: String) -> Result<()> {
+        // Unbound accounts have nothing to check, so they take no bcrypt slot.
+        if device_hash.is_empty() {
+            return Ok(());
+        }
+        let refused = Rejected("Too many failed device checks; try again later");
+        ensure!(!self.banned(ip), refused);
+        let _slot = timeout(DEVICE_AUTH_QUEUE_WAIT, self.slots.acquire())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or(Rejected("Server is busy; please retry the connection"))?;
+        // Attempts queued behind the slot skip bcrypt once their source is banned.
+        ensure!(!self.banned(ip), refused);
+        let result =
+            spawn_blocking(move || verify_device_binding(&device_hash, &device_secret)).await?;
+        if result.is_err() {
+            self.record_failure(ip);
+        }
+        result
+    }
+}
 
 async fn bind_approved_device(
     server: &Arc<Server>,
@@ -177,8 +301,12 @@ pub(super) async fn serve(
             }
         };
 
-    // 设备绑定校验要算一次 bcrypt，放在 hub 锁外执行。
-    if let Err(error) = verify_device_binding(&device_hash, &device_secret) {
+    // 设备绑定校验要算一次 bcrypt：在 hub 锁外、阻塞线程池上执行，受全局名额与来源封禁限制。
+    if let Err(error) = server
+        .device_auth
+        .verify(address.ip(), device_hash, device_secret.clone())
+        .await
+    {
         return send(
             &mut stream,
             &Message {
@@ -274,6 +402,12 @@ pub(super) async fn serve(
         } else {
             Vec::new()
         };
+        // 未绑定会话只能读到登录之后的私聊历史，否则扣留的离线私信会经由历史记录泄露。
+        let login_floor: i64 = hub.store.0.query_row(
+            "SELECT COALESCE(MAX(id), 0) FROM chat_messages",
+            [],
+            |row| row.get(0),
+        )?;
         let muted = hub.store.is_lan_muted(&identity.code)?;
         let capabilities_set = capabilities.iter().cloned().collect::<HashSet<_>>();
         let room_roles = capabilities
@@ -299,6 +433,8 @@ pub(super) async fn serve(
                 send: tx,
                 close,
                 muted,
+                device_bound,
+                login_floor,
                 attachment_session: Uuid::new_v4(),
                 room: LOBBY.into(),
                 capabilities: capabilities_set.clone(),

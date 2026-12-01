@@ -65,10 +65,19 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 ## 2026-12-01 09:40 · 发布流水线加固（审查 C1、C2、L4、L5、L7，安卓 A10）
 
 - **执行者**：Sonnet 5.5（Kiro Crew worker），worktree `.worktrees/release-hardening`，分支 `ci/release-workflow-hardening`。
-- **做了什么**：`.github/workflows/release.yml`：（C1）`draft` 只剩下载产物和 `create-release.mjs`，是唯一持 `contents: write` 与 `GH_TOKEN` 的作业；编译验签工具和验签移到新的只读作业 `verify`，`draft` 等它通过。（C2）原 `desktop` 作业拆成：`desktop` 只构建、无 Environment 无 secret，产物以 `desktop-build-<edition>` 交接；新 `sign-desktop`（沿用原按版别 Environment）只装签名器、签名、生成清单和发布声明，私钥文件删除放进 `finally`，失败也会删。（L4）并发组改为 `release-${{ inputs.tag || github.ref_name }}`。（L5）两个 `sign-sums-*` 的 checkout 加 `ref: refs/tags/<tag>`。（L7）三处 `rust-cache` 全部去掉。另：所有 checkout 加 `persist-credentials: false`；`checksums`、`verify`、`draft` 按名字白名单下载 artifact，未签名的 `desktop-build-*` 不会混进发布目录。`ci.yml` 的 OSV 扫描加 `--lockfile=android/app/gradle.lockfile`（A10）；扫描立刻报 7 条，全部来自 `androidLintTool`（AGP 自带 lint，不进 APK）或只在编译类路径出现的旧版本，新增 `android/app/osv-scanner.toml` 按公告号豁免，截止 2027-02-28（OSV 只读锁文件同目录的配置，根目录那份对它不生效）。`scripts/tests/release-workflow.test.mjs`：改写受拆分影响的断言，新增 3 项。
-- **验证**：`node --test scripts/tests/release-workflow.test.mjs` 23/23（新测试在旧 `release.yml` 上 3 项均失败）；`actionlint 1.7.12` 对 `release.yml`、`ci.yml` 无告警；本机 `osv-scanner 2.7.1 scan source` 按 CI 的五个锁文件扫描，加豁免前 7 条，加后 No issues。**未验证**：`sign-desktop` 与 `verify`/`draft` 的新交接只在打 tag 时运行，没做 rc 演练；`pattern` 的花括号写法只在本机用 minimatch 9 测过匹配结果。
+- **做了什么**：`.github/workflows/release.yml`：（C1）`draft` 只剩下载产物和 `create-release.mjs`，是唯一持 `contents: write` 与 `GH_TOKEN` 的作业；编译验签工具和验签移到新的只读作业 `verify`，`draft` 等它通过。（C2）原 `desktop` 作业拆成：`desktop` 只构建、无 Environment 无 secret，产物以 `desktop-build-<edition>` 交接；新 `sign-desktop`（沿用原按版别 Environment）只装签名器、签名、生成清单和发布声明，私钥文件删除放进 `finally`，失败也会删。（L4）并发组改为 `release-${{ inputs.tag || github.ref_name }}`。（L5）两个 `sign-sums-*` 的 checkout 加 `ref: refs/tags/<tag>`。（L7）三处 `rust-cache` 全部去掉。另：所有 checkout 加 `persist-credentials: false`；`checksums`、`verify`、`draft` 按名字白名单下载 artifact，未签名的 `desktop-build-*` 不会混进发布目录。`ci.yml` 的 OSV 扫描加 `--lockfile=android/app/gradle.lockfile`（A10）；扫描立刻报 7 条，全部来自 `androidLintTool`（AGP 自带 lint，不进 APK）或只在编译类路径出现的旧版本，新增 `android/app/osv-scanner.toml` 按公告号豁免，截止 2027-02-28（OSV 只读锁文件同目录的配置，根目录那份对它不生效）。`scripts/tests/release-workflow.test.mjs`：改写受拆分影响的断言，新增 3 项。审查后补：`scripts/verify-release-assets.mjs` 新增 `assertNoUnexpectedAssets`，发布目录里出现名单（`checksumNames` + `SHA256SUMS` 及两个版别签名 + 两个 zip 签名）之外的文件即失败，防止被投毒的构建作业夹带文件进草稿（`create-release.mjs` 会上传整个目录）；`scripts/tests/release-assets.test.mjs` 的夹具把密钥文件挪出发布目录、`SHA256SUMS.sig` 改为移动（与签名作业的 `mv` 一致），并新增 1 项测试。已与 master 合并（#48、#50 的日志条目都保留）。
+- **验证**：`node --test scripts/tests/release-workflow.test.mjs` 23/23（新测试在旧 `release.yml` 上 3 项均失败）；`actionlint 1.7.12` 对 `release.yml`、`ci.yml` 无告警；本机 `osv-scanner 2.7.1 scan source` 按 CI 的五个锁文件扫描，加豁免前 7 条，加后 No issues。`release-assets.test.mjs` 26/26（本机用主检出已编译的 verifier；另用一个临时的端到端用例确认接线，已删除）。**未验证**：`sign-desktop` 与 `verify`/`draft` 的新交接只在打 tag 时运行，没做 rc 演练；`pattern` 的花括号写法只在本机用 minimatch 9 测过匹配结果。
 - **下一步**：独立审查后合并；合并后建议发 `v1.4.2-rc.1` 走一遍四个环境并删除草稿和 tag，再正式发版。AGP 升级后删掉 `android/app/osv-scanner.toml` 里 lint 工具那几条。
 - **阻塞/待拍板**：无。未做：安卓作业里 gradle 编译与签名仍在同一作业（`release-android`），与 C2 同类，审查报告没有列，需要另议；C3 之外的 L6、L8-L10 不在本 PR。
+
+## 2026-12-01 08:58 · Android：自己发出的气泡入场动效被回显重绘打断
+
+- **执行者**：Claude Sonnet 5.5（Kiro Crew worker），worktree `.worktrees/android-bubble`，分支 `fix/android-self-bubble-motion`。
+- **做了什么**：只改 `MainActivity.java`。服务器回显本人消息时时间戳（群里还有作者名）与本地副本不同，`addMessage` 判断"只有送达状态变了"失败，走 `renderMessages(false)` 整表重绘，删掉正在播放的 `MessageArrival`。现在 `updatesInPlace` 对本人消息忽略时间、送达状态、作者名的差异，只更新可见的时间/状态文本；文字、图片、撤回、编辑版本变化仍整表重绘。`appendsAtEnd`：本人刚发出的实时消息直接追加到末尾，不再因手机时钟比服务器慢而落入整表重绘。系统"移除动画"（`ValueAnimator.areAnimatorsEnabled()` 为 false）时不创建 `MessageArrival`。`ChatMessage` 由 private 改为包内可见以便测试。
+- **验证**：新增 `MessageEchoTest` 2 项（回显就地更新、编辑与他人消息不就地；时钟落后时本人消息仍追加）。本机无 JDK/Android SDK，未本机构建，以 PR 的 CI 为准。动效本身、四种气泡模式、系统关闭动画均未在真机验证。
+- **已知限制**：就地更新后，本人气泡的位置按发送顺序而非服务器时间，下一次整表重绘（切会话、收到历史等）才按服务器时间归位。
+- **下一步**：独立审查后合并。
+- **阻塞/待拍板**：无。
 
 ## 2026-12-01 08:50 · 发布声明（签名的 release-<edition>[-rc].json）入库
 
@@ -77,6 +86,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 - **验证**：`node --test scripts/tests/release-assets.test.mjs` 25/25、`release-workflow.test.mjs` 20/20；Rust 单测与 clippy 靠 CI（本机内存紧，desktop 无法本地构建）。未做 rc 演练：签名与草稿只在打 tag 时运行。
 - **下一步**：发版间隔超过 180 天前，需再发一版或补发声明，否则所有客户端的更新检查会因声明过期失败；签名步骤拆出 desktop 作业留给发布流水线 PR；MLS 身份校验另开 PR。
 - **阻塞/待拍板**：无。
+
 ## 2026-12-01 08:30 · 在线登录/注册来源表写满后降级到前缀桶（审查 S6）
 
 - **执行者**：kirocrew-worker（Claude Opus 5.5），worktree `.worktrees/online-auth`，分支 `fix/online-auth-source-table`。
@@ -84,6 +94,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 - **验证**：`cargo test -p lan-chat-server --locked --bins online::auth` 8/8（新增 3 项：登录表 4096 个 /64 填满后新 IPv4 通过、同 /48 超额被拒；注册表 2048 同样；溢出桶不因主表过期而重置、两表都满时拒绝）；`--test online_hardening` 2/2；`cargo clippy -p lan-chat-server --all-targets --features lan-chat-server/test-hooks -D warnings` 通过；`cargo fmt --check` 通过。
 - **下一步**：PR 审查后合并。线上多 /48 真实网络测试未做。
 - **阻塞/待拍板**：无。
+
+## 2026-12-01 08:17 · LAN 审批前设备校验限流、未绑定会话私聊历史、附件磁盘上限（审查 S2/S3/S5）
+
+- **执行者**：Claude（Kiro Crew worker），分支 `fix/lan-host-auth-limits`。
+- **做了什么**：
+  1. S2：`server-rust/src/lan/connection.rs` 新增 `DeviceAuth`，审批前的设备密钥 bcrypt 改到 `spawn_blocking`，前面加全局信号量（`--lan-auth-concurrency`，默认 4，排队 3 s）；同一来源 60 s 内失败 `--lan-auth-fail-limit`（默认 8）次后封禁 `--lan-auth-ban-secs`（默认 120 s），封禁期内新连接在 TLS 前直接断开（`lan/mod.rs` 接入循环）。审批前校验保留。
+  2. S3：`Peer` 记录 `device_bound` 与登录时的 `chat_messages` 最大 id；未绑定会话的私聊 `history_request` 只返回登录之后的消息（`lan/history.rs`）。频道历史不变。删除只剩转发作用的 `Store::lan_history`（`server-rust/src/store.rs`，测试改调 `history(..., 0)`）。
+  3. S5：`lan/attachments.rs` 的 `attachment.init` 增加全局附件字节上限（`--lan-max-attachment-bytes`，默认 256 GiB）、每用户上限（`--lan-max-attachment-bytes-per-user`，默认 64 GiB，均含已提交与预留）和剩余磁盘检查（`--lan-min-disk-free-bytes`，默认 1 GiB，0 关闭）。`lan/store.rs` 增加 LAN `user_version=3` 迁移：`attachments.author_code` 列与索引，未完成上传从上传记录回填作者。`docs/architecture.md` 补一句 v3 说明。
+- **验证**：`cargo test -p lan-chat-server --locked --features test-hooks --bin lan-chat-server --test lan_p0 --test lan_desktop --test heartbeat` 全部通过（单测 90、lan_p0 8、lan_desktop 1、heartbeat 1）；`cargo clippy --locked -p lan-chat-server --all-targets --features test-hooks -- -D warnings` 通过；`cargo fmt --check` 通过。新增 4 个测试：来源封禁与 ping 不阻塞、未绑定会话私聊历史、附件全局/每用户/磁盘上限、v3 迁移幂等。
+- **下一步**：PR 审查。
+- **阻塞/待拍板**：S3 是行为变化：未绑定设备的旧客户端看不到登录前的私聊历史（离线私信本来就不投递给它们）。
 
 ## 2026-12-01 08:15 · 桌面端 IPC 安全修复（审查报告 D1、L1、L2、L3）
 
