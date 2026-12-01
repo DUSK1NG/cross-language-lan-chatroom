@@ -132,6 +132,7 @@ import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Pattern;
 
 import javax.net.ssl.SSLHandshakeException;
@@ -866,6 +867,7 @@ public final class MainActivity extends Activity {
                         changed |= !contact.equals(prior);
                     }
                 }
+                rememberPeerNames();
                 if (changed && active == null && !settings) renderContacts(false);
             }
             case "dm_lookup" -> {
@@ -881,6 +883,7 @@ public final class MainActivity extends Activity {
                 ChatMessage row = message(packet);
                 if (self) confirmText(row.id());
                 contacts.putIfAbsent(key(peer), new Contact(peer, self ? peer : packet.getString("username")));
+                rememberPeerNames();
                 boolean live = packet.getString("type").equals("private_chat");
                 boolean fresh = addMessage(peer, row, live);
                 if (fresh && !self && !isActive(peer)
@@ -1314,6 +1317,7 @@ public final class MainActivity extends Activity {
             }
             groupDirectory.clear();
             groupDirectory.putAll(refreshed);
+            rememberPeerNames();
             for (String group : changedMemberships) {
                 if (groupDirectory.containsKey(group)) clearGroupHistory(group);
                 else forgetGroup(group);
@@ -2753,6 +2757,8 @@ public final class MainActivity extends Activity {
             extras.putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true);
             clip.getDescription().setExtras(extras);
             getSystemService(ClipboardManager.class).setPrimaryClip(clip);
+            // Android 13+ shows its own clipboard confirmation.
+            if (Build.VERSION.SDK_INT < 33) toast("已复制");
             popup.dismiss();
         }), new LinearLayout.LayoutParams(-1, -2));
         if (self && !pendingTexts.containsKey(row.id())) {
@@ -3069,7 +3075,7 @@ public final class MainActivity extends Activity {
      * Transfers run in the background behind a small chip above the composer instead of a modal
      * dialog, so the conversation stays usable while a file is uploading or downloading.
      */
-    private void beginFileTransfer(String title) {
+    private void beginFileTransfer(String title, AtomicBoolean cancel) {
         hideTransferChip();
         transferringFile = true;
         transferTitle = title;
@@ -3079,8 +3085,21 @@ public final class MainActivity extends Activity {
         chip.setPadding(dp(14), dp(10), dp(14), dp(10));
         chip.setBackground(card(PAPER, 14));
         chip.setElevation(dp(6));
+        LinearLayout heading = new LinearLayout(this);
+        heading.setGravity(Gravity.CENTER_VERTICAL);
         transferChipText = label(title + " · 0%", 13, INK);
-        chip.addView(transferChipText, new LinearLayout.LayoutParams(-1, -2));
+        heading.addView(transferChipText, new LinearLayout.LayoutParams(0, -2, 1));
+        if (cancel != null) {
+            // The transfer thread notices the flag between chunks, drops its temporary file and ends the chip.
+            Button stop = button("取消", false, () -> {});
+            stop.setOnClickListener(view -> {
+                cancel.set(true);
+                stop.setEnabled(false);
+                stop.setText("正在取消…");
+            });
+            heading.addView(stop, new LinearLayout.LayoutParams(-2, -2));
+        }
+        chip.addView(heading, new LinearLayout.LayoutParams(-1, -2));
         transferBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         transferBar.setMax(100);
         transferBar.setProgressTintList(ColorStateList.valueOf(ACCENT));
@@ -3127,7 +3146,8 @@ public final class MainActivity extends Activity {
         }
         String peer = pendingFilePeer;
         ChatConnection session = connection;
-        beginFileTransfer("正在发送文件");
+        AtomicBoolean cancel = new AtomicBoolean();
+        beginFileTransfer("正在发送文件", cancel);
         fileTransfers.execute(() -> {
             File staging = null;
             String detail = null;
@@ -3145,15 +3165,18 @@ public final class MainActivity extends Activity {
                     byte[] buffer = new byte[32 * 1024];
                     long total = 0;
                     for (int length; (length = input.read(buffer)) != -1; ) {
+                        if (cancel.get()) throw new ChatConnection.Cancelled(false);
                         total += length;
                         if (total > ChatConnection.MAX_FILE_BYTES) throw new IOException("文件超过 32 MiB");
                         output.write(buffer, 0, length);
                     }
                 }
                 long size = staging.length();
-                session.uploadAttachment(staging, name, peer, group, count -> updateTransfer(count, size));
+                session.uploadAttachment(staging, name, peer, group, count -> updateTransfer(count, size), cancel::get);
+            } catch (ChatConnection.Cancelled stopped) {
+                detail = stopped.serverUploadPending ? "已取消发送，服务器上未完成的上传会在 24 小时内自动清除" : "已取消发送";
             } catch (IOException | JSONException | SecurityException error) {
-                detail = errorText(error);
+                detail = "文件发送失败 · " + errorText(error);
             } finally {
                 if (staging != null) staging.delete();
             }
@@ -3161,7 +3184,7 @@ public final class MainActivity extends Activity {
             main.post(() -> {
                 if (isDestroyed()) return;
                 endFileTransfer();
-                if (result != null) toast("文件发送失败 · " + result);
+                if (result != null) toast(result);
             });
         });
     }
@@ -3173,12 +3196,13 @@ public final class MainActivity extends Activity {
             return;
         }
         Group membership = groupDirectory.get(key(conversation.code()));
-        beginFileTransfer("正在下载文件");
+        AtomicBoolean cancel = new AtomicBoolean();
+        beginFileTransfer("正在下载文件", cancel);
         fileTransfers.execute(() -> {
             File staging = null;
             try {
                 staging = File.createTempFile("download-", ".part", getCacheDir());
-                session.downloadAttachment(file, staging, count -> updateTransfer(count, file.size()));
+                session.downloadAttachment(file, staging, count -> updateTransfer(count, file.size()), cancel::get);
                 SavedDocument document = new SavedDocument(staging, file.name(), "application/octet-stream", true);
                 main.post(() -> {
                     endFileTransfer();
@@ -3200,7 +3224,7 @@ public final class MainActivity extends Activity {
                 main.post(() -> {
                     if (isDestroyed()) return;
                     endFileTransfer();
-                    toast("文件下载失败 · " + errorText(error));
+                    toast(error instanceof ChatConnection.Cancelled ? "已取消下载" : "文件下载失败 · " + errorText(error));
                 });
             }
         });
@@ -3238,7 +3262,8 @@ public final class MainActivity extends Activity {
             toast("请等待当前文件传输完成");
             return;
         }
-        beginFileTransfer("正在发送图片");
+        // No cancel button here: image chunks are not acknowledged, so there is no clean point to stop at.
+        beginFileTransfer("正在发送图片", null);
         writers.execute(() -> {
             try {
                 Bitmap picture = ImageDecoder.decodeBitmap(ImageDecoder.createSource(getContentResolver(), uri), (decoder, info, source) -> {
@@ -4139,6 +4164,14 @@ public final class MainActivity extends Activity {
         SessionCredentials.clear(this);
     }
 
+    /** Lets a notification name the conversation while the app is closed; removed again on sign-out. */
+    private void rememberPeerNames() {
+        Map<String, String> names = new LinkedHashMap<>();
+        for (Contact contact : contacts.values()) names.put(key(contact.code()), contact.name());
+        for (Group group : groupDirectory.values()) names.put(key(group.contact().code()), group.contact().name());
+        MessagePushService.rememberNames(this, ownCode, names);
+    }
+
     private int unsentCount(String userCode) {
         String prefix = "outbox:" + key(userCode) + ":";
         return (int) preferences().getAll().keySet().stream().filter(name -> name.startsWith(prefix)).count();
@@ -4170,7 +4203,8 @@ public final class MainActivity extends Activity {
         String account = ":" + key(userCode) + ":";
         SharedPreferences.Editor editor = preferences.edit();
         for (String name : preferences.getAll().keySet()) {
-            if (name.startsWith("outbox" + account) || name.startsWith("draft" + account)) editor.remove(name);
+            if (name.startsWith("outbox" + account) || name.startsWith("draft" + account)
+                    || name.startsWith(MessagePushService.NAME_TYPE + account)) editor.remove(name);
         }
         editor.apply();
         MessagePushService.clearUnread(context, userCode);

@@ -97,6 +97,34 @@ public final class MessagePushService extends FirebaseMessagingService {
         editor.apply();
     }
 
+    /** Same layout as the other per-account keys: "<type>:<user code>:<value>". */
+    static final String NAME_TYPE = "peer-name";
+
+    private static String nameKey(String recipient, String conversation) {
+        return NAME_TYPE + ":" + recipient.toLowerCase(Locale.ROOT) + ":" + conversation.toLowerCase(Locale.ROOT);
+    }
+
+    /**
+     * Keeps the contact and group names this device already knows, so a notification can name the
+     * conversation without the app being open. The push payload itself carries no names or text.
+     */
+    static synchronized void rememberNames(Context context, String recipient, Map<String, String> names) {
+        SharedPreferences preferences = context.getSharedPreferences(PREFERENCES, MODE_PRIVATE);
+        SharedPreferences.Editor editor = preferences.edit();
+        boolean changed = false;
+        for (Map.Entry<String, String> entry : names.entrySet()) {
+            String key = nameKey(recipient, entry.getKey());
+            if (entry.getValue().equals(preferences.getString(key, null))) continue;
+            editor.putString(key, entry.getValue());
+            changed = true;
+        }
+        if (changed) editor.apply();
+    }
+
+    static String knownName(Context context, String recipient, String conversation) {
+        return context.getSharedPreferences(PREFERENCES, MODE_PRIVATE).getString(nameKey(recipient, conversation), null);
+    }
+
     static int unreadCount(Context context, String recipient, String sender) {
         return context.getSharedPreferences(PREFERENCES, MODE_PRIVATE)
                 .getStringSet(unreadKey(recipient, sender), Collections.emptySet()).size();
@@ -119,11 +147,20 @@ public final class MessagePushService extends FirebaseMessagingService {
         String tag = NotificationRouteActivity.tag(recipient, conversation, group);
         PendingIntent action = PendingIntent.getActivity(context, tag.hashCode(), open,
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-        Notification notification = new Notification.Builder(context, channel)
-                .setSmallIcon(android.R.drawable.ic_dialog_email)
+        // On a secure lock screen only the generic text below is shown; the contact or group name
+        // appears once the device is unlocked. Neither carries message text.
+        Notification lockScreen = new Notification.Builder(context, channel)
+                .setSmallIcon(R.drawable.ic_notification)
                 .setContentTitle("LAN Chat")
+                .setContentText("收到新消息")
+                .build();
+        String name = knownName(context, recipient, conversation);
+        Notification notification = new Notification.Builder(context, channel)
+                .setSmallIcon(R.drawable.ic_notification)
+                .setContentTitle(name == null || name.isEmpty() ? "LAN Chat" : name)
                 .setContentText(group ? "收到新群消息" : "收到新消息")
-                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .setVisibility(Notification.VISIBILITY_PRIVATE)
+                .setPublicVersion(lockScreen)
                 .setCategory(Notification.CATEGORY_MESSAGE)
                 .setContentIntent(action)
                 .setAutoCancel(true)

@@ -25,6 +25,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongConsumer;
 
 import javax.net.ssl.SSLParameters;
@@ -114,6 +115,20 @@ final class ChatConnection implements Closeable {
 
     static final class AuthenticationException extends IOException {
         AuthenticationException(String message) { super(message); }
+    }
+
+    /**
+     * The user cancelled a transfer. {@code serverUploadPending} is true when an upload had been
+     * started on the server and the server could not be told to drop it: it then expires there on
+     * its own after 24 hours.
+     */
+    static final class Cancelled extends IOException {
+        final boolean serverUploadPending;
+
+        Cancelled(boolean serverUploadPending) {
+            super("已取消");
+            this.serverUploadPending = serverUploadPending;
+        }
     }
 
     record Attachment(String id, String name, long size) {
@@ -206,8 +221,18 @@ final class ChatConnection implements Closeable {
         }
     }
 
-    void uploadAttachment(File source, String name, String peer, boolean group, LongConsumer progress)
-            throws IOException, JSONException {
+    /** Asks the server to drop an unpublished upload ({@code dm_file_cancel}); throws {@link Cancelled} either way. */
+    private Cancelled cancelUpload(String id) {
+        try {
+            request(packet("dm_file_cancel").put("attachment_id", id));
+            return new Cancelled(false);
+        } catch (IOException | JSONException error) {
+            return new Cancelled(true);
+        }
+    }
+
+    void uploadAttachment(File source, String name, String peer, boolean group, LongConsumer progress,
+                          BooleanSupplier cancelled) throws IOException, JSONException {
         long size = source.length();
         JSONObject init = request(packet("dm_file_init").put("file_name", name)
                 .put(group ? "group_id" : "target_user_code", peer).put("logical_size", size));
@@ -219,6 +244,8 @@ final class ChatConnection implements Closeable {
         try (DataInputStream file = new DataInputStream(new FileInputStream(source))) {
             byte[] buffer = new byte[CHUNK_BYTES];
             for (int index = 0; (long) index * CHUNK_BYTES < size; index++) {
+                // Checked between chunks, when the previous chunk is acknowledged and the server is idle.
+                if (cancelled.getAsBoolean()) throw cancelUpload(id);
                 int length = TransportCodec.chunkLength(size, index);
                 file.readFully(buffer, 0, length);
                 JSONObject ack = request(packet("dm_file_chunk").put("attachment_id", id).put("chunk_index", index)
@@ -229,15 +256,18 @@ final class ChatConnection implements Closeable {
                 progress.accept((long) index * CHUNK_BYTES + length);
             }
         }
+        if (cancelled.getAsBoolean()) throw cancelUpload(id);
         JSONObject ack = request(packet("dm_file_commit").put("attachment_id", id));
         if (!id.equals(ack.getString("attachment_id"))) throw new IOException("服务器确认的附件与请求不符");
     }
 
-    void downloadAttachment(Attachment attachment, File target, LongConsumer progress) throws IOException, JSONException {
+    void downloadAttachment(Attachment attachment, File target, LongConsumer progress, BooleanSupplier cancelled)
+            throws IOException, JSONException {
         try (FileOutputStream file = new FileOutputStream(target)) {
             long received = 0;
             int index = 0;
             do {
+                if (cancelled.getAsBoolean()) throw new Cancelled(false);
                 JSONObject chunk = request(packet("dm_file_get").put("attachment_id", attachment.id()).put("chunk_index", index));
                 byte[] bytes = Base64.decode(chunk.optString("file_data"), Base64.NO_WRAP);
                 if (!attachment.equals(Attachment.read(chunk)) || chunk.optInt("chunk_index", 0) != index
