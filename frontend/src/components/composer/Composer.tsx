@@ -183,10 +183,10 @@ export function Composer({ state, bridge, quote = null, onClearQuote, draft, onD
     bridge.dispatch(command);
   }, [active, beginUpload, bridge]);
 
-  const sendFiles = useCallback((paths?: string[]) => {
-    if (!fileTarget || paths?.length === 0) return;
+  const sendFiles = useCallback((dropId?: string) => {
+    if (!fileTarget) return;
     const scope = groupId ? { groupId } : { targetUserCode: fileTarget };
-    const command = createCommand(paths ? 'onlineFile.dropUpload' : 'onlineFile.chooseUpload', { ...scope, ...(paths ? { paths } : {}) });
+    const command = createCommand(dropId ? 'onlineFile.dropUpload' : 'onlineFile.chooseUpload', { ...scope, ...(dropId ? { dropId } : {}) });
     beginUpload(command.id, groupId ? `group:${groupId}` : `dm:${fileTarget}`);
     bridge.dispatch(command);
   }, [fileTarget, groupId, beginUpload, bridge]);
@@ -194,7 +194,7 @@ export function Composer({ state, bridge, quote = null, onClearQuote, draft, onD
   useEffect(() => {
     const runtime = window.runtime;
     if (!fileTarget || !runtime?.OnFileDrop) return;
-    runtime.OnFileDrop((_x, _y, paths) => sendFiles(paths), true);
+    runtime.OnFileDrop((_x, _y, dropId) => sendFiles(dropId), true);
     return () => runtime.OnFileDropOff?.();
   }, [fileTarget, sendFiles]);
 
