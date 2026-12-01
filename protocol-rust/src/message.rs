@@ -156,6 +156,9 @@ pub struct Message {
     pub room_details: Vec<RoomInfo>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub content: String,
+    /// Server-supplied persona selection for an online bot's incoming private message.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bot_persona_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub delivery_state: String,
     #[serde(default, skip_serializing_if = "is_zero")]

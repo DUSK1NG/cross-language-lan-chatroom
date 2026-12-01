@@ -23,7 +23,7 @@ def load_plugin():
 
     for name in (
         "astrbot", "astrbot.api", "astrbot.api.event", "astrbot.api.message_components",
-        "astrbot.api.platform", "astrbot.api.star", "astrbot.core",
+        "astrbot.api.platform", "astrbot.api.provider", "astrbot.api.star", "astrbot.core",
         "astrbot.core.platform", "astrbot.core.platform.message_session",
     ):
         module(name)
@@ -32,6 +32,8 @@ def load_plugin():
     )
     sys.modules["astrbot.api.event"].AstrMessageEvent = type("AstrMessageEvent", (), {})
     sys.modules["astrbot.api.event"].MessageChain = object
+    sys.modules["astrbot.api.event"].filter = SimpleNamespace(on_llm_request=lambda: lambda fn: fn)
+    sys.modules["astrbot.api.provider"].ProviderRequest = object
     sys.modules["astrbot.api.message_components"].Plain = object
     platform = sys.modules["astrbot.api.platform"]
     platform.AstrBotMessage = platform.MessageMember = platform.MessageType = object
