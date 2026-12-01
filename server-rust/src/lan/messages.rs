@@ -294,8 +294,8 @@ impl Hub {
         let tx = self.store.0.transaction()?;
         let (row, author, room, target, recalled): (i64, String, String, String, bool) = tx.query_row(
             "SELECT id,sender_code,COALESCE(room,''),COALESCE(target_code,''),recalled FROM chat_messages
-             WHERE message_id=? ORDER BY id DESC LIMIT 1",
-            [&request.message_id],
+             WHERE message_id=?1 ORDER BY sender_code=?2 DESC, conversation_key=?3 DESC, id DESC LIMIT 1",
+            params![request.message_id, sender.identity.code, sender.room],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         ).optional()?.ok_or(Rejected("Message not found"))?;
         ensure!(!recalled, Rejected("Message already recalled"));
@@ -329,11 +329,131 @@ impl Hub {
             kind: "message_recalled".into(),
             message_id: request.message_id.clone(),
             command_id: request.command_id.clone(),
+            user_code: author.clone(),
             ..Message::default()
         };
         for peer in peers {
             self.deliver(peer, recalled.clone());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{
+        LOBBY,
+        rooms::{test_hub, test_peer},
+    };
+    use super::*;
+    use tokio::sync::mpsc::{Receiver, channel};
+
+    fn join(hub: &mut Hub, name: &str, code: &str, room: &str) -> (Uuid, Receiver<Message>) {
+        let id = Uuid::new_v4();
+        let (tx, rx) = channel(16);
+        let (close, _closed) = tokio::sync::oneshot::channel();
+        let peer = test_peer(
+            name,
+            code,
+            &code.to_ascii_lowercase(),
+            room,
+            tx,
+            close,
+            false,
+        );
+        hub.clients.insert(id, peer);
+        (id, rx)
+    }
+
+    fn chat(message_id: &str, content: &str) -> Message {
+        Message {
+            kind: "chat".into(),
+            message_id: message_id.into(),
+            content: content.into(),
+            ..Message::default()
+        }
+    }
+
+    fn recall(message_id: &str) -> Message {
+        Message {
+            kind: "admin_action".into(),
+            content: "recall".into(),
+            message_id: message_id.into(),
+            ..Message::default()
+        }
+    }
+
+    fn stored(hub: &Hub, message_id: &str) -> Vec<(String, String, bool)> {
+        let mut statement = hub
+            .store
+            .0
+            .prepare("SELECT sender_code,content,recalled FROM chat_messages WHERE message_id=? ORDER BY id")
+            .unwrap();
+        statement
+            .query_map([message_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn another_sender_cannot_reuse_a_message_id() {
+        let root = std::env::temp_dir().join(format!("lan-s1-reuse-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut hub = test_hub(&root).unwrap();
+        let (alice, _alice_rx) = join(&mut hub, "Alice", "ALICE1", LOBBY);
+        let (bob, _bob_rx) = join(&mut hub, "Bob", "BOB001", LOBBY);
+
+        hub.command(alice, &chat("shared-id", "original")).unwrap();
+        let error = hub
+            .command(bob, &chat("shared-id", "overwrite"))
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<Rejected>().unwrap().0,
+            "Message ID is already used by another sender"
+        );
+        assert_eq!(
+            stored(&hub, "shared-id"),
+            [("alice1".into(), "original".into(), false)]
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn recall_only_matches_the_requesters_own_message() {
+        let root = std::env::temp_dir().join(format!("lan-s1-recall-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut hub = test_hub(&root).unwrap();
+        let (alice, mut alice_rx) = join(&mut hub, "Alice", "ALICE1", LOBBY);
+        let (bob, _bob_rx) = join(&mut hub, "Bob", "BOB001", "side");
+        let (carol, _carol_rx) = join(&mut hub, "Carol", "CAROL1", LOBBY);
+
+        // The same ID in two different rooms is allowed; each author owns their own row.
+        hub.command(alice, &chat("shared-id", "alice text"))
+            .unwrap();
+        hub.command(bob, &chat("shared-id", "bob text")).unwrap();
+        while alice_rx.try_recv().is_ok() {}
+
+        let error = hub.command(carol, &recall("shared-id")).unwrap_err();
+        assert!(error.downcast_ref::<Rejected>().is_some());
+        assert!(stored(&hub, "shared-id").iter().all(|row| !row.2));
+
+        hub.command(bob, &recall("shared-id")).unwrap();
+        assert_eq!(
+            stored(&hub, "shared-id"),
+            [
+                ("alice1".into(), "alice text".into(), false),
+                ("bob001".into(), "bob text".into(), true)
+            ]
+        );
+
+        hub.command(alice, &recall("shared-id")).unwrap();
+        assert!(stored(&hub, "shared-id").iter().all(|row| row.2));
+        let event = alice_rx.try_recv().unwrap();
+        assert_eq!(event.kind, "message_recalled");
+        assert_eq!(event.user_code, "alice1");
+        let _ = std::fs::remove_dir_all(root);
     }
 }

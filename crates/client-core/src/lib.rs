@@ -985,7 +985,11 @@ impl Client {
                     }
                     if let Some(previous) = state.histories.get(&key) {
                         for row in previous {
-                            if online || !rows.iter().any(|item| item.message_id == row.message_id)
+                            if online
+                                || !rows.iter().any(|item| {
+                                    item.message_id == row.message_id
+                                        && item.user_code.eq_ignore_ascii_case(&row.user_code)
+                                })
                             {
                                 merge(&mut rows, row.clone(), online);
                             }
@@ -1030,7 +1034,7 @@ impl Client {
                 state.approvals.remove(&message.message_id);
             }
             "message_recalled" => {
-                state.recall(&message.message_id);
+                state.recall(&message.message_id, &message.user_code);
                 if state.room_commands.remove(&message.command_id) {
                     self.result(&message.command_id, Ok(()));
                 }
