@@ -87,6 +87,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-desktop.ps1
 - **下一步**：PR 审查后合并。线上多 /48 真实网络测试未做。
 - **阻塞/待拍板**：无。
 
+## 2026-12-01 08:17 · LAN 审批前设备校验限流、未绑定会话私聊历史、附件磁盘上限（审查 S2/S3/S5）
+
+- **执行者**：Claude（Kiro Crew worker），分支 `fix/lan-host-auth-limits`。
+- **做了什么**：
+  1. S2：`server-rust/src/lan/connection.rs` 新增 `DeviceAuth`，审批前的设备密钥 bcrypt 改到 `spawn_blocking`，前面加全局信号量（`--lan-auth-concurrency`，默认 4，排队 3 s）；同一来源 60 s 内失败 `--lan-auth-fail-limit`（默认 8）次后封禁 `--lan-auth-ban-secs`（默认 120 s），封禁期内新连接在 TLS 前直接断开（`lan/mod.rs` 接入循环）。审批前校验保留。
+  2. S3：`Peer` 记录 `device_bound` 与登录时的 `chat_messages` 最大 id；未绑定会话的私聊 `history_request` 只返回登录之后的消息（`lan/history.rs`）。频道历史不变。删除只剩转发作用的 `Store::lan_history`（`server-rust/src/store.rs`，测试改调 `history(..., 0)`）。
+  3. S5：`lan/attachments.rs` 的 `attachment.init` 增加全局附件字节上限（`--lan-max-attachment-bytes`，默认 256 GiB）、每用户上限（`--lan-max-attachment-bytes-per-user`，默认 64 GiB，均含已提交与预留）和剩余磁盘检查（`--lan-min-disk-free-bytes`，默认 1 GiB，0 关闭）。`lan/store.rs` 增加 LAN `user_version=3` 迁移：`attachments.author_code` 列与索引，未完成上传从上传记录回填作者。`docs/architecture.md` 补一句 v3 说明。
+- **验证**：`cargo test -p lan-chat-server --locked --features test-hooks --bin lan-chat-server --test lan_p0 --test lan_desktop --test heartbeat` 全部通过（单测 90、lan_p0 8、lan_desktop 1、heartbeat 1）；`cargo clippy --locked -p lan-chat-server --all-targets --features test-hooks -- -D warnings` 通过；`cargo fmt --check` 通过。新增 4 个测试：来源封禁与 ping 不阻塞、未绑定会话私聊历史、附件全局/每用户/磁盘上限、v3 迁移幂等。
+- **下一步**：PR 审查。
+- **阻塞/待拍板**：S3 是行为变化：未绑定设备的旧客户端看不到登录前的私聊历史（离线私信本来就不投递给它们）。
+
 ## 2026-12-01 08:15 · 桌面端 IPC 安全修复（审查报告 D1、L1、L2、L3）
 
 - **执行者**：Claude Opus 5.5（Kiro Crew worker），worktree `.worktrees/desktop-ipc`，分支 `fix/desktop-ipc-drop`。

@@ -26,6 +26,8 @@ use tokio::sync::mpsc;
 const MAX_CIPHER_BYTES: i64 = ATTACHMENT_CHUNK_BYTES + ATTACHMENT_CIPHER_OVERHEAD;
 const INVALID_CHUNK: Rejected = Rejected("Invalid attachment chunk");
 const INCOMPLETE: Rejected = Rejected("Attachment chunks are incomplete");
+/// One message for the host-wide cap and the disk reserve, so it reveals nothing about either.
+const STORAGE_FULL: Rejected = Rejected("Attachment storage is full on this host");
 
 /// Per-user bounds on in-flight attachment uploads. A public room quota alone lets one member
 /// reserve the whole room budget and hold it for 24 hours, so the per-user cap is enforced too.
@@ -33,6 +35,13 @@ const INCOMPLETE: Rejected = Rejected("Attachment chunks are incomplete");
 pub(super) struct LanAttachmentLimits {
     pub(super) max_pending_uploads: usize,
     pub(super) max_reserved_bytes_per_user: u64,
+    /// Committed plus reserved bytes across all rooms.
+    pub(super) max_stored_bytes: u64,
+    /// Committed plus reserved bytes of one author. Attachments committed before the author
+    /// column existed have no author and count only toward `max_stored_bytes`.
+    pub(super) max_stored_bytes_per_user: u64,
+    /// Free space the attachment disk must keep after the new upload; 0 disables the check.
+    pub(super) min_disk_free_bytes: u64,
 }
 
 impl Default for LanAttachmentLimits {
@@ -40,6 +49,9 @@ impl Default for LanAttachmentLimits {
         Self {
             max_pending_uploads: 4,
             max_reserved_bytes_per_user: 1024 * 1024 * 1024,
+            max_stored_bytes: 256 * 1024 * 1024 * 1024,
+            max_stored_bytes_per_user: 64 * 1024 * 1024 * 1024,
+            min_disk_free_bytes: 1024 * 1024 * 1024,
         }
     }
 }
@@ -264,6 +276,15 @@ impl Attachments {
         let created = timestamp.to_rfc3339_opts(SecondsFormat::AutoSi, true);
         let attachment = Uuid::new_v4().to_string();
         let upload = Uuid::new_v4().to_string();
+        if self.limits.min_disk_free_bytes > 0 {
+            // Probe an existing directory: a relative database path has an empty parent.
+            fs::create_dir_all(&self.attachment_root)?;
+            ensure!(
+                fs2::available_space(&self.attachment_root)?
+                    >= self.limits.min_disk_free_bytes.saturating_add(size as u64),
+                STORAGE_FULL
+            );
+        }
         let mut hub = job.authorize(server)?;
         let tx = hub
             .store
@@ -281,6 +302,25 @@ impl Attachments {
                 <= self.limits.max_reserved_bytes_per_user,
             Rejected("Attachment reservation space exhausted")
         );
+        let stored_by_author: i64 = tx.query_row(
+            "SELECT COALESCE(SUM(logical_size),0) FROM attachments WHERE author_code=?",
+            [author],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            (stored_by_author as u64).saturating_add(size as u64)
+                <= self.limits.max_stored_bytes_per_user,
+            Rejected("Your attachment storage quota is used up")
+        );
+        let stored: i64 = tx.query_row(
+            "SELECT COALESCE(SUM(reserved_bytes+used_bytes),0) FROM room_quotas",
+            [],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            (stored as u64).saturating_add(size as u64) <= self.limits.max_stored_bytes,
+            STORAGE_FULL
+        );
         let changed = tx.execute(
             "INSERT INTO room_quotas (room,reserved_bytes,used_bytes) VALUES (?,?,0)
              ON CONFLICT(room) DO UPDATE SET reserved_bytes=room_quotas.reserved_bytes+excluded.reserved_bytes
@@ -289,8 +329,8 @@ impl Attachments {
         )?;
         ensure!(changed == 1, Rejected("Room attachment quota exceeded"));
         tx.execute(
-            "INSERT INTO attachments (attachment_id,room,logical_size,created_at) VALUES (?,?,?,?)",
-            params![attachment, request.room, size, created],
+            "INSERT INTO attachments (attachment_id,room,author_code,logical_size,created_at) VALUES (?,?,?,?,?)",
+            params![attachment, request.room, author, size, created],
         )?;
         tx.execute(
             "INSERT INTO attachment_uploads
@@ -742,6 +782,7 @@ pub(super) fn hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use crate::admission::{AdmissionControl, AdmissionLimits};
+    use crate::lan::connection::{DeviceAuth, DeviceAuthLimits};
     use crate::lan::{LOBBY, Peer, Room};
     use crate::store::Identity;
     use std::{
@@ -788,6 +829,8 @@ mod tests {
                         admin: id == owner,
                         room_roles: true,
                         muted: false,
+                        device_bound: true,
+                        login_floor: 0,
                         attachment_session: Uuid::new_v4(),
                         send: sender.clone(),
                         close,
@@ -815,6 +858,7 @@ mod tests {
                     per_source: 1,
                     ipv6_prefix: 64,
                 })),
+                device_auth: DeviceAuth::new(DeviceAuthLimits::default()),
                 sessions: Arc::new(Semaphore::new(1)),
                 tls_handshake_timeout: Duration::from_secs(5),
                 login_frame_timeout: Duration::from_secs(8),
@@ -901,6 +945,7 @@ mod tests {
             LanAttachmentLimits {
                 max_pending_uploads: 4,
                 max_reserved_bytes_per_user: 1024 * 1024 * 1024,
+                ..LanAttachmentLimits::default()
             },
         )?;
         for _ in 0..4 {
@@ -928,6 +973,7 @@ mod tests {
             LanAttachmentLimits {
                 max_pending_uploads: 4,
                 max_reserved_bytes_per_user: 1024 * 1024 * 1024,
+                ..LanAttachmentLimits::default()
             },
         )?;
         let response = strict.request(Message {
@@ -945,6 +991,92 @@ mod tests {
         })?;
         assert_eq!(rejected.kind, "error");
         strict.close();
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn lan_stored_bytes_caps_and_disk_reserve_reject_init() -> Result<()> {
+        const MIB: i64 = 1024 * 1024;
+        let root = std::env::temp_dir().join(format!("lan-stored-caps-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root)?;
+        let mut fixture = Fixture::open_with_limits(
+            &root.join("caps.db"),
+            LanAttachmentLimits {
+                max_stored_bytes: 10 * MIB as u64,
+                max_stored_bytes_per_user: 7 * MIB as u64,
+                min_disk_free_bytes: 0,
+                ..LanAttachmentLimits::default()
+            },
+        )?;
+        let init = |size: i64| Message {
+            kind: "attachment.init".into(),
+            room: LOBBY.into(),
+            logical_size: size,
+            ..Message::default()
+        };
+        // Commit 6 MiB so the caps are checked against committed bytes, not only reservations.
+        let size = 6 * MIB;
+        let first = fixture.request(init(size))?;
+        assert_eq!(first.kind, "attachment.init");
+        let partial = root.join("attachments/.partial").join(&first.upload_id);
+        fs::create_dir_all(&partial)?;
+        {
+            let mut hub = fixture.server.hub.lock().unwrap();
+            let tx = hub.store.0.transaction()?;
+            for index in 0..chunk_count(size) {
+                let data = vec![3; expected_cipher_size(size, index) as usize];
+                fs::write(chunk_path(&partial, index), &data)?;
+                tx.execute("INSERT INTO attachment_chunks(upload_id,chunk_index,cipher_size,cipher_sha256,created_at)
+                    VALUES (?,?,?,?,?)", params![first.upload_id,index,data.len() as i64,hex(digest(&SHA256,&data).as_ref()),now()])?;
+            }
+            tx.commit()?;
+        }
+        let commit = fixture.request(Message {
+            kind: "attachment.commit".into(),
+            upload_id: first.upload_id.clone(),
+            ..Message::default()
+        })?;
+        assert_eq!(commit.content, "committed");
+
+        // Owner: 6 MiB committed + 2 MiB crosses the 7 MiB per-user cap.
+        assert_eq!(
+            fixture.request(init(2 * MIB))?.content,
+            "Your attachment storage quota is used up"
+        );
+        // Member: 6 + 6 MiB crosses the 10 MiB host cap; 6 + 3 MiB fits.
+        let over = fixture.send(fixture.member, init(6 * MIB))?;
+        assert_eq!(
+            fixture.response(&over)?.content,
+            "Attachment storage is full on this host"
+        );
+        let fits = fixture.send(fixture.member, init(3 * MIB))?;
+        assert_eq!(fixture.response(&fits)?.kind, "attachment.init");
+        let download = fixture.request(Message {
+            kind: "attachment.download".into(),
+            attachment_id: commit.attachment_id,
+            chunk_index: Some(0),
+            ..Message::default()
+        })?;
+        assert_eq!(
+            STANDARD.decode(download.ciphertext)?,
+            vec![3; expected_cipher_size(size, 0) as usize]
+        );
+        fixture.close();
+
+        // A disk reserve above the free space refuses every upload with the same message.
+        let mut low_disk = Fixture::open_with_limits(
+            &root.join("disk.db"),
+            LanAttachmentLimits {
+                min_disk_free_bytes: u64::MAX,
+                ..LanAttachmentLimits::default()
+            },
+        )?;
+        assert_eq!(
+            low_disk.request(init(1))?.content,
+            "Attachment storage is full on this host"
+        );
+        low_disk.close();
         fs::remove_dir_all(root)?;
         Ok(())
     }

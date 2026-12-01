@@ -630,15 +630,6 @@ impl Store {
         )
     }
 
-    pub(crate) fn lan_history(
-        &self,
-        kind: &str,
-        key: &str,
-        request: &Message,
-    ) -> Result<(Vec<Message>, bool)> {
-        self.history(kind, key, request, 0)
-    }
-
     fn history_page(
         &self,
         kind: &str,
@@ -816,21 +807,21 @@ mod tests {
             limit: 1,
             ..Message::default()
         };
-        let (items, more) = store.lan_history("room", "main", &request)?;
+        let (items, more) = store.history("room", "main", &request, 0)?;
         assert_eq!(items[0].message_id, "newest");
         assert!(more);
         request.before_message_id = items[0].message_id.clone();
-        let (items, more) = store.lan_history("room", "main", &request)?;
+        let (items, more) = store.history("room", "main", &request, 0)?;
         assert_eq!(items[0].message_id, "first");
         assert!(!more);
         request.before_message_id.clear();
         for query in ["公", "公路"] {
             request.search_query = query.into();
-            let (items, _) = store.lan_history("private", "alice:bob", &request)?;
+            let (items, _) = store.history("private", "alice:bob", &request, 0)?;
             assert_eq!(items[0].message_id, "private");
         }
         request.search_query.clear();
-        let (items, _) = store.lan_history("room", "main", &request)?;
+        let (items, _) = store.history("room", "main", &request, 0)?;
         assert!(items[0].recalled);
 
         db.execute(
@@ -839,20 +830,20 @@ mod tests {
         )?;
         request.search_query = "内容 ABC".into();
         assert_eq!(
-            store.lan_history("room", "main", &request)?.0[0].message_id,
+            store.history("room", "main", &request, 0)?.0[0].message_id,
             "first"
         );
         request.search_query = "内容 abc".into();
-        assert!(store.lan_history("room", "main", &request)?.0.is_empty());
+        assert!(store.history("room", "main", &request, 0)?.0.is_empty());
         db.execute("DELETE FROM chat_messages WHERE message_id='newest'", [])?;
         request.search_query = "施工".into();
-        assert!(store.lan_history("room", "main", &request)?.0.is_empty());
+        assert!(store.history("room", "main", &request, 0)?.0.is_empty());
 
         db.pragma_update(None, "user_version", 2)?;
         db.execute_batch("DROP TABLE chat_messages_fts;")?;
         request.search_query = "替换后".into();
         assert_eq!(
-            store.lan_history("room", "main", &request)?.0[0].message_id,
+            store.history("room", "main", &request, 0)?.0[0].message_id,
             "first"
         );
         drop(store);
@@ -868,7 +859,7 @@ mod tests {
             OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?);
         assert_eq!(
-            reader.lan_history("room", "main", &request)?.0[0].message_id,
+            reader.history("room", "main", &request, 0)?.0[0].message_id,
             "first"
         );
         assert!(reader.0.execute("DELETE FROM chat_messages", []).is_err());
