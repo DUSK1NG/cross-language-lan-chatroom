@@ -90,6 +90,28 @@ function verifySignature({ verifier, publicKey, signature, file, version, name }
   );
 }
 
+/**
+ * Every file a release directory may hold for `tag`: the checksummed set, the checksum manifest
+ * and its per-edition signatures, and the portable zips' signatures (signed, but not hashed).
+ */
+export function expectedReleaseFiles(tag) {
+  return new Set([
+    ...checksumNames(tag),
+    'SHA256SUMS',
+    ...EDITIONS.flatMap((edition) => [`SHA256SUMS.${edition}.sig`, `${DESKTOP[edition].zip}.sig`])
+  ]);
+}
+
+/**
+ * `create-release.mjs` uploads the whole directory, so a file outside the list above (for example
+ * one a compromised build job added to its artifact) would reach the draft unsigned and unhashed.
+ */
+export function assertNoUnexpectedAssets(present, tag) {
+  const expected = expectedReleaseFiles(tag);
+  const extra = [...present].filter((name) => !expected.has(name)).sort();
+  if (extra.length > 0) throw new Error(`发布目录里有名单之外的文件: ${extra.join(', ')}`);
+}
+
 export function verifyReleaseAssets({ releaseDir, edition, verifier, publicKey, version, tag }) {
   if (!existsSync(releaseDir)) throw new Error(`发布目录不存在: ${releaseDir}`);
   const present = new Set(readdirSync(releaseDir));
@@ -117,6 +139,8 @@ export function verifyReleaseAssets({ releaseDir, edition, verifier, publicKey, 
       name
     });
   }
+
+  assertNoUnexpectedAssets(present, releaseTag);
 
   // The sums file must describe exactly the checksummed assets, and nothing else. Both sides use
   // `checksumNames`, so the workflow can never checksum a different set than the verifier expects.

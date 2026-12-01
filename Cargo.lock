@@ -2837,6 +2837,8 @@ dependencies = [
  "image",
  "lan-chat-client-core",
  "lan-chat-protocol",
+ "mls-rs",
+ "mls-rs-crypto-rustcrypto",
  "rcgen",
  "ring",
  "rusqlite",

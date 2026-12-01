@@ -10,13 +10,17 @@ on:
         required: true
         type: string
 
+# Jobs that compile or install third-party code keep this read-only token. The only job that
+# raises it (`draft`) runs repository scripts and `gh`, never a build.
 permissions:
   contents: read
 
 # A release must never run twice for the same tag: the second run would race the first over the
 # draft's assets. Queue instead of cancelling, so a re-run still happens after the first finishes.
+# The group uses the tag, not the ref: a tag push (refs/tags/vX) and a manual dispatch for the
+# same tag (refs/heads/master) must share one queue.
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 env:
@@ -34,6 +38,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
@@ -45,8 +50,59 @@ jobs:
           node --input-type=module -e "import {checkVersions} from './scripts/check-version.mjs'; if (checkVersions() !== process.argv[1]) throw Error('Tag and workspace version differ')" "$version"
           echo "value=$version" >> "$GITHUB_OUTPUT"
 
+  # Builds the unsigned desktop packages. It compiles third-party code (cargo, pnpm), so it has no
+  # Environment and no secret: nothing it runs can reach a signing key. `sign-desktop` signs the
+  # artifact this job hands over.
   desktop:
     needs: validate
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        edition: [lan, online]
+    env:
+      EDITION: ${{ matrix.edition }}
+      RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+      CARGO_TARGET_DIR: ${{ github.workspace }}/out/rust
+      LANCHAT_UPDATER_PUBLIC_KEY: ${{ vars.LANCHAT_UPDATER_PUBLIC_KEY }}
+      LANCHAT_ONLINE_UPDATER_PUBLIC_KEY: ${{ vars.LANCHAT_ONLINE_UPDATER_PUBLIC_KEY }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          package_json_file: frontend/package.json
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+      - name: Validate signing configuration
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:LANCHAT_UPDATER_PUBLIC_KEY) -or [string]::IsNullOrWhiteSpace($env:LANCHAT_ONLINE_UPDATER_PUBLIC_KEY)) { throw 'Desktop update public keys are missing' }
+          if ($env:LANCHAT_UPDATER_PUBLIC_KEY.Trim() -eq $env:LANCHAT_ONLINE_UPDATER_PUBLIC_KEY.Trim()) { throw 'Desktop editions require distinct update signing keys' }
+          if ($env:RELEASE_TAG -cmatch '-rc\.') {
+            "LANCHAT_UPDATER_ENDPOINT=https://github.com/DUSK1NG/cross-language-lan-chatroom/releases/download/$env:RELEASE_TAG/latest-$env:EDITION-rc.json" >> $env:GITHUB_ENV
+          }
+      - run: pnpm --dir frontend install --frozen-lockfile
+      - run: ./scripts/package-unified-release.ps1 -Edition $env:EDITION
+      - name: Check LAN TLS
+        if: matrix.edition == 'lan'
+        run: node scripts/p10-tls-acceptance.mjs out/desktop/lan-chat-server.exe
+      - run: ./scripts/package-installer.ps1 -Edition $env:EDITION -Version $env:RELEASE_VERSION
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: desktop-build-${{ matrix.edition }}
+          path: |
+            release/*.zip
+            release/*.exe
+          if-no-files-found: error
+
+  # Signs what `desktop` built. It never compiles the application: it installs the pinned signer,
+  # signs, and writes the manifest and the release statement.
+  sign-desktop:
+    needs: [validate, desktop]
     runs-on: windows-latest
     # Each matrix job resolves only its own Environment, so GitHub injects exactly one edition's
     # signing key. A single shared Environment would expose both keys to both jobs. The LAN key
@@ -63,45 +119,30 @@ jobs:
     env:
       EDITION: ${{ matrix.edition }}
       RELEASE_VERSION: ${{ needs.validate.outputs.version }}
-      CARGO_TARGET_DIR: ${{ github.workspace }}/out/rust
       LANCHAT_UPDATER_PUBLIC_KEY: ${{ vars.LANCHAT_UPDATER_PUBLIC_KEY }}
       LANCHAT_ONLINE_UPDATER_PUBLIC_KEY: ${{ vars.LANCHAT_ONLINE_UPDATER_PUBLIC_KEY }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
-          package_json_file: frontend/package.json
+          package_json_file: tools/release-signing/package.json
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
-          cache: pnpm
-          cache-dependency-path: frontend/pnpm-lock.yaml
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          workspaces: . -> out/rust
-      - name: Validate signing configuration
-        run: |
-          if ([string]::IsNullOrWhiteSpace($env:LANCHAT_UPDATER_PUBLIC_KEY) -or [string]::IsNullOrWhiteSpace($env:LANCHAT_ONLINE_UPDATER_PUBLIC_KEY)) { throw 'Desktop update public keys are missing' }
-          if ($env:LANCHAT_UPDATER_PUBLIC_KEY.Trim() -eq $env:LANCHAT_ONLINE_UPDATER_PUBLIC_KEY.Trim()) { throw 'Desktop editions require distinct update signing keys' }
-          if ($env:RELEASE_TAG -cmatch '-rc\.') {
-            "LANCHAT_UPDATER_ENDPOINT=https://github.com/DUSK1NG/cross-language-lan-chatroom/releases/download/$env:RELEASE_TAG/latest-$env:EDITION-rc.json" >> $env:GITHUB_ENV
-          }
-      - run: pnpm --dir frontend install --frozen-lockfile
-      # sign.mjs runs the pinned Tauri CLI from tools/release-signing/node_modules; without this
-      # install the signing step fails only after the whole desktop build has succeeded.
+          name: desktop-build-${{ matrix.edition }}
+          path: release
+      # sign.mjs runs the pinned Tauri CLI from tools/release-signing/node_modules.
       - name: Install the pinned release signer
         run: |
           pnpm --dir tools/release-signing install --frozen-lockfile
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $signer = 'tools/release-signing/node_modules/@tauri-apps/cli/tauri.js'
           if (-not (Test-Path $signer)) { throw "Pinned Tauri signer is missing: $signer" }
-      - run: ./scripts/package-unified-release.ps1 -Edition $env:EDITION
-      - name: Check LAN TLS
-        if: matrix.edition == 'lan'
-        run: node scripts/p10-tls-acceptance.mjs out/desktop/lan-chat-server.exe
-      - run: ./scripts/package-installer.ps1 -Edition $env:EDITION -Version $env:RELEASE_VERSION
       - name: Sign installer, zip, Linux server and create edition manifest
         env:
           # Generic names: the Environment for this matrix leg decides which key material arrives.
@@ -112,39 +153,42 @@ jobs:
         run: |
           if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) { throw 'Update private key is missing' }
           # tools/release-signing/sign.mjs reads the key from a file, so materialise it for this
-          # job only. The runner is ephemeral and the file is removed below as well.
+          # job only. The finally block removes it on every exit path, including a failed signature.
           $keyFile = Join-Path $env:RUNNER_TEMP 'updater-signing.key'
-          [System.IO.File]::WriteAllText($keyFile, $env:TAURI_SIGNING_PRIVATE_KEY)
-          $env:RELEASE_LAN_PRIVATE_KEY_PATH = $keyFile
-          $env:RELEASE_ONLINE_PRIVATE_KEY_PATH = $keyFile
-          $installer = if ($env:EDITION -eq 'online') { 'LANChat-Online-Setup-x64.exe' } else { 'LANChat-Setup-x64.exe' }
-          $zip = if ($env:EDITION -eq 'online') { 'LANChat-Online-Windows-x64.zip' } else { 'LANChat-Desktop-Windows-x64.zip' }
-          # Both the installer and the portable zip are signed, so a user downloading either form
-          # gets a verifiable asset.
-          node tools/release-signing/sign.mjs --file "release/$installer" --version $env:RELEASE_VERSION --edition $env:EDITION
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          node tools/release-signing/sign.mjs --file "release/$zip" --version $env:RELEASE_VERSION --edition $env:EDITION
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          if (Test-Path "release/lan-chat-server-linux-x86_64") {
-            node tools/release-signing/sign.mjs --file "release/lan-chat-server-linux-x86_64" --version $env:RELEASE_VERSION --edition $env:EDITION
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          try {
+            [System.IO.File]::WriteAllText($keyFile, $env:TAURI_SIGNING_PRIVATE_KEY)
+            $env:RELEASE_LAN_PRIVATE_KEY_PATH = $keyFile
+            $env:RELEASE_ONLINE_PRIVATE_KEY_PATH = $keyFile
+            $installer = if ($env:EDITION -eq 'online') { 'LANChat-Online-Setup-x64.exe' } else { 'LANChat-Setup-x64.exe' }
+            $zip = if ($env:EDITION -eq 'online') { 'LANChat-Online-Windows-x64.zip' } else { 'LANChat-Desktop-Windows-x64.zip' }
+            # Both the installer and the portable zip are signed, so a user downloading either form
+            # gets a verifiable asset.
+            node tools/release-signing/sign.mjs --file "release/$installer" --version $env:RELEASE_VERSION --edition $env:EDITION
+            if ($LASTEXITCODE) { throw "Signing $installer failed ($LASTEXITCODE)" }
+            node tools/release-signing/sign.mjs --file "release/$zip" --version $env:RELEASE_VERSION --edition $env:EDITION
+            if ($LASTEXITCODE) { throw "Signing $zip failed ($LASTEXITCODE)" }
+            if (Test-Path "release/lan-chat-server-linux-x86_64") {
+              node tools/release-signing/sign.mjs --file "release/lan-chat-server-linux-x86_64" --version $env:RELEASE_VERSION --edition $env:EDITION
+              if ($LASTEXITCODE) { throw "Signing the Linux server failed ($LASTEXITCODE)" }
+            }
+            # 备份工具与服务器同版发布：运维必须能验证下载到的二进制。
+            if (Test-Path "release/lan-chat-backup-linux-x86_64") {
+              node tools/release-signing/sign.mjs --file "release/lan-chat-backup-linux-x86_64" --version $env:RELEASE_VERSION --edition $env:EDITION
+              if ($LASTEXITCODE) { throw "Signing the backup tool failed ($LASTEXITCODE)" }
+            }
+            node scripts/make-updater-manifest.mjs $env:RELEASE_TAG release "docs/release-notes/v$env:RELEASE_VERSION.md" $env:EDITION
+            if ($LASTEXITCODE) { throw "Creating the manifest failed ($LASTEXITCODE)" }
+            # Sign the release statement with the same edition key that signed the installer. The
+            # statement is what clients trust for version and floor, so an unsigned one must never
+            # reach a release. Doing it here keeps key isolation: this job already holds the key.
+            $suffix = if ($env:RELEASE_TAG -cmatch '-rc\.[0-9]+$') { '-rc' } else { '' }
+            $statement = "release/release-$($env:EDITION)$suffix.json"
+            if (-not (Test-Path $statement)) { throw "Release statement is missing: $statement" }
+            node tools/release-signing/sign.mjs --file $statement --version $env:RELEASE_VERSION --edition $env:EDITION
+            if ($LASTEXITCODE) { throw "Signing the release statement failed ($LASTEXITCODE)" }
+          } finally {
+            Remove-Item -LiteralPath $keyFile -Force -ErrorAction SilentlyContinue
           }
-          # 备份工具与服务器同版发布：运维必须能验证下载到的二进制。
-          if (Test-Path "release/lan-chat-backup-linux-x86_64") {
-            node tools/release-signing/sign.mjs --file "release/lan-chat-backup-linux-x86_64" --version $env:RELEASE_VERSION --edition $env:EDITION
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          }
-          node scripts/make-updater-manifest.mjs $env:RELEASE_TAG release "docs/release-notes/v$env:RELEASE_VERSION.md" $env:EDITION
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          # Sign the release statement with the same edition key that signed the installer. The
-          # statement is what clients trust for version and floor, so an unsigned one must never
-          # reach a release. Doing it here keeps key isolation: this job already holds the key.
-          $suffix = if ($env:RELEASE_TAG -cmatch '-rc\.[0-9]+$') { '-rc' } else { '' }
-          $statement = "release/release-$($env:EDITION)$suffix.json"
-          if (-not (Test-Path $statement)) { throw "Release statement is missing: $statement" }
-          node tools/release-signing/sign.mjs --file $statement --version $env:RELEASE_VERSION --edition $env:EDITION
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          Remove-Item -LiteralPath $keyFile -Force
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: desktop-${{ matrix.edition }}
@@ -164,6 +208,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
@@ -176,9 +221,6 @@ jobs:
           packages: platform-tools
       - run: sdkmanager 'platforms;android-36' 'build-tools;37.0.0' 'ndk;28.2.13676358'
       - run: rustup target add aarch64-linux-android
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: android/transport-rust -> ../app/build/rust-target
       - name: Build signed Android package
         env:
           LANCHAT_ANDROID_KEYSTORE_BASE64: ${{ secrets.LANCHAT_ANDROID_KEYSTORE_BASE64 }}
@@ -219,7 +261,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: refs/tags/${{ env.RELEASE_TAG }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+          persist-credentials: false
       - name: Build the server once, publish the binary
         run: |
           # Deployments consume this artifact; nothing compiles on the production host.
@@ -238,7 +280,7 @@ jobs:
           if-no-files-found: error
 
   checksums:
-    needs: [validate, desktop, android, linux-server]
+    needs: [validate, sign-desktop, android, linux-server]
     runs-on: ubuntu-latest
     # No secrets here: this job only hashes what the signing jobs produced.
     steps:
@@ -246,8 +288,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+      # Named artifacts only: the unsigned `desktop-build-*` hand-over must not be merged in.
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
+          pattern: '{desktop-lan,desktop-online,android-release,linux-server}'
           path: release
           merge-multiple: true
       - name: Generate SHA256SUMS
@@ -261,10 +306,13 @@ jobs:
   sign-sums-lan:
     needs: [validate, checksums]
     runs-on: ubuntu-latest
-    # The LAN key keeps its original Environment; see the note on the desktop job.
+    # The LAN key keeps its original Environment; see the note on `sign-desktop`.
     environment: release
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           package_json_file: tools/release-signing/package.json
@@ -300,6 +348,9 @@ jobs:
     environment: release-online
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           package_json_file: tools/release-signing/package.json
@@ -329,32 +380,29 @@ jobs:
           path: release/SHA256SUMS.online.sig
           if-no-files-found: error
 
-  draft:
-    needs: [validate, desktop, android, checksums, sign-sums-lan, sign-sums-online]
+  # Verifies every asset before anything is published. It compiles the verifier from third-party
+  # crates, so it gets the read-only token and no Environment: a poisoned build script here has
+  # nothing to write with. The job that can write releases (`draft`) never builds code.
+  verify:
+    needs: [validate, sign-desktop, android, checksums, sign-sums-lan, sign-sums-online]
     runs-on: windows-latest
-    # Publishing never needs a signing key; a dedicated Environment keeps that true.
-    environment: release-publish
-    permissions:
-      contents: write
     env:
       RELEASE_VERSION: ${{ needs.validate.outputs.version }}
-      # The verifier reads these two variables; without them the draft job fails after every
-      # build and signature has already succeeded.
+      # The verifier reads these two variables; without them the job fails after every build and
+      # signature has already succeeded.
       LANCHAT_UPDATER_PUBLIC_KEY: ${{ vars.LANCHAT_UPDATER_PUBLIC_KEY }}
       LANCHAT_ONLINE_UPDATER_PUBLIC_KEY: ${{ vars.LANCHAT_ONLINE_UPDATER_PUBLIC_KEY }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
+          pattern: '{desktop-lan,desktop-online,android-release,linux-server,checksums,sums-lan,sums-online}'
           path: release
           merge-multiple: true
       - name: Verify every asset against its edition public key
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
-          RELEASE_TAG: ${{ env.RELEASE_TAG }}
         run: |
           # Fail closed: never publish an asset whose signature does not verify.
           cargo build --locked -p lan-chat-release-verify
@@ -368,6 +416,29 @@ jobs:
           $env:LANCHAT_UPDATE_PUBLIC_KEY = $env:LANCHAT_ONLINE_UPDATER_PUBLIC_KEY
           node scripts/verify-release-assets.mjs --release-dir release --edition online --verifier $verifier
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+  draft:
+    needs: [validate, verify, sign-desktop, android, checksums, sign-sums-lan, sign-sums-online]
+    runs-on: windows-latest
+    # Publishing never needs a signing key; a dedicated Environment keeps that true.
+    environment: release-publish
+    # The only write permission in this workflow. This job runs repository scripts and `gh`; it
+    # compiles nothing and installs no packages.
+    permissions:
+      contents: write
+    env:
+      RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+      # Named artifacts only, so nothing outside the verified set can end up in the draft.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: '{desktop-lan,desktop-online,android-release,linux-server,checksums,sums-lan,sums-online}'
+          path: release
+          merge-multiple: true
       - name: Create draft with signed assets
         env:
           GH_TOKEN: ${{ github.token }}

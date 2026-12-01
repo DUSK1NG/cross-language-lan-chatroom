@@ -10,7 +10,19 @@ import { fileURLToPath } from 'node:url';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const workflowPath = join(root, '.github', 'workflows', 'release.yml');
-const workflow = readFileSync(workflowPath, 'utf8');
+const workflow = readFileSync(workflowPath, 'utf8').replace(/\r\n/g, '\n');
+
+/** Names of all top-level jobs, in file order. */
+function jobNames() {
+  const lines = workflow.split('\n');
+  const start = lines.findIndex((line) => line === 'jobs:');
+  assert.notEqual(start, -1, 'jobs: not found');
+  return lines
+    .slice(start + 1)
+    .map((line) => /^ {2}([A-Za-z0-9_-]+):$/.exec(line))
+    .filter(Boolean)
+    .map((match) => match[1]);
+}
 
 /** Split the workflow into top-level jobs so a check can be scoped to one job. */
 function job(name) {
@@ -26,17 +38,17 @@ function job(name) {
 }
 
 describe('release workflow edition isolation', () => {
-  it('gives the desktop matrix job a per-edition Environment', () => {
-    const desktop = job('desktop');
+  it('gives the desktop signing matrix job a per-edition Environment', () => {
+    const signing = job('sign-desktop');
     assert.match(
-      desktop,
+      signing,
       /environment: \$\{\{ matrix\.environment \}\}/,
-      'the desktop job must resolve its Environment from the matrix entry'
+      'the desktop signing job must resolve its Environment from the matrix entry'
     );
     // LAN keeps the original `release` Environment (its key cannot be copied out of GitHub);
     // Online has its own. They must stay distinct or one job would see both keys.
-    assert.match(desktop, /edition: lan\s+environment: release\s/);
-    assert.match(desktop, /edition: online\s+environment: release-online\s/);
+    assert.match(signing, /edition: lan\s+environment: release\s/);
+    assert.match(signing, /edition: online\s+environment: release-online\s/);
   });
 
   it('never names the online key or legacy combined signing variables outside the online job', () => {
@@ -63,9 +75,9 @@ describe('release workflow edition isolation', () => {
   });
 
   it('signs through the generic secret names first', () => {
-    const desktop = job('desktop');
-    assert.match(desktop, /secrets\.UPDATER_PRIVATE_KEY\b/);
-    assert.match(desktop, /secrets\.UPDATER_PRIVATE_KEY_PASSWORD\b/);
+    const signing = job('sign-desktop');
+    assert.match(signing, /secrets\.UPDATER_PRIVATE_KEY\b/);
+    assert.match(signing, /secrets\.UPDATER_PRIVATE_KEY_PASSWORD\b/);
   });
 
   it('writes the signing key to a file because sign.mjs reads a path, not a value', () => {
@@ -73,7 +85,7 @@ describe('release workflow edition isolation', () => {
       !workflow.includes('UPDATER_PRIVATE_KEY_PATH'),
       'a secret named *_KEY_PATH cannot exist on the runner; the key must be materialised from its value'
     );
-    assert.match(job('desktop'), /updater-signing\.key/);
+    assert.match(job('sign-desktop'), /updater-signing\.key/);
     assert.match(job('sign-sums-lan'), /updater-signing\.key/);
     assert.match(job('sign-sums-online'), /updater-signing\.key/);
   });
@@ -90,14 +102,14 @@ describe('release workflow edition isolation', () => {
   });
 
   it('installs the pinned signer before signing desktop assets', () => {
-    const desktop = job('desktop');
-    const installIndex = desktop.indexOf('pnpm --dir tools/release-signing install --frozen-lockfile');
-    const signIndex = desktop.indexOf('node tools/release-signing/sign.mjs');
-    assert.notEqual(installIndex, -1, 'the desktop job must install tools/release-signing');
-    assert.notEqual(signIndex, -1, 'the desktop job must sign with tools/release-signing');
+    const signing = job('sign-desktop');
+    const installIndex = signing.indexOf('pnpm --dir tools/release-signing install --frozen-lockfile');
+    const signIndex = signing.indexOf('node tools/release-signing/sign.mjs');
+    assert.notEqual(installIndex, -1, 'the desktop signing job must install tools/release-signing');
+    assert.notEqual(signIndex, -1, 'the desktop signing job must sign with tools/release-signing');
     assert.ok(installIndex < signIndex, 'the signer must be installed before it is invoked');
     assert.match(
-      desktop,
+      signing,
       /@tauri-apps\/cli\/tauri\.js/,
       'the install step must prove the pinned signer actually landed'
     );
@@ -129,7 +141,12 @@ describe('release workflow edition isolation', () => {
   });
 
   it('serialises release runs for the same tag instead of cancelling them', () => {
-    assert.match(workflow, /concurrency:\s*\n\s+group: release-\$\{\{ github\.ref \}\}/);
+    // A tag push has ref refs/tags/vX and a dispatch has refs/heads/master; only the tag name
+    // puts both triggers in one queue.
+    assert.match(
+      workflow,
+      /concurrency:\s*\n\s+group: release-\$\{\{ inputs\.tag \|\| github\.ref_name \}\}/
+    );
     assert.match(workflow, /cancel-in-progress: false/);
   });
 
@@ -163,28 +180,33 @@ describe('release workflow edition isolation', () => {
     assert.ok(!online.includes('RELEASE_LAN_PRIVATE_KEY_PATH'), 'online job must not name the lan key');
   });
 
-  it('makes the draft wait for both checksum signatures', () => {
+  it('makes the draft wait for the verification and both checksum signatures', () => {
     assert.match(
       job('draft'),
-      /needs: \[validate, desktop, android, checksums, sign-sums-lan, sign-sums-online\]/
+      /needs: \[validate, verify, sign-desktop, android, checksums, sign-sums-lan, sign-sums-online\]/
+    );
+    assert.match(
+      job('verify'),
+      /needs: \[validate, sign-desktop, android, checksums, sign-sums-lan, sign-sums-online\]/
     );
   });
 
-  it('verifies assets before creating the draft', () => {
+  it('verifies assets in a job that precedes the one that creates the draft', () => {
+    const verify = job('verify');
     const draft = job('draft');
-    const verify = draft.indexOf('verify-release-assets.mjs');
-    const create = draft.indexOf('create-release.mjs');
-    assert.ok(verify !== -1, 'the draft job must run the asset verifier');
-    assert.ok(create !== -1, 'the draft job must create the release through the script');
-    assert.ok(verify < create, 'verification must run before the release is created');
+    assert.match(verify, /verify-release-assets\.mjs/, 'the verify job must run the asset verifier');
+    assert.match(draft, /create-release\.mjs/, 'the draft job must create the release through the script');
+    assert.ok(!draft.includes('verify-release-assets.mjs'), 'the draft job must not build or run the verifier');
+    assert.ok(jobNames().indexOf('verify') < jobNames().indexOf('draft'), 'verify must be listed before draft');
   });
 
-  it('passes both public keys to the draft job so it can verify assets', () => {
-    const draft = job('draft');
-    assert.match(draft, /vars\.LANCHAT_UPDATER_PUBLIC_KEY/);
-    assert.match(draft, /vars\.LANCHAT_ONLINE_UPDATER_PUBLIC_KEY/);
-    assert.match(draft, /LANCHAT_UPDATE_PUBLIC_KEY = \$env:LANCHAT_UPDATER_PUBLIC_KEY/);
-    assert.match(draft, /LANCHAT_UPDATE_PUBLIC_KEY = \$env:LANCHAT_ONLINE_UPDATER_PUBLIC_KEY/);
+  it('passes both public keys to the verify job so it can verify assets', () => {
+    const verify = job('verify');
+    assert.match(verify, /vars\.LANCHAT_UPDATER_PUBLIC_KEY/);
+    assert.match(verify, /vars\.LANCHAT_ONLINE_UPDATER_PUBLIC_KEY/);
+    assert.match(verify, /LANCHAT_UPDATE_PUBLIC_KEY = \$env:LANCHAT_UPDATER_PUBLIC_KEY/);
+    assert.match(verify, /LANCHAT_UPDATE_PUBLIC_KEY = \$env:LANCHAT_ONLINE_UPDATER_PUBLIC_KEY/);
+    assert.match(verify, /RELEASE_VERSION/);
   });
 
   it('pins the Android certificate instead of trusting the APK signature alone', () => {
@@ -204,5 +226,57 @@ describe('release workflow edition isolation', () => {
     assert.ok(names.includes('lan-chat-server-linux-x86_64'));
     assert.ok(names.includes('lan-chat-backup-linux-x86_64'));
     assert.ok(names.includes('LANChat-Android-arm64.apk'));
+  });
+});
+
+describe('release workflow privilege separation', () => {
+  it('lets only the draft job write, and never in a job that builds or installs code', () => {
+    const writers = jobNames().filter((name) => /contents:\s*write/.test(job(name)));
+    assert.deepEqual(writers, ['draft'], 'only the draft job may hold a write-capable token');
+    assert.match(workflow, /^permissions:\n {2}contents: read\n/m, 'the workflow default must stay read-only');
+    for (const name of jobNames()) {
+      const body = job(name);
+      if (!/github\.token|GH_TOKEN/.test(body)) continue;
+      assert.equal(name, 'draft', `${name} must not receive the repository token`);
+    }
+    const draft = job('draft');
+    for (const banned of ['cargo ', 'pnpm ', 'npm ', 'gradle', 'package-', 'verify-release-assets']) {
+      assert.ok(!draft.includes(banned), `the write-capable job must not run \`${banned.trim()}\``);
+    }
+    // The verifier is compiled from third-party crates, so it lives in a read-only job.
+    assert.match(job('verify'), /cargo build --locked -p lan-chat-release-verify/);
+    assert.ok(!/GH_TOKEN|github\.token/.test(job('verify')), 'the verify job must not receive the token');
+  });
+
+  it('keeps signing keys out of every job that compiles or installs the application', () => {
+    const keyed = jobNames().filter((name) => /PRIVATE_KEY/.test(job(name)));
+    assert.deepEqual(keyed.sort(), ['sign-desktop', 'sign-sums-lan', 'sign-sums-online']);
+    for (const name of keyed) {
+      const body = job(name);
+      for (const banned of ['cargo ', 'package-', 'pnpm --dir frontend', 'gradle']) {
+        assert.ok(!body.includes(banned), `${name} holds a key and must not run \`${banned.trim()}\``);
+      }
+    }
+    const build = job('desktop');
+    assert.ok(!build.includes('secrets.'), 'the desktop build job must not read any secret');
+    assert.ok(!/^\s+environment:/m.test(build), 'the desktop build job must not resolve an Environment');
+    const signing = job('sign-desktop');
+    assert.match(signing, /name: desktop-build-\$\{\{ matrix\.edition \}\}/);
+    assert.match(signing, /finally \{\s*Remove-Item -LiteralPath \$keyFile/, 'the key file must go in a finally block');
+    assert.ok(!/exit \$LASTEXITCODE/.test(signing.slice(signing.indexOf('try {'))), 'exit would skip cleanup; throw instead');
+  });
+
+  it('checks out the release tag without persisted credentials and restores no build cache', () => {
+    const checkouts = [...workflow.matchAll(/^ {6}- uses: actions\/checkout@\S+.*\n {8}with:\n((?: {10}.*\n)+)/gm)];
+    assert.equal(
+      checkouts.length,
+      (workflow.match(/actions\/checkout@/g) ?? []).length,
+      'every checkout needs a with: block'
+    );
+    for (const [, withBlock] of checkouts) {
+      assert.match(withBlock, /ref: refs\/tags\/\$\{\{ env\.RELEASE_TAG \}\}/, 'a job would run code that is not the tag');
+      assert.match(withBlock, /persist-credentials: false/);
+    }
+    assert.ok(!workflow.includes('rust-cache'), 'release builds must not restore a cache written by CI runs');
   });
 });

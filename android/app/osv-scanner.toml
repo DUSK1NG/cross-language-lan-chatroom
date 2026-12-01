@@ -1,0 +1,44 @@
+# OSV exemptions for android/app/gradle.lockfile, by advisory ID. osv-scanner reads the config next to
+# the lockfile it scans, so the repository-root osv-scanner.toml does not apply here.
+# Review each entry before its effectiveUntil date.
+
+# Scanned since review A10. Each entry except the last names a package version whose only
+# configuration in the lockfile is `androidLintTool`, the Android Gradle Plugin's own lint tool.
+# It runs on the build machine and is not packaged into the APK. Its versions follow the Android
+# Gradle Plugin, so the fix is an AGP upgrade; recheck at the next AGP bump or before expiry.
+[[IgnoredVulns]]
+id = "GHSA-xxph-c9ww-hj94"
+effectiveUntil = 2027-02-28
+reason = "guava 33.4.0-jre is only in androidLintTool (build-time lint). The app's test classpaths resolve guava 33.7.2-jre."
+
+[[IgnoredVulns]]
+id = "GHSA-j288-q9x7-2f5v"
+effectiveUntil = 2027-02-28
+reason = "commons-lang3 3.16.0 is only in androidLintTool (build-time lint, not packaged in the APK)."
+
+[[IgnoredVulns]]
+id = "GHSA-7r82-7xv7-xcpj"
+effectiveUntil = 2027-02-28
+reason = "httpclient 4.5.6 is only in androidLintTool (build-time lint, not packaged in the APK)."
+
+[[IgnoredVulns]]
+id = "GHSA-wg6q-6289-32hp"
+effectiveUntil = 2027-02-28
+reason = "bcpkix-jdk18on 1.80.2 is only in androidLintTool (build-time lint, not packaged in the APK)."
+
+[[IgnoredVulns]]
+id = "GHSA-9pwp-9qqc-pr26"
+effectiveUntil = 2027-02-28
+reason = "bcprov-jdk18on 1.80.2 is only in androidLintTool (build-time lint, not packaged in the APK). The app's test classpaths resolve 1.86."
+
+[[IgnoredVulns]]
+id = "GHSA-qp49-qgx5-5m26"
+effectiveUntil = 2027-02-28
+reason = "bcprov-jdk18on 1.80.2 is only in androidLintTool (build-time lint, not packaged in the APK). The app's test classpaths resolve 1.86."
+
+# play-services-basement 18.0.0 appears only on *CompileClasspath configurations. The runtime
+# classpaths, which decide what is packaged, resolve 18.3.0.
+[[IgnoredVulns]]
+id = "GHSA-cm6r-892j-jv2g"
+effectiveUntil = 2027-02-28
+reason = "play-services-basement 18.0.0 is only on compile classpaths; releaseRuntimeClasspath resolves 18.3.0, which is what the APK packages."

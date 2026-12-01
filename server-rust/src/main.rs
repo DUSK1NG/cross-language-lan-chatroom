@@ -518,7 +518,11 @@ async fn main() -> Result<()> {
             if let Err(error) =
                 serve(socket, address, preauth, tls, online, auth, slots, database).await
             {
-                eprintln!("connection {address}: {error:#}");
+                // 客户端自己先断开（关 App、切换网络）不是故障，别刷服务端日志；
+                // 这只影响日志，serve 里已经按预认证失败计数和封禁。
+                if !is_peer_disconnect_chain(&error) {
+                    eprintln!("connection {address}: {error:#}");
+                }
             }
         });
     }
@@ -548,6 +552,25 @@ fn is_transient_accept_error(error: &io::Error) -> bool {
         return true;
     }
     false
+}
+
+/// serve 的整条错误链里是否有「对端先断开」。
+fn is_peer_disconnect_chain(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<io::Error>())
+        .any(is_peer_disconnect)
+}
+
+/// 对端在认证帧到达前主动断开：Windows 上常见 10053/10054，其它平台是 EOF 或复位。
+fn is_peer_disconnect(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::BrokenPipe
+    ) || (cfg!(windows) && matches!(error.raw_os_error(), Some(10053 | 10054 | 10058)))
 }
 
 pub(crate) async fn accept_client(

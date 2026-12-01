@@ -240,7 +240,7 @@ impl Client {
         );
         let plain = crypto
             .mls
-            .unprotect(&envelope.group_id, &STANDARD.decode(envelope.ciphertext)?)?;
+            .unprotect(&envelope.group_id, &STANDARD.decode(envelope.ciphertext)?, &message.user_code)?;
         let manifest: Manifest = serde_json::from_slice(&plain)?;
         manifest.check()?;
         ensure!(
@@ -313,7 +313,7 @@ impl Client {
                 .lock()
                 .expect("MLS state")
                 .mls
-                .add(&group, &STANDARD.decode(package.key_package)?)?;
+                .add(&group, &STANDARD.decode(package.key_package)?, member)?;
             network
                 .request(Message {
                     kind: "mls.group.proposal".into(),

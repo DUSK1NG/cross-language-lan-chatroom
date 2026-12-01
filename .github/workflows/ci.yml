@@ -147,6 +147,7 @@ jobs:
           scan-args: |-
             --lockfile=Cargo.lock
             --lockfile=android/transport-rust/Cargo.lock
+            --lockfile=android/app/gradle.lockfile
             --lockfile=frontend/pnpm-lock.yaml
             --lockfile=tools/release-signing/pnpm-lock.yaml
 
