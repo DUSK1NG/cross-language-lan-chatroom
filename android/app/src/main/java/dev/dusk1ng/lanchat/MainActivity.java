@@ -264,6 +264,7 @@ public final class MainActivity extends Activity {
     private boolean groupAttachmentsAvailable;
     private boolean botSettingsAvailable;
     private boolean botKeySyncAvailable;
+    private boolean botPersonaSyncAvailable;
     private Contact groupDetails;
     private boolean directorySelected;
     private LinearLayout messages;
@@ -689,6 +690,7 @@ public final class MainActivity extends Activity {
                 boolean supportsGroupAttachments = supports(capabilities, "online-group-attachments-v1");
                 boolean supportsBotSettings = supports(capabilities, "online-bot-settings-v1");
                 boolean supportsBotKeySync = supports(capabilities, "online-bot-key-sync-v1");
+                boolean supportsBotPersonaSync = supports(capabilities, "online-bot-persona-sync-v1");
                 main.post(() -> {
                     if (isDestroyed() || generation != attempt) {
                         closeConnection(session);
@@ -722,6 +724,7 @@ public final class MainActivity extends Activity {
                     groupAttachmentsAvailable = supportsGroupAttachments;
                     botSettingsAvailable = supportsBotSettings;
                     botKeySyncAvailable = supportsBotKeySync;
+                    botPersonaSyncAvailable = supportsBotPersonaSync;
                     authenticating = false;
                     reconnectDelay = 2000;
                     if (firstLogin) {
@@ -3736,6 +3739,13 @@ public final class MainActivity extends Activity {
         private final Button saveAccount;
         private long revision = -1;
         private boolean busy;
+        private final TextView personaStatus = label("", 13, MUTED);
+        private EditText personaId;
+        private EditText personaBot;
+        private EditText personaPrompt;
+        private EditText personaError;
+        private String personaLoaded;
+        private long personaRevision;
 
         BotSettings(LinearLayout body) {
             body.setPadding(0, dp(14), 0, dp(16));
@@ -3784,6 +3794,122 @@ public final class MainActivity extends Activity {
             addSpaced(body, accountActions, 16);
             status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
             addSpaced(body, status, 8);
+            if (botPersonaSyncAvailable) personaCard(body);
+        }
+
+        private void personaCard(LinearLayout body) {
+            LinearLayout card = column();
+            card.setPadding(dp(12), dp(4), dp(12), dp(12));
+            card.setBackground(card(WHITE, 18));
+            addSpaced(body, card, 16);
+            addSpaced(card, label("账号人格", 16, INK), 12);
+            addSpaced(card, label("人格保存在账号里，由 AstrBot 插件在下一个同步周期写入 AstrBot。"
+                    + "人格编号不要与 AstrBot 里已有的人格重名，否则插件会拒绝写入。"
+                    + "保存时提示版本冲突，请先读取列表并重新读取该人格。", 13, MUTED), 6);
+            int plain = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+            int multiline = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE;
+            personaId = botField(card, "人格编号", plain);
+            personaBot = botField(card, "机器人账号编号", plain);
+            personaPrompt = botField(card, "系统提示词", multiline);
+            personaError = botField(card, "自定义出错回复", multiline);
+            LinearLayout actions = new LinearLayout(MainActivity.this);
+            for (Button action : new Button[]{button("读取列表", false, this::personaList),
+                    button("保存到账号", true, this::personaSave), button("从账号删除", false, this::personaDelete)}) {
+                controls.add(action);
+                tabAction(actions, action);
+            }
+            controls.addAll(List.of(personaId, personaBot, personaPrompt, personaError));
+            addSpaced(card, actions, 8);
+            personaStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+            addSpaced(card, personaStatus, 8);
+        }
+
+        private ChatConnection personaSession() {
+            ChatConnection session = connection;
+            if (session == null) personaStatus.setText("连接尚未恢复，请稍后重试");
+            return session;
+        }
+
+        private void personaList() {
+            ChatConnection session = personaSession();
+            if (session == null) return;
+            run(() -> session.request(packet("bot_persona_list")), response -> {
+                JSONArray values = new JSONArray(response.getString("content"));
+                if (values.length() == 0) {
+                    personaStatus.setText("账号里还没有人格，填写后保存即可新建");
+                    return;
+                }
+                String[] ids = new String[values.length()];
+                String[] options = new String[ids.length];
+                for (int i = 0; i < ids.length; i++) {
+                    JSONObject entry = values.getJSONObject(i);
+                    ids[i] = entry.getString("persona_id");
+                    options[i] = ids[i] + " · 机器人 " + entry.getString("bot_user_code");
+                }
+                personaStatus.setText("");
+                new AlertDialog.Builder(MainActivity.this).setTitle("选择账号人格")
+                        .setItems(options, (dialog, index) -> personaGet(ids[index]))
+                        .setNegativeButton("取消", null).show();
+            }, personaStatus, "正在读取账号人格列表…");
+        }
+
+        private void personaGet(String id) {
+            ChatConnection session = personaSession();
+            if (session == null) return;
+            run(() -> session.request(packet("bot_persona_get")
+                    .put("content", AccountPersona.reference(id).toString())), response -> {
+                JSONObject persona = new JSONObject(response.getString("content"));
+                personaId.setText(persona.getString("persona_id"));
+                personaBot.setText(persona.getString("bot_user_code"));
+                personaPrompt.setText(persona.getString("system_prompt"));
+                personaError.setText(persona.getString("custom_error_message"));
+                personaLoaded = id;
+                personaRevision = response.getLong("revision");
+                personaStatus.setText("已读取账号人格");
+            }, personaStatus, "正在读取账号人格…");
+        }
+
+        private void personaSave() {
+            ChatConnection session = personaSession();
+            if (session == null) return;
+            String id = personaId.getText().toString();
+            JSONObject request;
+            try {
+                request = AccountPersona.saveRequest(id, personaBot.getText().toString().trim(),
+                        personaPrompt.getText().toString(), personaError.getText().toString(),
+                        id.equals(personaLoaded) ? personaRevision : 0);
+            } catch (IllegalArgumentException error) {
+                personaStatus.setText(error.getMessage());
+                return;
+            } catch (JSONException error) {
+                personaStatus.setText("人格格式无效");
+                return;
+            }
+            run(() -> session.request(request), response -> {
+                personaLoaded = id;
+                personaRevision = response.getLong("revision");
+                personaStatus.setText("已保存到账号，AstrBot 插件会在下一个同步周期写入");
+            }, personaStatus, "正在保存账号人格…");
+        }
+
+        private void personaDelete() {
+            String id = personaId.getText().toString();
+            if (id.isEmpty()) {
+                personaStatus.setText("请填写要删除的人格编号");
+                return;
+            }
+            new AlertDialog.Builder(MainActivity.this).setTitle("从账号删除人格？")
+                    .setMessage("将删除账号里的「" + id + "」。AstrBot 里已写入的同名人格不会被删除。")
+                    .setNegativeButton("取消", null)
+                    .setPositiveButton("删除", (dialog, which) -> {
+                        ChatConnection session = personaSession();
+                        if (session == null) return;
+                        run(() -> session.request(packet("bot_persona_delete")
+                                .put("content", AccountPersona.reference(id).toString())), response -> {
+                            personaLoaded = null;
+                            personaStatus.setText("已从账号删除");
+                        }, personaStatus, "正在删除账号人格…");
+                    }).show();
         }
 
         private String title(AstrBot.Resource resource) {
