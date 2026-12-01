@@ -18,6 +18,8 @@ const WELCOME_CONFLICT: Rejected = Rejected("MLS group welcome conflict");
 const ROOM_DENIED: Rejected = Rejected("MLS control frame must be sent from its own room");
 const STORAGE_FULL: Rejected = Rejected("MLS control frame storage limit reached");
 const GROUP_LIMIT: Rejected = Rejected("MLS group limit reached");
+const PROPOSAL_ACTION_MISSING: Rejected = Rejected("MLS group proposal requires an action");
+const WELCOME_GROUP_MISSING: Rejected = Rejected("MLS group welcome requires an existing group");
 
 // The client opens one MLS group per attachment upload ("lan-chat-attachment/" + 64 hex
 // characters, proposal ids "<uuid>-m<n>"), so these ids stay under 100 bytes.
@@ -133,29 +135,24 @@ impl Hub {
 
         match command.kind.as_str() {
             "mls.group.proposal" => {
-                let strict = !command.action.is_empty() || !command.target_user_code.is_empty();
                 let action = command.action.trim().to_ascii_lowercase();
-                let target = if strict {
-                    ensure!(
-                        matches!(action.as_str(), "add" | "remove"),
-                        Rejected("Invalid MLS group proposal")
-                    );
-                    let target = user_code(&command.target_user_code)?;
-                    ensure!(
-                        action != "add" || self.mls_access(peer, &target, &room)?,
-                        Rejected("MLS group proposal access denied")
-                    );
-                    target
-                } else {
-                    String::new()
-                };
+                ensure!(!action.is_empty(), PROPOSAL_ACTION_MISSING);
+                ensure!(
+                    matches!(action.as_str(), "add" | "remove"),
+                    Rejected("Invalid MLS group proposal")
+                );
+                let target = user_code(&command.target_user_code)?;
+                ensure!(
+                    action != "add" || self.mls_access(peer, &target, &room)?,
+                    Rejected("MLS group proposal access denied")
+                );
                 if let Some(members) =
                     control.propose(&mut self.store, &author, &action, &target)?
                 {
                     self.mls_broadcast(
                         id,
                         &room,
-                        strict.then_some(members),
+                        Some(members),
                         Message {
                             command_id: String::new(),
                             proposal: command.proposal.clone(),
@@ -189,24 +186,21 @@ impl Hub {
             }
             "mls.group.welcome" => {
                 let target = user_code(&command.target_user_code)?;
-                let strict = group(&self.store.0, &command.group_id)?.is_some();
+                ensure!(
+                    group(&self.store.0, &command.group_id)?.is_some(),
+                    WELCOME_GROUP_MISSING
+                );
                 ensure!(
                     self.mls_access(peer, &target, &room)?,
                     Rejected("MLS group welcome access denied")
                 );
-                let digest = if strict {
-                    hash(&command.welcome)
-                } else {
-                    String::new()
-                };
+                let digest = hash(&command.welcome);
                 ensure!(
-                    !strict
-                        || (!command.proposal_id.is_empty()
-                            && command.welcome_digest.eq_ignore_ascii_case(&digest)),
+                    !command.proposal_id.is_empty()
+                        && command.welcome_digest.eq_ignore_ascii_case(&digest),
                     Rejected("MLS group welcome access denied")
                 );
-                let inserted =
-                    control.welcome(&mut self.store, &author, &target, strict, &digest)?;
+                let inserted = control.welcome(&mut self.store, &author, &target, &digest)?;
                 response.target_user_code = target.clone();
                 response.welcome_digest = command.welcome_digest.clone();
                 if let Some(target) = self.codes.get(&target).copied() {
@@ -303,7 +297,6 @@ impl Control<'_> {
         target: &str,
     ) -> Result<Option<Vec<String>>> {
         let cmd = self.command;
-        let strict = !action.is_empty();
         ensure!(
             !cmd.proposal_id.is_empty(),
             Rejected("Invalid MLS proposal ID")
@@ -315,8 +308,7 @@ impl Control<'_> {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = open_group(&tx, &cmd.group_id, self.room, PROPOSAL_CONFLICT)?;
         let mut members = members(&tx, &cmd.group_id)?;
-        ensure!(strict || members.is_empty(), MEMBER_REQUIRED);
-        if strict && action == "add" && members.is_empty() && current < 0 {
+        if action == "add" && members.is_empty() && current < 0 {
             purge_expired(&tx, &cmd.group_id)?;
             let groups: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM mls_group_members WHERE user_code=? AND joined_epoch=0",
@@ -332,7 +324,7 @@ impl Control<'_> {
             members.push(author.into());
         }
         ensure!(
-            !strict || members.iter().any(|member| member == author),
+            members.iter().any(|member| member == author),
             MEMBER_REQUIRED
         );
         let existing: Option<(String, String, String)> = tx.query_row(
@@ -342,7 +334,7 @@ impl Control<'_> {
         ).optional()?;
         if let Some((data, old_action, old_target)) = existing {
             ensure!(
-                data == cmd.proposal && (!strict || (old_action == action && old_target == target)),
+                data == cmd.proposal && old_action == action && old_target == target,
                 PROPOSAL_CONFLICT
             );
             return Ok(None);
@@ -365,7 +357,7 @@ impl Control<'_> {
              (group_id,epoch,proposal_id,proposal_data,proposal_digest,action,target_code,member_snapshot,created_at)
              VALUES (?,?,?,?,?,?,?,?,?)",
             params![cmd.group_id, self.epoch, cmd.proposal_id, cmd.proposal, digest,
-                if strict { action } else { "add" }, target, serde_json::to_string(&members)?, now()],
+                action, target, serde_json::to_string(&members)?, now()],
         )?;
         tx.commit()?;
         Ok(Some(members))
@@ -443,41 +435,32 @@ impl Control<'_> {
         Ok(Some(members))
     }
 
-    fn welcome(
-        &self,
-        store: &mut Store,
-        author: &str,
-        target: &str,
-        strict: bool,
-        digest: &str,
-    ) -> Result<bool> {
+    fn welcome(&self, store: &mut Store, author: &str, target: &str, digest: &str) -> Result<bool> {
         let cmd = self.command;
         opaque(&cmd.welcome, "Invalid MLS group welcome")?;
         let tx = store
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = open_group(&tx, &cmd.group_id, self.room, WELCOME_CONFLICT)?;
-        if strict {
-            ensure!(current == self.epoch, WELCOME_CONFLICT);
-            ensure!(
-                members(&tx, &cmd.group_id)?
-                    .iter()
-                    .any(|member| member == author),
-                MEMBER_REQUIRED
-            );
-            let committed = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM mls_group_epochs e
-                 JOIN mls_group_proposals p ON e.group_id=p.group_id AND e.epoch=p.epoch AND e.proposal_id=p.proposal_id
-                 WHERE e.group_id=? AND e.epoch=? AND e.proposal_id=? AND p.action='add' AND p.target_code=?)",
-                params![cmd.group_id, self.epoch, cmd.proposal_id, target],
-                |row| row.get::<_, bool>(0),
-            )?;
-            ensure!(
-                committed,
-                Rejected("MLS group welcome requires a matching add commit")
-            );
-        }
-        let proposal = if strict { &cmd.proposal_id } else { "" };
+        ensure!(current == self.epoch, WELCOME_CONFLICT);
+        ensure!(
+            members(&tx, &cmd.group_id)?
+                .iter()
+                .any(|member| member == author),
+            MEMBER_REQUIRED
+        );
+        let committed = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM mls_group_epochs e
+             JOIN mls_group_proposals p ON e.group_id=p.group_id AND e.epoch=p.epoch AND e.proposal_id=p.proposal_id
+             WHERE e.group_id=? AND e.epoch=? AND e.proposal_id=? AND p.action='add' AND p.target_code=?)",
+            params![cmd.group_id, self.epoch, cmd.proposal_id, target],
+            |row| row.get::<_, bool>(0),
+        )?;
+        ensure!(
+            committed,
+            Rejected("MLS group welcome requires a matching add commit")
+        );
+        let proposal = cmd.proposal_id.as_str();
         let existing: Option<(String, String, String)> = tx.query_row(
             "SELECT welcome,proposal_id,welcome_digest FROM mls_group_welcomes WHERE group_id=? AND epoch=? AND target_code=?",
             params![cmd.group_id, self.epoch, target],
@@ -494,7 +477,7 @@ impl Control<'_> {
         tx.execute(
             "INSERT INTO mls_group_welcomes (group_id,epoch,target_code,welcome,proposal_id,welcome_digest,accepted,created_at)
              VALUES (?,?,?,?,?,?,?,?)",
-            params![cmd.group_id, self.epoch, target, cmd.welcome, proposal, digest, !strict, now()],
+            params![cmd.group_id, self.epoch, target, cmd.welcome, proposal, digest, false, now()],
         )?;
         tx.commit()?;
         Ok(true)
@@ -942,6 +925,58 @@ mod scope_tests {
             .unwrap();
         assert_eq!(left, ["fresh", "waiting"]);
         assert_eq!(count(&f.hub, "mls_group_proposals"), 2);
+    }
+
+    #[test]
+    fn frames_without_an_owning_group_creator_are_rejected() {
+        let mut f = fixture();
+        let legacy_proposal = Message {
+            proposal: "AAAA".into(),
+            ..frame("mls.group.proposal", "alpha", GROUP)
+        };
+        rejected(
+            f.hub.mls(f.alice, &legacy_proposal),
+            PROPOSAL_ACTION_MISSING,
+        );
+        let legacy_welcome = Message {
+            target_user_code: "bob".into(),
+            welcome: "CCCC".into(),
+            welcome_digest: hash("CCCC"),
+            ..frame("mls.group.welcome", "alpha", GROUP)
+        };
+        rejected(f.hub.mls(f.alice, &legacy_welcome), WELCOME_GROUP_MISSING);
+        assert_eq!(count(&f.hub, "mls_groups"), 0);
+    }
+
+    #[test]
+    fn room_limit_rejects_a_user_with_no_stored_frames() {
+        let mut f = fixture();
+        f.hub
+            .mls(f.alice, &add_bob("alpha", GROUP, "AAAA"))
+            .unwrap();
+        // Another group in the room, with no member, holds all but 1000 bytes of the room cap.
+        f.hub
+            .store
+            .0
+            .execute_batch(&format!(
+                "INSERT INTO mls_groups (group_id,room,current_epoch) VALUES ('filler','alpha',0);
+                 INSERT INTO mls_group_epochs (group_id,epoch,proposal_id,commit_data,created_at)
+                 VALUES ('filler',0,'p',zeroblob({}),'2999-01-01T00:00:00Z');",
+                MAX_BYTES_PER_ROOM - 1000 - 4
+            ))
+            .unwrap();
+        let message = Message {
+            action: "add".into(),
+            target_user_code: "alice".into(),
+            proposal: "A".repeat(2000),
+            ..frame("mls.group.proposal", "alpha", "bob-group")
+        };
+        rejected(f.hub.mls(f.bob, &message), STORAGE_FULL);
+        let message = Message {
+            proposal: "A".repeat(900),
+            ..message
+        };
+        f.hub.mls(f.bob, &message).unwrap();
     }
 }
 
