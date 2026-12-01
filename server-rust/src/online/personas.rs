@@ -37,8 +37,8 @@ impl Online {
     }
 }
 
-fn persona_aad(owner: &str, persona_id: &str) -> String {
-    format!("lan-chat-astrbot-persona-v1\0{owner}\0{persona_id}")
+fn persona_aad(owner: &str, persona_id: &str, column: &str) -> String {
+    format!("lan-chat-astrbot-persona-v1\0{owner}\0{persona_id}\0{column}")
 }
 
 fn persona_ref(request: &Message) -> Result<BotPersonaRef> {
@@ -136,12 +136,17 @@ impl Store {
             )
             .optional()?
             .ok_or(Rejected("找不到该人格"))?;
-        let aad = persona_aad(owner, persona_id);
         let persona = BotPersona {
             persona_id: persona_id.into(),
             bot_user_code,
-            system_prompt: cipher.open_with_aad(&aad, system_prompt)?,
-            custom_error_message: cipher.open_with_aad(&aad, custom_error_message)?,
+            system_prompt: cipher.open_with_aad(
+                &persona_aad(owner, persona_id, "system_prompt"),
+                system_prompt,
+            )?,
+            custom_error_message: cipher.open_with_aad(
+                &persona_aad(owner, persona_id, "custom_error_message"),
+                custom_error_message,
+            )?,
         };
         Ok((revision, serde_json::to_string(&persona)?))
     }
@@ -184,9 +189,14 @@ impl Store {
             serde_json::to_vec(&reply)?.len() <= MAX_FRAME_BYTES - 1024,
             Rejected("人格内容编码后超过单帧长度")
         );
-        let aad = persona_aad(owner, &persona.persona_id);
-        let system_prompt = cipher.seal_with_aad(&aad, &persona.system_prompt)?;
-        let custom_error_message = cipher.seal_with_aad(&aad, &persona.custom_error_message)?;
+        let system_prompt = cipher.seal_with_aad(
+            &persona_aad(owner, &persona.persona_id, "system_prompt"),
+            &persona.system_prompt,
+        )?;
+        let custom_error_message = cipher.seal_with_aad(
+            &persona_aad(owner, &persona.persona_id, "custom_error_message"),
+            &persona.custom_error_message,
+        )?;
         if request.revision == 0 {
             let changed = self.0.execute(
                 "INSERT INTO online_bot_personas
@@ -360,6 +370,17 @@ mod tests {
             |row| row.get(0),
         )?;
         assert_eq!(plaintext_rows, 0);
+
+        fixture.online.store.0.execute(
+            "UPDATE online_bot_personas SET system_prompt=custom_error_message",
+            [],
+        )?;
+        assert_eq!(
+            fixture
+                .call(1, "bot_persona_fetch", "alice", 0, reference("工作助手"))
+                .kind,
+            "error"
+        );
         drop(fixture);
         std::fs::remove_file(database)?;
         Ok(())
@@ -389,8 +410,8 @@ mod tests {
         assert_eq!(
             fixture
                 .call(1, "bot_persona_get", "alice", 0, reference("p1"))
-                .kind,
-            "error"
+                .content,
+            "只能管理自己账号的人格"
         );
 
         assert_eq!(

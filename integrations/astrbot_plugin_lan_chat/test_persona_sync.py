@@ -50,22 +50,34 @@ def load_plugin():
 
 class FakePersonaManager:
     def __init__(self):
-        self.personas = []
+        self.folders = []
+        self.personas = [
+            SimpleNamespace(persona_id="default", folder_id=None),
+            SimpleNamespace(persona_id="管理员人格", folder_id=None),
+        ]
         self.calls = []
 
-    async def get_all_personas(self):
-        return [SimpleNamespace(persona_id=persona_id) for persona_id in self.personas]
+    async def get_all_folders(self):
+        return self.folders
 
-    async def create_persona(self, persona_id, system_prompt, custom_error_message=None):
-        self.personas.append(persona_id)
-        self.calls.append(("create", persona_id, system_prompt, custom_error_message))
+    async def create_folder(self, name):
+        folder = SimpleNamespace(name=name, folder_id=f"folder-{len(self.folders)}")
+        self.folders.append(folder)
+        return folder
+
+    async def get_all_personas(self):
+        return self.personas
+
+    async def create_persona(self, persona_id, system_prompt, custom_error_message=None, folder_id=None):
+        self.personas.append(SimpleNamespace(persona_id=persona_id, folder_id=folder_id))
+        self.calls.append(("create", persona_id, system_prompt, custom_error_message, folder_id))
 
     async def update_persona(self, persona_id, system_prompt=None, custom_error_message=None):
         self.calls.append(("update", persona_id, system_prompt, custom_error_message))
 
 
 class PersonaSyncTest(unittest.IsolatedAsyncioTestCase):
-    async def test_writes_only_when_revision_changes(self):
+    async def test_writes_only_when_revision_changes_and_only_to_its_own_folder(self):
         plugin = load_plugin()
         manager = FakePersonaManager()
         plugin.persona_manager = manager
@@ -78,16 +90,17 @@ class PersonaSyncTest(unittest.IsolatedAsyncioTestCase):
             asyncio.Queue(),
         )
         revision = 1
-        fetches = 0
+        fetched = []
 
         async def server(_writer, message):
-            nonlocal fetches
             if message["type"] == "bot_persona_index":
                 return {"type": "bot_persona_index", "content": json.dumps(
-                    [{"persona_id": "助手", "revision": revision}])}
-            fetches += 1
+                    [{"persona_id": persona_id, "revision": revision}
+                     for persona_id in ("助手", "default", "管理员人格")])}
+            persona_id = json.loads(message["content"])["persona_id"]
+            fetched.append(persona_id)
             return {"type": "bot_persona_fetch", "revision": revision, "content": json.dumps({
-                "persona_id": "助手", "bot_user_code": "botaa",
+                "persona_id": persona_id, "bot_user_code": "botaa",
                 "system_prompt": f"提示词{revision}", "custom_error_message": "",
             })}
 
@@ -97,11 +110,14 @@ class PersonaSyncTest(unittest.IsolatedAsyncioTestCase):
         revision = 2
         await platform.sync_owner_personas(None, "alice")
 
-        self.assertEqual(fetches, 2)
+        self.assertEqual(fetched.count("助手"), 2)
+        self.assertEqual([folder.name for folder in manager.folders], ["LAN Chat alice"])
         self.assertEqual(manager.calls, [
-            ("create", "助手", "提示词1", None),
+            ("create", "助手", "提示词1", None, "folder-0"),
             ("update", "助手", "提示词2", None),
         ])
+        self.assertNotIn(("alice", "default"), platform.persona_revisions)
+        self.assertNotIn(("alice", "管理员人格"), platform.persona_revisions)
 
 
 if __name__ == "__main__":

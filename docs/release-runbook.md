@@ -169,7 +169,7 @@ git push origin vX.Y.Z
 
 在 AstrBot 管理面板新增 LAN Chat 消息平台，填写服务器地址 `host`、端口 `port`、证书对应的主机名 `tls_name`、账号名 `username` 和用户代码 `user_code`。使用私有 CA 或局域网自签证书时，在 `certificate` 填写 AstrBot 所在机器可读的证书路径。在线模式需开启 `online`，填写已注册账号的密码和 `allowed_user_codes` 白名单。
 
-在线模式下，适配器按 `persona_sync_interval`（秒，默认 300，最小 60，0 关闭）向 `allowed_user_codes` 中的每个账号拉取授权给本机器人账号的人格，修订号变化时写入 AstrBot 的同名人格，不存在则创建。服务器需启用密钥文件。账号是这些人格的唯一来源，AstrBot 中对它们的修改会在账号里的修订号变化或适配器重启后被覆盖；账号里删除人格不会删除 AstrBot 中的同名人格。
+在线模式下，适配器按 `persona_sync_interval`（秒，默认 300，最小 60，0 关闭）向 `allowed_user_codes` 中的每个账号拉取授权给本机器人账号的人格，修订号变化时写入 AstrBot 中名为 `LAN Chat {账号用户代码}` 的人格文件夹：同名人格不存在则创建；已在该文件夹内则更新；同名人格在文件夹之外（例如系统的 `default` 或管理员自建的人格）则不改写，记录错误日志。服务器需启用密钥文件。账号是这些人格的唯一来源，AstrBot 中对文件夹内人格的修改会在账号里的修订号变化或适配器重启后被覆盖；账号里删除人格不会删除 AstrBot 中的同名人格。
 
 保存后在管理面板手动启用适配器。线上服务器已有配置时，运行 `sudo systemctl start lan-chat-astrbot.service` 手动启动，使用 `systemctl is-active lan-chat-astrbot.service` 检查状态。
 

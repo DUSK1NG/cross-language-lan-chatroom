@@ -267,27 +267,42 @@ class LanChatPlatform(Platform):
                 logger.error(f"LAN Chat: persona {persona_id} from {owner} failed: {fetched['content']}")
                 continue
             try:
-                await self.write_persona(json.loads(fetched["content"]))
+                await self.write_persona(owner, json.loads(fetched["content"]))
             except Exception:
                 logger.exception(f"LAN Chat: writing persona {persona_id} from {owner} failed")
                 continue
             self.persona_revisions[(owner, persona_id)] = fetched["revision"]
 
-    async def write_persona(self, persona: dict):
+    async def write_persona(self, owner: str, persona: dict):
         if persona_manager is None:
             raise RuntimeError("AstrBot persona manager is unavailable: the LAN Chat plugin is not loaded")
         persona_id = persona["persona_id"]
         error_message = persona["custom_error_message"] or None
-        if any(existing.persona_id == persona_id for existing in await persona_manager.get_all_personas()):
+        folder_name = f"LAN Chat {owner}"
+        folder = next(
+            (folder for folder in await persona_manager.get_all_folders() if folder.name == folder_name), None
+        )
+        if folder is None:
+            folder = await persona_manager.create_folder(folder_name)
+        existing = next(
+            (existing for existing in await persona_manager.get_all_personas() if existing.persona_id == persona_id),
+            None,
+        )
+        if existing is None:
+            await persona_manager.create_persona(
+                persona_id,
+                persona["system_prompt"],
+                custom_error_message=error_message,
+                folder_id=folder.folder_id,
+            )
+        elif existing.folder_id == folder.folder_id:
             await persona_manager.update_persona(
                 persona_id,
                 system_prompt=persona["system_prompt"],
                 custom_error_message=error_message,
             )
         else:
-            await persona_manager.create_persona(
-                persona_id, persona["system_prompt"], custom_error_message=error_message
-            )
+            raise RuntimeError(f"AstrBot persona {persona_id} is not managed by LAN Chat for {owner}")
 
     def receive(self, data: dict) -> bool:
         kind = data["type"]
