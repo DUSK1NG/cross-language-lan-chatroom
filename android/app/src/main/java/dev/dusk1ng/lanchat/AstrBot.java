@@ -86,9 +86,9 @@ final class AstrBot {
                 String apiBase = text(fields, "api_base");
                 String apiKey = text(fields, "api_key");
                 URI uri = parseUri(apiBase, "模型 API 地址无效");
-                if (!("http".equalsIgnoreCase(uri.getScheme()) || "https".equalsIgnoreCase(uri.getScheme()))
-                        || uri.getHost() == null || uri.getUserInfo() != null) {
-                    throw new IOException("模型 API 地址须为 HTTP(S) 地址");
+                // AstrBot sends the model API key to this address, so plain http would expose it.
+                if (!"https".equalsIgnoreCase(uri.getScheme()) || uri.getHost() == null || uri.getUserInfo() != null) {
+                    throw new IOException("模型 API 地址须为 HTTPS 地址");
                 }
                 JSONObject config = create ? new JSONObject().put("id", id).put("provider", "openai")
                         .put("type", "openai_chat_completion").put("provider_type", "chat_completion")

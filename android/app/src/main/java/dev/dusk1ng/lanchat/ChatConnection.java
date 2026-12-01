@@ -159,7 +159,16 @@ final class ChatConnection implements Closeable {
         int length = TransportCodec.readFrameLength(readHeader);
         byte[] payload = new byte[length];
         input.readFully(payload);
-        return new JSONObject(TransportCodec.decodePayload(payload));
+        return parse(TransportCodec.decodePayload(payload));
+    }
+
+    static JSONObject parse(String text) throws IOException, JSONException {
+        try {
+            return new JSONObject(text);
+        } catch (StackOverflowError error) {
+            // org.json parses recursively: a deeply nested frame must end the connection, not the process.
+            throw new IOException("服务器消息无效", error);
+        }
     }
 
     boolean completeRequest(JSONObject response) throws JSONException {

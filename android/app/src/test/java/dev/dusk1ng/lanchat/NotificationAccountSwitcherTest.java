@@ -29,6 +29,15 @@ public class NotificationAccountSwitcherTest {
     }
 
     @Test
+    public void onlyTheSavedCredentialsCountAsAnExpiredLogin() {
+        assertTrue(AccountSwitchPolicy.isSavedLogin("alice", "secret", "ALICE", "secret"));
+        // Same user, mistyped password: not an expired session.
+        assertFalse(AccountSwitchPolicy.isSavedLogin("alice", "secret", "alice", "secrte"));
+        assertFalse(AccountSwitchPolicy.isSavedLogin("alice", "secret", "bob", "secret"));
+        assertFalse(AccountSwitchPolicy.isSavedLogin(null, null, "alice", "secret"));
+    }
+
+    @Test
     public void missingSavedOrNewAccountNeverTriggersCleanup() {
         assertFalse(AccountSwitchPolicy.shouldClean(null, "bob"));
         assertFalse(AccountSwitchPolicy.shouldClean("alice", null));

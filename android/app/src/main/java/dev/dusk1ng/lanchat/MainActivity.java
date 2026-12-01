@@ -9,6 +9,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.Dialog;
 import android.content.ClipData;
+import android.content.ClipDescription;
 import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -43,6 +44,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PersistableBundle;
 import android.provider.OpenableColumns;
 import android.text.Editable;
 import android.text.InputType;
@@ -63,7 +65,9 @@ import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
 import android.view.View;
 import android.view.ViewTreeObserver;
+import android.view.Window;
 import android.view.WindowInsets;
+import android.view.WindowManager;
 import android.view.WindowInsetsController;
 import android.view.animation.DecelerateInterpolator;
 import android.view.animation.OvershootInterpolator;
@@ -101,6 +105,9 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.ConnectException;
+import java.net.SocketTimeoutException;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -126,6 +133,8 @@ import java.util.function.Consumer;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.regex.Pattern;
+
+import javax.net.ssl.SSLHandshakeException;
 
 public final class MainActivity extends Activity {
     private static final int IMAGE_PICK = 1;
@@ -508,6 +517,7 @@ public final class MainActivity extends Activity {
         getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(PAPER));
         getWindow().setStatusBarColor(PAPER);
         getWindow().setNavigationBarColor(PAPER);
+        applyPrivacy(getWindow());
         if (state != null) {
             pendingImagePeer = state.getString("imagePeer");
             pendingImageGroup = state.getBoolean("imageGroup");
@@ -528,7 +538,7 @@ public final class MainActivity extends Activity {
             if (savedAccount != null) username = savedAccount.username();
             showLogin(savedAccount == null ? "" : "正在恢复登录…");
         } catch (java.security.GeneralSecurityException | IOException | JSONException error) {
-            showLogin("无法读取已保存登录，请重新登录 · " + error.getMessage());
+            showLogin("无法读取已保存登录，请重新登录");
         }
     }
 
@@ -687,7 +697,7 @@ public final class MainActivity extends Activity {
                         ++generation;
                         authenticating = false;
                         closeConnection(session);
-                        showLogin("无法保存登录 · " + error.getMessage());
+                        showLogin("无法保存登录 · " + errorText(error));
                         return;
                     }
                     savedAccount = new SessionCredentials.Credentials(accountName, password);
@@ -745,7 +755,7 @@ public final class MainActivity extends Activity {
                             receive(packet);
                         } catch (JSONException | IOException error) {
                             disconnect();
-                            showConnectionStatus("服务器消息处理失败 · " + error.getMessage());
+                            showConnectionStatus("服务器消息处理失败 · " + errorText(error));
                         }
                     });
                 }
@@ -754,18 +764,27 @@ public final class MainActivity extends Activity {
                     if (isDestroyed() || generation != attempt) return;
                     disconnect();
                     if (error instanceof ChatConnection.AuthenticationException) {
+                        // Only a rejected saved login is an expired session; a mistyped manual login keeps local data.
+                        boolean expiredLogin = savedAccount != null && AccountSwitchPolicy.isSavedLogin(
+                                savedAccount.username(), savedAccount.password(), name, password);
+                        String expired = !expiredLogin ? null
+                                : ownCode != null ? ownCode : preferences().getString(MessagePushService.ACCOUNT, null);
+                        int unsent = expired == null ? 0 : unsentCount(expired);
                         syncNotificationsBeforeLogout();
                         clearSession();
                         forgetAccount();
-                        showLogin("登录已失效，请重新登录 · " + error.getMessage());
+                        if (expired != null) clearLocalDataOrWarn(expired);
+                        if (!expiredLogin) showLogin("用户名或密码不正确");
+                        else showLogin(unsent == 0 ? "登录已失效，请重新登录"
+                                : "登录已失效，" + unsent + " 条未发送消息已从本机删除，请重新登录");
                     } else if (error instanceof JSONException) {
-                        showConnectionStatus("服务器登录响应无效 · " + error.getMessage());
+                        showConnectionStatus("服务器登录响应无效");
                     } else if (savedAccount != null && foreground) {
                         showConnectionStatus("连接中断，正在重连…");
                         main.postDelayed(reconnect, reconnectDelay);
                         reconnectDelay = Math.min(reconnectDelay * 2, 30000);
                     } else {
-                        showLogin("连接失败 · " + error.getMessage());
+                        showLogin("连接失败 · " + errorText(error));
                     }
                 });
             }
@@ -1182,13 +1201,13 @@ public final class MainActivity extends Activity {
                     try {
                         reply.accept(response);
                     } catch (JSONException error) {
-                        toast("服务器响应无效 · " + error.getMessage());
+                        toast("服务器响应无效");
                     }
                 });
             } catch (IOException | JSONException error) {
                 main.post(() -> {
                     if (!isDestroyed() && connection == session && (source == null || page == source)) {
-                        toast(error.getMessage());
+                        toast(errorText(error));
                     }
                 });
             }
@@ -1654,7 +1673,7 @@ public final class MainActivity extends Activity {
                     showProfile(Profile.read(response.getJSONObject("profile")), back, false);
                 }, "profile", changes);
             } catch (JSONException error) {
-                name.setError(error.getMessage());
+                name.setError(errorText(error));
             }
         }));
         dialog.show();
@@ -1886,7 +1905,7 @@ public final class MainActivity extends Activity {
                     return;
                 }
             } catch (JSONException error) {
-                toast("无法保存待发送消息 · " + error.getMessage());
+                toast("无法保存待发送消息");
                 return;
             }
             pendingTexts.put(id, pending);
@@ -2310,7 +2329,7 @@ public final class MainActivity extends Activity {
                 if (!peer.group()) contacts.putIfAbsent(key(peer.code()), peer);
                 addMessage(peer.code(), new ChatMessage(id, ownCode, username, text, 0, time, "failed", 0, false, null), false);
             } catch (JSONException | DateTimeParseException error) {
-                toast("无法恢复待发送消息 " + id + " · " + error.getMessage());
+                toast("无法恢复待发送消息 " + id + " · " + errorText(error));
             }
         }
     }
@@ -2335,7 +2354,7 @@ public final class MainActivity extends Activity {
                 main.post(() -> {
                     if (connection != session || !pendingTexts.containsKey(id)) return;
                     failText(id);
-                    toast("消息发送失败 · " + error.getMessage());
+                    toast("消息发送失败 · " + errorText(error));
                     if (error instanceof IOException) {
                         disconnect();
                         reconnect.run();
@@ -2703,7 +2722,12 @@ public final class MainActivity extends Activity {
             });
         }), new LinearLayout.LayoutParams(-1, -2));
         actions.addView(button("复制", false, () -> {
-            getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("消息", row.text()));
+            ClipData clip = ClipData.newPlainText("消息", row.text());
+            // Android 13+ shows sensitive clips as dots in the clipboard preview; older versions ignore the extra.
+            PersistableBundle extras = new PersistableBundle();
+            extras.putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true);
+            clip.getDescription().setExtras(extras);
+            getSystemService(ClipboardManager.class).setPrimaryClip(clip);
             popup.dismiss();
         }), new LinearLayout.LayoutParams(-1, -2));
         if (self && !pendingTexts.containsKey(row.id())) {
@@ -3104,7 +3128,7 @@ public final class MainActivity extends Activity {
                 long size = staging.length();
                 session.uploadAttachment(staging, name, peer, group, count -> updateTransfer(count, size));
             } catch (IOException | JSONException | SecurityException error) {
-                detail = error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage();
+                detail = errorText(error);
             } finally {
                 if (staging != null) staging.delete();
             }
@@ -3151,7 +3175,7 @@ public final class MainActivity extends Activity {
                 main.post(() -> {
                     if (isDestroyed()) return;
                     endFileTransfer();
-                    toast("文件下载失败 · " + error.getMessage());
+                    toast("文件下载失败 · " + errorText(error));
                 });
             }
         });
@@ -3170,7 +3194,7 @@ public final class MainActivity extends Activity {
                 Files.copy(document.source().toPath(), output);
                 main.post(() -> toast("已保存 " + document.name()));
             } catch (IOException | SecurityException error) {
-                main.post(() -> toast("保存失败 · " + error.getMessage()));
+                main.post(() -> toast("保存失败 · " + errorText(error)));
             } finally {
                 if (document.temporary()) document.source().delete();
             }
@@ -3214,7 +3238,7 @@ public final class MainActivity extends Activity {
                     updateTransfer(offset, bytes.length);
                 }
             } catch (IOException | JSONException error) {
-                main.post(() -> toast("图片发送失败 · " + error.getMessage()));
+                main.post(() -> toast("图片发送失败 · " + errorText(error)));
             } finally {
                 main.post(() -> {
                     if (!isDestroyed()) endFileTransfer();
@@ -3343,7 +3367,7 @@ public final class MainActivity extends Activity {
                 Files.move(temporary, file.toPath(), StandardCopyOption.ATOMIC_MOVE);
                 decoded = decodeThumbnail(file);
             } catch (IOException error) {
-                String detail = error.getMessage();
+                String detail = errorText(error);
                 main.post(() -> toast("无法保存聊天图片 · " + detail));
             } finally {
                 if (temporary != null) temporary.toFile().delete();
@@ -3365,12 +3389,34 @@ public final class MainActivity extends Activity {
     }
 
     private void showImage(File file) {
-        BitmapFactory.Options options = new BitmapFactory.Options();
-        Bitmap bitmap = BitmapFactory.decodeFile(file.getPath(), options);
-        if (bitmap == null) {
-            toast("无法打开这张图片");
-            return;
-        }
+        int screen = Math.max(getResources().getDisplayMetrics().widthPixels, getResources().getDisplayMetrics().heightPixels);
+        imageLoads.execute(() -> {
+            BitmapFactory.Options options = new BitmapFactory.Options();
+            options.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(file.getPath(), options);
+            Bitmap decoded = null;
+            if (options.outWidth > 0 && options.outHeight > 0) {
+                // A 4096 px image would be a 64 MB bitmap; decode it no larger than the screen.
+                int longest = Math.max(options.outWidth, options.outHeight);
+                options.inSampleSize = 1;
+                while (longest / options.inSampleSize > screen) options.inSampleSize *= 2;
+                options.inJustDecodeBounds = false;
+                try {
+                    decoded = BitmapFactory.decodeFile(file.getPath(), options);
+                } catch (OutOfMemoryError error) {
+                    decoded = null; // reported below as 无法打开这张图片
+                }
+            }
+            Bitmap bitmap = decoded;
+            main.post(() -> {
+                if (isDestroyed()) return;
+                if (bitmap == null) toast("无法打开这张图片");
+                else showImage(file, bitmap, options.outMimeType);
+            });
+        });
+    }
+
+    private void showImage(File file, Bitmap bitmap, String mime) {
         Dialog dialog = new Dialog(this, android.R.style.Theme_Material_NoActionBar);
         LinearLayout fullScreen = column();
         fullScreen.setBackgroundColor(0xff161616);
@@ -3381,10 +3427,10 @@ public final class MainActivity extends Activity {
         ImageView viewer = new ImageViewport(this, bitmap);
         viewer.setContentDescription("聊天图片");
         fullScreen.addView(viewer, new LinearLayout.LayoutParams(-1, 0, 1));
-        String extension = "image/png".equals(options.outMimeType) ? ".png" : ".jpg";
+        String extension = "image/png".equals(mime) ? ".png" : ".jpg";
         header.addView(button("保存", false,
-                () -> chooseSaveLocation(new SavedDocument(file, "LAN Chat" + extension, options.outMimeType, false))));
-        header.addView(button("分享", false, () -> shareImage(file, options.outMimeType, extension)));
+                () -> chooseSaveLocation(new SavedDocument(file, "LAN Chat" + extension, mime, false))));
+        header.addView(button("分享", false, () -> shareImage(file, mime, extension)));
         Button close = button("关闭", false, () -> {
             viewer.animate().alpha(0f).scaleX(0.97f).scaleY(0.97f)
                     .setDuration(MOTION_SURFACE).withEndAction(dialog::dismiss).start();
@@ -3398,6 +3444,7 @@ public final class MainActivity extends Activity {
             return insets;
         });
         dialog.setContentView(fullScreen);
+        applyPrivacy(dialog.getWindow());
         dialog.show();
         dialog.getWindow().setLayout(-1, -1);
         dialog.getWindow().setStatusBarColor(0xff161616);
@@ -3423,7 +3470,7 @@ public final class MainActivity extends Activity {
                     startActivity(Intent.createChooser(share, null));
                 });
             } catch (IOException | IllegalArgumentException error) {
-                main.post(() -> toast("无法分享图片 · " + error.getMessage()));
+                main.post(() -> toast("无法分享图片 · " + errorText(error)));
             }
         });
     }
@@ -3561,6 +3608,20 @@ public final class MainActivity extends Activity {
         caretMotion.setOnCheckedChangeListener((button, checked) -> preferences().edit().putBoolean(PREF_CARET, checked).apply());
         addSpaced(options, caretMotion, 16);
 
+        TextView privacyTitle = label("隐私", 13, MUTED);
+        privacyTitle.setPadding(dp(4), 0, 0, 0);
+        addSpaced(options, privacyTitle, 24);
+        Switch privacy = new Switch(this);
+        privacy.setText("隐私模式（禁止截屏，最近任务不显示内容）");
+        privacy.setTextSize(16);
+        privacy.setTextColor(INK);
+        privacy.setChecked(preferences().getBoolean(PREF_PRIVACY, false));
+        privacy.setOnCheckedChangeListener((button, checked) -> {
+            preferences().edit().putBoolean(PREF_PRIVACY, checked).apply();
+            applyPrivacy(getWindow());
+        });
+        addSpaced(options, privacy, 8);
+
         TextView notificationTitle = label("通知", 13, MUTED);
         notificationTitle.setPadding(dp(4), 0, 0, 0);
         addSpaced(options, notificationTitle, 24);
@@ -3583,11 +3644,15 @@ public final class MainActivity extends Activity {
         addSpaced(options, permission, 8);
         addSpaced(options, button("机器人设置", false, this::showBotSettings), 16);
         Button logout = button("退出登录", false, () -> {
-            syncNotificationsBeforeLogout();
-            forgetAccount();
-            clearSession();
-            registering = false;
-            showLogin("");
+            int unsent = unsentCount(ownCode);
+            if (unsent == 0) {
+                logOut();
+                return;
+            }
+            new AlertDialog.Builder(this).setTitle("退出登录？")
+                    .setMessage("有 " + unsent + " 条未发送消息，退出后会删除。")
+                    .setNegativeButton("取消", null)
+                    .setPositiveButton("退出", (dialog, which) -> logOut()).show();
         });
         logout.setTextColor(DANGER);
         addSpaced(options, logout, 26);
@@ -3802,7 +3867,7 @@ public final class MainActivity extends Activity {
                     JSONObject result = task.call();
                     main.post(() -> complete(() -> accept.accept(result), outcome));
                 } catch (IOException | JSONException error) {
-                    String message = error instanceof IOException ? error.getMessage() : "机器人配置响应无效";
+                    String message = error instanceof IOException ? errorText(error) : "机器人配置响应无效";
                     main.post(() -> complete(() -> outcome.setText(message), outcome));
                 }
             });
@@ -3846,6 +3911,11 @@ public final class MainActivity extends Activity {
         return getSharedPreferences(MessagePushService.PREFERENCES, MODE_PRIVATE);
     }
 
+    private void applyPrivacy(Window window) {
+        if (preferences().getBoolean(PREF_PRIVACY, false)) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+    }
+
     /** App 内主题偏好：system / light / dark。视图全在 onCreate 里建，所以在 attachBaseContext 就定好 uiMode。 */
     private static final String PREF_THEME = "appearance_theme";
     /** 动效偏好，与桌面设置页「动效」对应。 */
@@ -3854,6 +3924,8 @@ public final class MainActivity extends Activity {
     private static final String PREF_SCROLL = "motion_scroll";
     private static final String PREF_CARET = "motion_caret";
     private static final String PREF_SERVER = "server_endpoint";
+    /** 隐私模式：禁止截屏、录屏，最近任务里不显示内容。默认关闭，以免挡住用户自己截图。 */
+    private static final String PREF_PRIVACY = "privacy_mode";
     /** 主题切换重建 Activity 后，下一次进入主页时改回设置页。 */
     private static boolean reopenSettingsAfterRecreate;
 
@@ -3987,7 +4059,7 @@ public final class MainActivity extends Activity {
         FirebaseMessaging.getInstance().getToken().addOnCompleteListener(result -> {
             if (connection != session || preferences().getBoolean(MessagePushService.ENABLED, false) != enabled) return;
             if (!result.isSuccessful()) {
-                if (enabled) toast("系统推送注册失败 · " + result.getException());
+                if (enabled) toast("系统推送注册失败 · " + errorText(result.getException()));
                 return;
             }
             send("dm_push_register", "content", result.getResult(), "enabled", enabled);
@@ -4015,7 +4087,7 @@ public final class MainActivity extends Activity {
                 session.send(packet(type, fields));
             } catch (IOException | JSONException error) {
                 main.post(() -> {
-                    toast("请求发送失败 · " + error.getMessage());
+                    toast("请求发送失败 · " + errorText(error));
                     if (connection == session && error instanceof IOException) {
                         disconnect();
                         reconnect.run();
@@ -4042,6 +4114,90 @@ public final class MainActivity extends Activity {
         SessionCredentials.clear(this);
     }
 
+    private int unsentCount(String userCode) {
+        String prefix = "outbox:" + key(userCode) + ":";
+        return (int) preferences().getAll().keySet().stream().filter(name -> name.startsWith(prefix)).count();
+    }
+
+    private void logOut() {
+        String account = ownCode;
+        syncNotificationsBeforeLogout();
+        forgetAccount();
+        clearSession();
+        clearLocalDataOrWarn(account);
+        registering = false;
+        showLogin("");
+    }
+
+    private void clearLocalDataOrWarn(String account) {
+        int failed = clearLocalData(this, account);
+        if (failed > 0) toast(failed + " 个本机缓存文件未能删除");
+    }
+
+    /**
+     * Deletes what this device keeps for an account after it signs out: unsent texts, drafts and
+     * unread markers of that account, plus every cached chat image, shared copy and transfer file.
+     * Cached files are not per-account, so they all go. Every file is tried; returns how many could not be deleted.
+     */
+    static int clearLocalData(Context context, String userCode) {
+        SharedPreferences preferences = context.getSharedPreferences(MessagePushService.PREFERENCES, MODE_PRIVATE);
+        // Same layout as accountKey(): "<type>:<user code>:<value>".
+        String account = ":" + key(userCode) + ":";
+        SharedPreferences.Editor editor = preferences.edit();
+        for (String name : preferences.getAll().keySet()) {
+            if (name.startsWith("outbox" + account) || name.startsWith("draft" + account)) editor.remove(name);
+        }
+        editor.apply();
+        MessagePushService.clearUnread(context, userCode);
+        File[] cached = context.getCacheDir().listFiles();
+        if (cached == null) return 1;
+        int failed = 0;
+        for (File file : cached) {
+            String name = file.getName();
+            if (name.equals("shared-images") && file.isDirectory()) {
+                File[] copies = file.listFiles();
+                if (copies == null) {
+                    failed++;
+                    continue;
+                }
+                for (File copy : copies) failed += deleteCached(copy);
+                failed += deleteCached(file);
+            } else if (name.endsWith(".image") || (name.endsWith(".part")
+                    && (name.startsWith("image-") || name.startsWith("upload-") || name.startsWith("download-")))) {
+                failed += deleteCached(file);
+            }
+        }
+        return failed;
+    }
+
+    private static int deleteCached(File file) {
+        try {
+            Files.deleteIfExists(file.toPath());
+            return 0;
+        } catch (IOException error) {
+            return 1;
+        }
+    }
+
+    /** Short Chinese text for an error. Never shows the platform's text, which can name hosts, addresses or classes. */
+    static String errorText(Throwable error) {
+        // Firebase reports a cancelled task with a null exception.
+        if (error == null) return "请稍后重试";
+        if (error instanceof UnknownHostException) return "找不到服务器，请检查地址和网络";
+        if (error instanceof SocketTimeoutException) return "连接服务器超时";
+        if (error instanceof SSLHandshakeException) return "无法建立安全连接，请检查服务器证书";
+        if (error instanceof ConnectException) return "无法连接服务器";
+        if (error instanceof JSONException) return "服务器数据无效";
+        // This app, its JNI transport and the server word their errors in Chinese and throw them as
+        // plain IOException; platform errors are English, so they never reach the screen.
+        String message = error.getMessage();
+        if (error.getClass() == IOException.class && message != null
+                && message.codePoints().anyMatch(c -> Character.UnicodeScript.of(c) == Character.UnicodeScript.HAN)) {
+            return message;
+        }
+        return "请稍后重试";
+    }
+
     private void closeConnection(ChatConnection session) {
         // Closing a TLS socket may send close_notify, even without an active upload.
         new Thread(() -> {
@@ -4049,7 +4205,7 @@ public final class MainActivity extends Activity {
                 session.close();
             } catch (IOException error) {
                 main.post(() -> {
-                    if (foreground && !isDestroyed()) toast("关闭连接失败 · " + error.getMessage());
+                    if (foreground && !isDestroyed()) toast("关闭连接失败 · " + errorText(error));
                 });
             }
         }, "LAN Chat closer").start();
