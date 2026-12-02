@@ -6,7 +6,7 @@ import struct
 from uuid import uuid4
 
 from astrbot.api import logger
-from astrbot.api.event import AstrMessageEvent, MessageChain
+from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.message_components import Plain
 from astrbot.api.platform import (
     AstrBotMessage,
@@ -16,6 +16,7 @@ from astrbot.api.platform import (
     PlatformMetadata,
     register_platform_adapter,
 )
+from astrbot.api.provider import ProviderRequest
 from astrbot.api.star import Star
 from astrbot.core.platform.message_session import MessageSession
 
@@ -29,6 +30,7 @@ LOBBY = "lobby"
 ONLINE_BOT_PERSONA_SYNC = "online-bot-persona-sync-v1"
 MIN_PERSONA_SYNC_INTERVAL = 60
 PERSONA_RESPONSES = ("error", "bot_persona_index", "bot_persona_fetch")
+PERSONA_HEADING = "\n# Persona Instructions\n\n"
 REPLY_PAUSE_SECONDS = 0.55
 STRUCTURED_REPLY = re.compile(r"(?m)^[ \t]*(?:[-+*][ \t]+|\d+[.)、][ \t]+|[#>|]|[：:][ \t]*$)")
 REPLY_TOKENS = re.compile(
@@ -94,9 +96,12 @@ def split_private_reply(content: str):
 
 
 class LanChatEvent(AstrMessageEvent):
-    def __init__(self, message: AstrBotMessage, platform: "LanChatPlatform"):
+    def __init__(
+        self, message: AstrBotMessage, platform: "LanChatPlatform", persona_id: str = ""
+    ):
         super().__init__(message.message_str, message, platform.meta(), message.session_id)
         self.platform = platform
+        self.persona_id = persona_id
 
     async def send(self, message: MessageChain):
         await self.platform.send_by_session(self.session, message)
@@ -341,7 +346,10 @@ class LanChatPlatform(Platform):
         message.message_str = message_text
         message.message = [Plain(text=message_text)]
         message.raw_message = data
-        self.commit_event(LanChatEvent(message, self))
+        persona_id = data.get("bot_persona_id") if self.online else None
+        self.commit_event(
+            LanChatEvent(message, self, persona_id if isinstance(persona_id, str) else "")
+        )
         return True
 
     async def send_by_session(self, session: MessageSession, message_chain: MessageChain):
@@ -384,3 +392,35 @@ class LanChatPlugin(Star):
         super().__init__(context, config)
         global persona_manager
         persona_manager = context.persona_manager
+
+    @filter.on_llm_request()
+    async def apply_online_persona(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
+        if not isinstance(event, LanChatEvent) or not event.persona_id:
+            return
+        personas = self.context.persona_manager
+        selected = personas.get_persona_v3_by_id(event.persona_id)
+        if selected is None:
+            logger.warning("LAN Chat: saved AstrBot persona was not found; using the current persona")
+            return
+
+        # The native runner has already added its persona section. Replace just
+        # that section, preserving safety, workspace and tool instructions.
+        current = personas.get_persona_v3_by_id(event.get_extra("_trace_persona_id"))
+        system_prompt = req.system_prompt or ""
+        new_prompt = selected.get("prompt") or ""
+        old_prompt = current.get("prompt") if current else None
+        for start, end in (
+            (PERSONA_HEADING, "\n"),  # AstrBot 4.29
+            ("\n<persona_instructions>\n", "\n</persona_instructions>\n"),  # AstrBot 4.30
+        ):
+            if old_prompt and (section := f"{start}{old_prompt}{end}") in system_prompt:
+                replacement = f"{start}{new_prompt}{end}" if new_prompt else ""
+                system_prompt = system_prompt.replace(section, replacement, 1)
+                break
+        else:
+            if new_prompt:
+                system_prompt += f"{PERSONA_HEADING}{new_prompt}\n"
+        req.system_prompt = system_prompt
+        event.set_extra("_trace_persona_id", event.persona_id)
+        custom_error = (selected.get("custom_error_message") or "").strip()
+        event.set_extra("persona_custom_error_message", custom_error or None)

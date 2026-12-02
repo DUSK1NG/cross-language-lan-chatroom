@@ -163,7 +163,11 @@ git push origin vX.Y.Z
 
 在 AstrBot WebUI 的「设置 → OpenAPI」创建拥有 `provider` 和 `persona` 权限的密钥。Windows 在线版和 Android 登录 LAN Chat 后，打开「设置 → 机器人」，填写 AstrBot 的 HTTPS 根地址和此密钥，即可读取、新建和编辑模型源、模型、人格。新建模型使用当前选择的模型源。模型 API Key、提示词和自定义出错回复保存到 AstrBot。
 
-点击「保存到账号」同步地址及配置编号。启用密钥同步时，OpenAPI Key 也会按账号加密保存，另一台设备登录同一账号后打开机器人设置即可使用。清空密钥后保存可以移除账号上的密钥。新建的模型和人格可在 AstrBot 的配置中选用。
+点击「保存到账号」同步地址及配置编号。启用密钥同步时，OpenAPI Key 也会按账号加密保存，另一台设备登录同一账号后打开机器人设置即可使用。清空密钥后保存可以移除账号上的密钥。
+
+要让所选人格用于私聊，请同时更新在线服和 `integrations/astrbot_plugin_lan_chat` 插件。在在线服设置 `CHAT_BOT_USER_CODE`（或启动参数 `--bot-user-code`），值为 AstrBot 适配器中配置的 `user_code`。如果使用 systemd，可在 `lan-chat-online.service` 的 drop-in 中配置 `[Service]` 和 `Environment=CHAT_BOT_USER_CODE=<机器人用户代码>`，再重启在线服和 AstrBot。两端客户端不用重装。
+
+在任一客户端选择人格并「保存到账号」后，向该机器人发送文本私信。AstrBot 原生 Agent 从本实例读取对应人格，用于本次请求的系统提示词和自定义出错回复，不改全局人格、工具权限或模型选择。请填写这个 AstrBot 实例的管理地址；在线服只转发发送者保存的人格编号，不转发提示词或密钥。清空人格编号并保存、或本实例找不到该编号时，仍使用 AstrBot 原有设定。仅将允许使用本实例人格的受信任账号加入适配器的 `allowed_user_codes`。
 
 在「设置 → 机器人」的「账号人格」区域读取、保存和删除账号里的人格：填写人格编号、授权读取它的机器人账号编号、系统提示词和自定义出错回复，点击「保存人格到账号」。服务器声明 `online-bot-persona-sync-v1` 时才显示该区域。修订号与服务器不一致（其他设备已更新）时显示服务器的错误，重新读取后再保存。人格编号与 AstrBot 中已有的人格重名时，插件拒绝写入。
 

@@ -109,6 +109,9 @@ struct Args {
     key: Option<PathBuf>,
     #[arg(long)]
     bot_key_file: Option<PathBuf>,
+    /// 接收发送者人格编号的专用 AstrBot 账号用户代码。
+    #[arg(long)]
+    bot_user_code: Option<String>,
     #[arg(long, default_value_t = 64)]
     max_clients: usize,
     #[arg(long, default_value_t = 14)]
@@ -398,13 +401,21 @@ async fn main() -> Result<()> {
         preauth_fail_window: Duration::from_secs(args.preauth_fail_window_secs),
         preauth_ban: Duration::from_secs(args.preauth_ban_secs),
     }));
-    let online = Arc::new(Mutex::new(Online::with_file_io(
+    let bot_user_code = args
+        .bot_user_code
+        .or_else(|| env::var("CHAT_BOT_USER_CODE").ok())
+        .map(|code| store::user_code(&code))
+        .transpose()
+        .context("配置 AstrBot 账号用户代码")?;
+    let mut online = Online::with_file_io(
         store,
         push,
         bot_key,
         limits,
         FileIoService::new(DEFAULT_FILE_IO_CONCURRENCY),
-    )));
+    );
+    online.set_bot_user_code(bot_user_code);
+    let online = Arc::new(Mutex::new(online));
     let database = Arc::new(args.db);
     let maintenance = online.clone();
     let maintenance_auth = auth.clone();

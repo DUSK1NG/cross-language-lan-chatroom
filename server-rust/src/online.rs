@@ -103,6 +103,7 @@ pub struct Online {
     store: Store,
     push: Option<Push>,
     bot_key: Option<BotKey>,
+    bot_user_code: Option<String>,
     peers: HashMap<Uuid, Peer>,
     limits: OnlineLimits,
     pub(crate) io: FileIoService,
@@ -142,6 +143,7 @@ impl Online {
             store,
             push,
             bot_key,
+            bot_user_code: None,
             peers: HashMap::new(),
             limits,
             io,
@@ -150,6 +152,10 @@ impl Online {
 
     pub fn supports_bot_key_sync(&self) -> bool {
         self.bot_key.is_some()
+    }
+
+    pub fn set_bot_user_code(&mut self, code: Option<String>) {
+        self.bot_user_code = code;
     }
 
     pub fn active_image_references(&self) -> Vec<String> {
@@ -498,9 +504,37 @@ impl Online {
 
     fn publish_private(&mut self, sender: &str, message: &Message) {
         self.deliver_account(sender, message);
-        self.deliver_account(&message.target_user_code, message);
+        if self.bot_user_code.as_deref() == Some(message.target_user_code.as_str()) {
+            let mut forwarded = message.clone();
+            self.attach_bot_persona(sender, &mut forwarded);
+            self.deliver_account(&message.target_user_code, &forwarded);
+        } else {
+            self.deliver_account(&message.target_user_code, message);
+        }
         if let Some(push) = &self.push {
             push.notify(&message.target_user_code, sender, &message.message_id);
+        }
+    }
+
+    fn attach_bot_persona(&self, sender: &str, message: &mut Message) {
+        if message.image_size != 0 || !message.attachment_id.is_empty() || message.crypto.is_some()
+        {
+            return;
+        }
+        match self
+            .store
+            .0
+            .query_row(
+                "SELECT COALESCE(json_extract(settings, '$.persona_id'), '')
+             FROM online_bot_settings WHERE user_code=?",
+                [sender],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+        {
+            Ok(Some(persona)) => message.bot_persona_id = persona.trim().to_owned(),
+            Ok(None) => {}
+            Err(error) => eprintln!("读取私信的 AstrBot 人格设置失败: {error}"),
         }
     }
 
@@ -627,12 +661,18 @@ impl Online {
             return Ok(());
         };
         let messages = self.store.backlog(&peer.identity.code)?;
+        let for_bot = self.bot_user_code.as_deref() == Some(peer.identity.code.as_str());
         let end = messages.last().map(|(end, _)| *end);
         self.peers
             .get_mut(&id)
             .expect("registered client")
             .backlog_end = end;
-        for (_, message) in messages {
+        for (_, mut message) in messages {
+            if for_bot {
+                // Stored private messages already use normalized sender codes.
+                let sender = message.user_code.clone();
+                self.attach_bot_persona(&sender, &mut message);
+            }
             self.deliver(id, message);
         }
         if let Some(end) = end {
@@ -951,6 +991,90 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
+
+    #[test]
+    fn saved_bot_persona_reaches_live_private_message() -> Result<()> {
+        let store = Store::open(Path::new(":memory:"))?;
+        for code in ["alice", "bobby", "bot001"] {
+            store.0.execute(
+                "INSERT INTO accounts (username,normalized_username,user_code,normalized_code,password_hash,created_at) VALUES (?1,?1,?1,?1,'fixture','')",
+                [code],
+            )?;
+        }
+        let mut online = Online::with_limits(
+            store,
+            None,
+            None,
+            OnlineLimits {
+                min_disk_free_bytes: 0,
+                ..OnlineLimits::default()
+            },
+        );
+        online.set_bot_user_code(Some("bot001".into()));
+        let connect = |online: &mut Online, code: &str| -> Result<_> {
+            let id = Uuid::new_v4();
+            let (sender, receiver) = mpsc::channel(8);
+            online.register(
+                id,
+                Identity {
+                    code: code.into(),
+                    username: code.into(),
+                    display_code: code.into(),
+                },
+                sender,
+                false,
+                false,
+            )?;
+            Ok((id, receiver))
+        };
+        let (alice, mut alice_rx) = connect(&mut online, "alice")?;
+        let (bob, mut bob_rx) = connect(&mut online, "bobby")?;
+        let (bot, mut bot_rx) = connect(&mut online, "bot001")?;
+        let save = |revision, persona: &str| Message {
+            kind: "bot_settings_save".into(),
+            revision,
+            content: serde_json::json!({"endpoint":"https://bot.example.com", "source_id":"",
+                "provider_id":"", "persona_id":persona})
+            .to_string(),
+            ..Message::default()
+        };
+        let dm = |target: &str, id: &str| Message {
+            kind: "private_chat".into(),
+            target_user_code: target.into(),
+            message_id: id.into(),
+            content: "hello".into(),
+            bot_persona_id: "ignored client field".into(),
+            ..Message::default()
+        };
+        online.command(alice, save(0, "工作助手"));
+        assert_eq!(alice_rx.try_recv()?.revision, 1);
+        online.command(alice, dm("BOT001", "persona-dm"));
+        let forwarded = serde_json::to_value(bot_rx.try_recv()?)?;
+        assert_eq!(forwarded["content"], "hello");
+        assert_eq!(forwarded["bot_persona_id"], "工作助手");
+        assert!(alice_rx.try_recv()?.bot_persona_id.is_empty());
+
+        online.command(alice, dm("bobby", "normal-dm"));
+        assert!(bob_rx.try_recv()?.bot_persona_id.is_empty());
+        online.command(bob, dm("bot001", "unsaved-dm"));
+        assert!(bot_rx.try_recv()?.bot_persona_id.is_empty());
+
+        online.command(alice, save(1, "新设定"));
+        online.remove(bot);
+        online.command(alice, dm("bot001", "queued-dm"));
+        let (_, mut backlog) = connect(&mut online, "bot001")?;
+        assert_eq!(backlog.try_recv()?.kind, "offline_message");
+        assert!(backlog.try_recv()?.bot_persona_id.is_empty()); // Bobby has no selection.
+        let queued = backlog.try_recv()?;
+        assert_eq!(queued.message_id, "queued-dm");
+        assert_eq!(queued.bot_persona_id, "新设定");
+
+        online.command(alice, save(2, ""));
+        assert_eq!(backlog.try_recv()?.kind, "dm_backlog_end");
+        online.command(alice, dm("bot001", "cleared-dm"));
+        assert!(backlog.try_recv()?.bot_persona_id.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn bot_settings_follow_account_and_reject_stale_writes() -> Result<()> {
