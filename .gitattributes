@@ -1,0 +1,11 @@
+# Normalize text files to LF inside the repository so every checkout and every diff agrees.
+* text=auto eol=lf
+
+# Windows-only scripts keep CRLF so cmd.exe and PowerShell hosts stay happy.
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# WORKLOG.md leaves Git tracking in a parallel change; leave it byte-for-byte here so the
+# two pull requests cannot collide.
+/WORKLOG.md -text
