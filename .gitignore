@@ -46,3 +46,6 @@ frontend/dist/
 
 # Local-only working notes (never published to the remote)
 /WORKLOG.md
+
+# Local animation demo scratch page
+/anim-demo-archive/
