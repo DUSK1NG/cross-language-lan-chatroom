@@ -1,0 +1,23 @@
+[package]
+name = "lan-chat-loadgen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Loopback-only load generator for LAN Chat test environments."
+
+[[bin]]
+name = "lan-chat-loadgen"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap = { version = "4.5", features = ["derive"] }
+lan-chat-protocol.workspace = true
+rustls-pemfile = "2"
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-rustls.workspace = true
+
+[dev-dependencies]
+rcgen = "=0.13.2"

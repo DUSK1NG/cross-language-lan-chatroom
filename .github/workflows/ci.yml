@@ -151,6 +151,21 @@ jobs:
             --lockfile=frontend/pnpm-lock.yaml
             --lockfile=tools/release-signing/pnpm-lock.yaml
 
+  drill-scripts:
+    name: Backup and restore drills
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install sqlite3 for the drill fixtures
+        run: sudo apt-get update && sudo apt-get install -y sqlite3
+      - name: Parse the shell scripts
+        run: |
+          bash -n scripts/backup-encrypted.sh
+          bash -n scripts/restore-drill.sh
+          bash -n scripts/loadgen-smoke.sh
+      - name: Run the restore drill regression tests
+        run: bash scripts/tests/restore-drill.test.sh
+
   source-launcher:
     name: Windows source launcher
     runs-on: windows-latest

@@ -46,6 +46,7 @@
 - [配额与客户端兼容](archive/superpowers/plans/2026-11-28-quota-client-compatibility.md)
 - [发布链供应链加固](archive/superpowers/plans/2026-11-28-release-supply-chain.md)
 - [运维与数据恢复](archive/superpowers/plans/2026-11-28-operations-data-recovery.md)
+- [更新器回滚与 MLS 身份演练](plans/2026-11-30-updater-rollback-mls-identity-drills.md)
 
 ## 已知问题
 

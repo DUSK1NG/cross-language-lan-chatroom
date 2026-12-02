@@ -2805,6 +2805,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "lan-chat-loadgen"
+version = "1.4.3"
+dependencies = [
+ "anyhow",
+ "clap",
+ "lan-chat-protocol",
+ "rcgen",
+ "rustls-pemfile",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "lan-chat-protocol"
 version = "0.1.0"
 dependencies = [
