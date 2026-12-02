@@ -5,6 +5,15 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # One PR per week for routine bumps. Security updates are excluded from the group so a
+    # fix is never held hostage by an unrelated version bump in the same PR.
+    groups:
+      cargo-minor-and-patch:
+        applies-to: version-updates
+        update-types:
+          - minor
+          - patch
+    open-pull-requests-limit: 5
   # The Android JNI transport is its own workspace (excluded from the root).
   - package-ecosystem: cargo
     directory: /android/transport-rust
@@ -14,11 +23,25 @@ updates:
     directory: /frontend
     schedule:
       interval: weekly
+    groups:
+      frontend-minor-and-patch:
+        applies-to: version-updates
+        update-types:
+          - minor
+          - patch
+    open-pull-requests-limit: 5
   # The release signing CLI is pinned exactly; let Dependabot surface upgrades instead of drifting.
   - package-ecosystem: npm
     directory: /tools/release-signing
     schedule:
       interval: weekly
+    groups:
+      release-signing-minor-and-patch:
+        applies-to: version-updates
+        update-types:
+          - minor
+          - patch
+    open-pull-requests-limit: 3
   - package-ecosystem: gradle
     directory: /android
     schedule:
@@ -28,3 +51,10 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    groups:
+      github-actions-minor-and-patch:
+        applies-to: version-updates
+        update-types:
+          - minor
+          - patch
+    open-pull-requests-limit: 3
