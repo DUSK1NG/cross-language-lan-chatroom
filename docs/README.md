@@ -41,12 +41,12 @@
 
 ## 计划与执行 Prompt
 
-- [v1.4.1 安全整改设计](superpowers/specs/2026-11-28-lan-chat-security-remediation-design.md)
-- [v1.4.1 集成分支与发布方案](superpowers/plans/2026-11-28-v1.4.1-integration-release.md)
-- [服务端 P0 安全整改](superpowers/plans/2026-11-28-server-p0-security.md)
-- [配额与客户端兼容](superpowers/plans/2026-11-28-quota-client-compatibility.md)
-- [发布链供应链加固](superpowers/plans/2026-11-28-release-supply-chain.md)
-- [运维与数据恢复](superpowers/plans/2026-11-28-operations-data-recovery.md)
+- [v1.4.1 安全整改设计](archive/superpowers/specs/2026-11-28-lan-chat-security-remediation-design.md)
+- [v1.4.1 集成分支与发布方案](archive/superpowers/plans/2026-11-28-v1.4.1-integration-release.md)
+- [服务端 P0 安全整改](archive/superpowers/plans/2026-11-28-server-p0-security.md)
+- [配额与客户端兼容](archive/superpowers/plans/2026-11-28-quota-client-compatibility.md)
+- [发布链供应链加固](archive/superpowers/plans/2026-11-28-release-supply-chain.md)
+- [运维与数据恢复](archive/superpowers/plans/2026-11-28-operations-data-recovery.md)
 
 ## 已知问题
 

@@ -181,7 +181,7 @@ cargo build --locked --release -p lan-chat-server
 
 ## 项目现状
 
-- 最新正式版是 `v1.4.0`。`master` 分支现在是 1.4.1 的开发版本，已经加入一批安全加固（防占满局域网聊天室、修复踢人和设备绑定的问题、给在线服务器加上存储上限、文件读写不再卡住其他人），还没有正式发布。设计和计划见 [docs/superpowers/specs/](docs/superpowers/specs/)。
+- 最新正式版是 `v1.4.0`。`master` 分支现在是 1.4.1 的开发版本，已经加入一批安全加固（防占满局域网聊天室、修复踢人和设备绑定的问题、给在线服务器加上存储上限、文件读写不再卡住其他人），还没有正式发布。设计和计划见 [docs/archive/superpowers/specs/](docs/archive/superpowers/specs/)。
 - 分支做法：只保留 `master`；要发新版本时临时开分支，合并后就删除。推送 `v` 开头的标签会触发 [自动发布流程](.github/workflows/release.yml)。
 - 自动检查（CI）会跑 Rust 测试与代码检查、界面检查与测试、Windows 桌面构建、Android 构建和源码启动器；`master` 上的检查必须保持全绿。
 - 依赖版本锁在 `Cargo.lock` 和 `frontend/pnpm-lock.yaml` 里，升级请单独提交，并跑完整测试。

@@ -43,3 +43,6 @@ frontend/dist/
 # Local implementation worktrees
 .worktrees/
 /Claude-BugHunter/
+
+# Local-only working notes (never published to the remote)
+/WORKLOG.md
