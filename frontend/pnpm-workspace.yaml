@@ -3,5 +3,5 @@ overrides:
   # pnpm 11 no longer reads package.json's `pnpm.overrides`, so they live here.
   source-map-js: 1.2.4
   # OSV flags the transitive copies pulled in by the Vite/lint toolchain.
-  minimatch: 11.0.1
+  minimatch: ^11.0.8
   undici: 8.12.2
