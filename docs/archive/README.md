@@ -42,11 +42,11 @@ docs/archive/
 
 | 分组 | 数量 | 年代 | 内容 | 现行替代 |
 | --- | --- | --- | --- | --- |
-| [superpowers/plans](superpowers/plans/) | 19 | 2026-08-17 – 09-08 | TDD 实现计划：TCP 分帧、登录、Hub 广播、命令交互、私信、管理员权限、加密附件、MLS E2EE、前端改版 | [architecture.md](../architecture.md)、[protocol.md](../protocol.md) |
-| [superpowers/specs](superpowers/specs/) | 11 | 2026-08-17 – 09-02 | 配套设计稿，含 sol/luna 委派与 T3 改版设计 | [ui-design-spec.md](../ui-design-spec.md) |
+| [superpowers/plans](superpowers/plans/) | 24 | 2026-08-17 – 11-28 | TDD 实现计划：TCP 分帧、登录、Hub 广播、命令交互、私信、管理员权限、加密附件、MLS E2EE、前端改版、1.4.1 安全加固与发布 | [architecture.md](../architecture.md)、[protocol.md](../protocol.md) |
+| [superpowers/specs](superpowers/specs/) | 12 | 2026-08-17 – 11-28 | 配套设计稿，含 sol/luna 委派、T3 改版与 1.4.1 安全整改设计 | [ui-design-spec.md](../ui-design-spec.md) |
 | [project-specs](project-specs/README.md) | 13 | 2026-10 – 11 | 规格 01–04（稳定性、设计系统、媒体预览、桌面通知）的 requirements/design/tasks 与目录说明 | [architecture.md](../architecture.md)、[testing.md](../testing.md) |
 | [handover](handover/) | 1 | 2026-09-01 | 加密附件交接记录，索引 server-go 与 client-cpp 代码位置 | [protocol.md](../protocol.md)、[architecture.md](../architecture.md) |
-| [prompts](prompts/) | 12 | 2026-11-22 – 11-23 | Rust 迁移执行 Prompt；v1.4 阶段执行计划 00–05 与 H1–H4（v1.4.0 已发布，计划执行完毕） | [rust-migration.md](../rust-migration.md)、[ADR-0001](../decisions/0001-rust-only.md)、[superpowers/specs](../superpowers/specs/) |
+| [prompts](prompts/) | 12 | 2026-11-22 – 11-23 | Rust 迁移执行 Prompt；v1.4 阶段执行计划 00–05 与 H1–H4（v1.4.0 已发布，计划执行完毕） | [rust-migration.md](../rust-migration.md)、[ADR-0001](../decisions/0001-rust-only.md)、[superpowers/specs](superpowers/specs/) |
 | 单篇 | 2 | 2026-09 – 10 | stage9 局域网测试记录、developer-transfer 打包说明（引用已删除的 client-cpp 路径） | [testing.md](../testing.md)、[installer.md](../installer.md) |
 
 ## 已知局限
