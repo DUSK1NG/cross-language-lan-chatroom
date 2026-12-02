@@ -300,9 +300,58 @@ has_python() {
   return 1
 }
 
+# 不仅要存在，还要真能签发证书：有的环境（如带上游 Miniconda 的 openssl）缺少
+# openssl.cnf，二进制在但生成自签证书必然失败，此时四个起服务的用例无法给出判据。
+openssl_usable=""
+has_openssl() {
+  if [ -z "$openssl_usable" ]; then
+    if command -v openssl >/dev/null 2>&1; then
+      probe_dir="$work/openssl-probe"
+      mkdir -p "$probe_dir" || return 1
+      if MSYS2_ARG_CONV_EXCL='/CN=' openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+          -subj "/CN=lan-chat-probe" \
+          -keyout "$probe_dir/key.pem" -out "$probe_dir/cert.pem" >/dev/null 2>&1; then
+        openssl_usable=1
+      else
+        openssl_usable=0
+      fi
+      rm -rf "$probe_dir"
+    else
+      openssl_usable=0
+    fi
+  fi
+  [ "$openssl_usable" -eq 1 ]
+}
+
+# 构造一个不含 sqlite3 的 PATH：把当前 PATH 各目录里的可执行文件链接到临时目录，
+# 跳过 sqlite3。这样「缺 sqlite3」是真实缺失，探针也不需要额外伪造。
+# Windows（PATH 以 ';' 分隔）不尝试，由调用方跳过该用例。
+make_minbin_without_sqlite3() {
+  local dest="$1" dir tool name
+  case "$PATH" in
+    *';'*) return 1 ;;
+  esac
+  rm -rf "$dest"
+  mkdir -p "$dest" || return 1
+  local IFS=':'
+  for dir in $PATH; do
+    [ -n "$dir" ] && [ -d "$dir" ] || continue
+    for tool in "$dir"/*; do
+      [ -f "$tool" ] && [ -x "$tool" ] || continue
+      name="${tool##*/}"
+      case "$name" in sqlite3|sqlite3.exe) continue ;; esac
+      [ -e "$dest/$name" ] && continue
+      ln -s -- "$tool" "$dest/$name" 2>/dev/null || true
+    done
+  done
+  [ -e "$dest/bash" ]
+}
+
 # --- 1. 全绿：必须 PASS，且明文被清理 --------------------------------------
 new_case green
-if make_archive "$work/case-green/backups/good.tar.age" online; then
+if ! has_openssl; then
+  echo "  skip passes on a healthy online backup (openssl unavailable)" >&2
+elif make_archive "$work/case-green/backups/good.tar.age" online; then
   if run_drill "$work/case-green" ""; then
     if report_has "$work/case-green" '**PASS**'; then
       ok "passes on a healthy online backup"
@@ -324,7 +373,9 @@ fi
 
 # --- 2. 必需查询失败：必须 FAIL --------------------------------------------
 new_case sqlfail
-if make_archive "$work/case-sqlfail/backups/good.tar.age" online; then
+if ! has_openssl; then
+  echo "  skip fails-when-a-required-query-errors (openssl unavailable)" >&2
+elif make_archive "$work/case-sqlfail/backups/good.tar.age" online; then
   shim="$work/shim-sqlfail"
   mkdir -p "$shim"
   cat >"$shim/sqlite3" <<FAKE
@@ -354,16 +405,19 @@ else
 fi
 
 # --- 3. 缺 sqlite3：必须 FAIL，不能 skipped 后 PASS -------------------------
-if [ -n "$REAL_SQLITE3" ]; then
+if ! has_openssl; then
+  echo "  skip fails-when-sqlite3-missing (openssl unavailable)" >&2
+elif [ -n "$REAL_SQLITE3" ]; then
   new_case nosqlite
   if make_archive "$work/case-nosqlite/backups/good.tar.age" online; then
-    py_dir="$(cd "$(dirname "$(command -v python)")" && pwd -P)"
-    minimal_path="/usr/bin:/ucrt64/bin:$py_dir"
-    if PATH="$minimal_path" bash -c 'command -v sqlite3 >/dev/null 2>&1'; then
+    minbin="$work/minbin-nosqlite"
+    if ! make_minbin_without_sqlite3 "$minbin"; then
+      echo "  skip fails-when-sqlite3-missing (cannot build a sqlite3-free PATH on this host)" >&2
+    elif PATH="$minbin" bash -c 'command -v sqlite3 >/dev/null 2>&1'; then
       no "fails when sqlite3 is missing (probe path still has sqlite3)"
     else
       status=0
-      run_drill "$work/case-nosqlite" "$minimal_path" || status=$?
+      run_drill "$work/case-nosqlite" "$fake_dir:$minbin" || status=$?
       if [ "$status" -eq 2 ] && report_has "$work/case-nosqlite" '**FAILED**' \
          && report_has "$work/case-nosqlite" '没有 sqlite3'; then
         ok "fails when sqlite3 is missing"
@@ -382,7 +436,9 @@ fi
 
 # --- 4. 非 online 库：必须 FAIL（脚本只验证 online）-------------------------
 new_case lanmode
-if make_archive "$work/case-lanmode/backups/good.tar.age" lan; then
+if ! has_openssl; then
+  echo "  skip fails-on-a-LAN-mode-database (openssl unavailable)" >&2
+elif make_archive "$work/case-lanmode/backups/good.tar.age" lan; then
   status=0
   run_drill "$work/case-lanmode" "" || status=$?
   if [ "$status" -eq 2 ] && report_has "$work/case-lanmode" '**FAILED**' \
