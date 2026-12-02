@@ -126,13 +126,15 @@ impl Hub {
     fn chat(&mut self, id: Uuid, request: &Message) -> Result<()> {
         let sender = &self.clients[&id];
         let private = request.kind == "private_chat";
+        // Mute is a property of the sender, not of the channel: a muted member must not be able
+        // to keep talking in private to the very people they were muted away from.
+        ensure!(!sender.muted, Rejected("You are muted"));
         if private {
             ensure!(
                 !request.content.is_empty(),
                 Rejected("Invalid private chat content")
             );
         } else {
-            ensure!(!sender.muted, Rejected("You are muted"));
             ensure!(
                 match &request.crypto {
                     Some(value) => value
@@ -454,6 +456,33 @@ mod tests {
         let event = alice_rx.try_recv().unwrap();
         assert_eq!(event.kind, "message_recalled");
         assert_eq!(event.user_code, "alice1");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_muted_member_cannot_private_chat_either() {
+        let root = std::env::temp_dir().join(format!("lan-s1-mute-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut hub = test_hub(&root).unwrap();
+        let (alice, _alice_rx) = join(&mut hub, "Alice", "ALICE1", LOBBY);
+        let (_bob, mut bob_rx) = join(&mut hub, "Bob", "BOB001", LOBBY);
+        hub.clients.get_mut(&alice).unwrap().muted = true;
+
+        let private = Message {
+            kind: "private_chat".into(),
+            target_user_code: "BOB001".into(),
+            content: "mute does not apply to private chat".into(),
+            ..Message::default()
+        };
+        let error = hub.command(alice, &private).unwrap_err();
+        assert_eq!(error.downcast_ref::<Rejected>().unwrap().0, "You are muted");
+        assert!(bob_rx.try_recv().is_err(), "a muted sender reached Bob");
+        assert!(stored(&hub, &private.message_id).is_empty());
+
+        let room = hub
+            .command(alice, &chat("room-message", "hello"))
+            .unwrap_err();
+        assert_eq!(room.downcast_ref::<Rejected>().unwrap().0, "You are muted");
         let _ = std::fs::remove_dir_all(root);
     }
 }

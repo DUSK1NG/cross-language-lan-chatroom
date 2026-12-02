@@ -420,15 +420,25 @@ impl Attachments {
                     Rejected("Attachment chunk rejected")
                 );
             } else {
+                // Authorize before the first side effect: a job that already lost its channel
+                // must not leave a chunk on disk that no row will ever claim.
+                drop(job.authorize(server)?);
                 write_chunk(&path, &data)?;
             }
+            // Re-check after the write so a job revoked in between cannot record the chunk.
             let mut hub = job.authorize(server)?;
             let tx = hub.store.0.transaction()?;
             tx.execute(
                 "INSERT INTO attachment_chunks (upload_id,chunk_index,cipher_size,cipher_sha256,created_at) VALUES (?,?,?,?,?)",
                 params![request.upload_id, index, data.len() as i64, sha, now()],
             )?;
-            tx.commit()?;
+            if let Err(error) = tx.commit() {
+                if !orphan {
+                    // The row never landed, so the bytes we just wrote are garbage on disk.
+                    let _ = fs::remove_file(&path);
+                }
+                return Err(error.into());
+            }
         }
         response.upload_id = request.upload_id.clone();
         response.chunk_index = request.chunk_index;
@@ -1363,6 +1373,65 @@ mod tests {
             commit_started.elapsed(),
             chat_elapsed
         );
+        fixture.close();
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_chunk_from_a_revoked_job_never_reaches_the_disk() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("lan-chunk-auth-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root)?;
+        let mut fixture = Fixture::open(&root.join("chat.db"))?;
+        let init = fixture.request(Message {
+            kind: "attachment.init".into(),
+            room: LOBBY.into(),
+            logical_size: 1,
+            ..Message::default()
+        })?;
+        let bytes = vec![7; (1 + ATTACHMENT_TAG_BYTES) as usize];
+
+        // Queue the chunk, then revoke the upload session before the worker reaches it, exactly
+        // like a reconnect or a channel switch does while a job is still waiting.
+        let (entered, resume) = fixture.pause();
+        let command = fixture.send(
+            fixture.owner,
+            Message {
+                kind: "attachment.chunk".into(),
+                upload_id: init.upload_id.clone(),
+                chunk_index: Some(0),
+                ciphertext: STANDARD.encode(&bytes),
+                cipher_sha256: hex(digest(&SHA256, &bytes).as_ref()),
+                ..Message::default()
+            },
+        )?;
+        entered.recv_timeout(Duration::from_secs(5))?;
+        fixture
+            .server
+            .hub
+            .lock()
+            .unwrap()
+            .clients
+            .get_mut(&fixture.owner)
+            .unwrap()
+            .attachment_session = Uuid::new_v4();
+        resume.send(())?;
+        assert_eq!(
+            fixture.response(&command)?.content,
+            "Attachment access changed; retry from the current channel"
+        );
+
+        let partial = root.join("attachments/.partial").join(&init.upload_id);
+        assert!(
+            !chunk_path(&partial, 0).exists(),
+            "a revoked job wrote its chunk to disk before authorizing"
+        );
+        let recorded: bool = fixture.server.hub.lock().unwrap().store.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM attachment_chunks WHERE upload_id=?)",
+            [&init.upload_id],
+            |row| row.get(0),
+        )?;
+        assert!(!recorded);
         fixture.close();
         fs::remove_dir_all(root)?;
         Ok(())
