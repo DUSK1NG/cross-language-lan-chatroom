@@ -15,7 +15,7 @@ chrono = { version = "0.4", default-features = false, features = ["now"] }
 clap = { version = "4.5", features = ["derive"] }
 fs2 = "0.4"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
-if-addrs = "=0.14.0"
+if-addrs = "=0.15.0"
 lan-chat-protocol.workspace = true
 mls-rs = { version = "=0.58.0", features = ["external_client"] }
 mls-rs-crypto-rustcrypto = "=0.24.0"
