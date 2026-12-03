@@ -14,6 +14,7 @@ pub const ROOM_PASSWORD: &str = "room-password-v1";
 pub const LAN_HISTORY_PAGES: &str = "lan-history-pages-v1";
 pub const LAN_ROOM_ROLES: &str = "lan-room-roles-v1";
 pub const LAN_DIRECTORY_PAGE: &str = "lan-directory-page-v1";
+pub const LAN_JOIN_CODE: &str = "lan-join-code-v1";
 pub const ACCOUNT_PASSWORD_MIN_BYTES: usize = 8;
 pub const ACCOUNT_PASSWORD_MAX_BYTES: usize = 72;
 pub const ONLINE_ACCOUNTS: &str = "online-accounts-v1";

@@ -222,3 +222,34 @@ Online 群附件协商 `online-group-attachments-v1`。`dm_file_init`、`dm_imag
 
 **旧服务端兼容**：未声明该能力的服务端不会回显 `rooms_offset`，其缺省值 `0` 使新客户端走「整体替换」，与分页前的行为一致。
 
+### 9.2 入房码与设备放行（`lan-join-code-v1`）
+
+登录有三条互相独立的进入途径，按下表顺序判断：
+
+| 条件 | 结果 |
+| --- | --- |
+| 本机房主（回环地址、管理员代码） | 直接进入 |
+| 服务端库里已有该账号的 `device_secret_hash`，且本次 `device_secret` 通过 bcrypt 校验 | 直接进入，不需要入房码和审批 |
+| 登录消息带 `join_code` | 校验入房码，通过后进入 |
+| 没带 `join_code`，且房主开启手动审批（默认） | 发 `login_pending`，等房主批准；`seconds_left` 为审批剩余秒数 |
+| 没带 `join_code`，且房主关闭手动审批 | `login_error`（需要入房码） |
+
+首次登录的新账号提交客户端自己生成的 `device_secret` 不会被当作放行依据：账号没有已绑定的设备时，设备校验结果是「未绑定」。房主踢人或重置设备会清掉绑定，该设备下次登录重新走上表。
+
+**入房码**：4 位，字符取自 `2-9` 和去掉 `I L O` 的大写字母；比较不区分大小写、忽略首尾空白，用常量时间比对。默认 5 分钟过期，房主可以刷新、自定义（4 位字母或数字）或关闭入口。入房码保存在内存里，服务端重启后重新生成。
+
+**失败限流**：同一来源（IPv4 按单个地址，IPv6 按前 64 位）连续输错 5 次，锁定 60 秒。该计数与设备校验的限流（8 次锁 120 秒）互不影响。输错时 `login_error` 带 `attempts_left`；锁定时带 `seconds_left`，锁定期间正确的入房码也会被拒绝。入房码过期或入口关闭不计入失败次数。
+
+房主命令（`admin_action`，仅管理员），`content` 取值：
+
+| `content` | 附加字段 | 作用 |
+| --- | --- | --- |
+| `join_code_get` | | 只回复请求者当前状态 |
+| `join_code_refresh` | | 换一个随机码并重新计时 |
+| `join_code_set` | `join_code` | 改成自定义码，入口开关不变 |
+| `join_code_open` | `enabled` | 开关入房码入口 |
+| `join_manual_approval` | `enabled` | 开关没带码连接的手动审批 |
+
+状态以 `join_code_state` 推送给声明了该能力的管理员（登录后一次，之后每次变更）：`join_code`、`seconds_left`、`join_open`、`manual_approval`。`connection_approval_request` 也带 `seconds_left`，客户端可以做不阻塞界面的横幅倒计时。
+
+未声明该能力的旧客户端行为不变：不带入房码，仍走手动审批；只有已绑定设备会因为第二行而免审批。

@@ -3,6 +3,9 @@ pub mod mls;
 mod session;
 mod state;
 mod transfers;
+mod trust;
+
+pub use trust::{certificate_code, certificate_code_from_pem};
 
 use std::{
     fs,
@@ -28,6 +31,7 @@ use uuid::Uuid;
 
 use session::{Login, Network};
 use state::{ConnectionForm, Conversation, State, merge};
+use trust::{PINS_FILE, PinCheck, Pins};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Edition {
@@ -86,6 +90,7 @@ struct Payload {
     #[serde(flatten)]
     form: ConnectionForm,
     password: String,
+    join_code: String,
     register: bool,
     room: String,
     room_password: String,
@@ -235,6 +240,7 @@ impl Client {
                     payload.form.ca_file = self.host_dir.join("certs/server-lan.crt");
                 }
                 let mut trust = None;
+                let mut pin = None;
                 if kind == "session.connectDiscoveredHost" {
                     let discovered = self
                         .state
@@ -252,6 +258,13 @@ impl Client {
                         payload.form.ca_file = discovered.path;
                     } else {
                         ensure!(
+                            Pins::load(self.dir.join(PINS_FILE))?
+                                .check(&discovered.name, &discovered.key)
+                                != PinCheck::Changed,
+                            "房主「{}」的证书与首次记住的不一致，已拦截连接。确认房主重装过证书后，先移除这条记录再连接",
+                            discovered.name
+                        );
+                        ensure!(
                             payload.fingerprint_sha256 == discovered.id,
                             "请先核对并确认房主证书指纹"
                         );
@@ -262,6 +275,7 @@ impl Client {
                         fs::write(&pending, discovered.certificate)?;
                         payload.form.ca_file = pending;
                         trust = Some(discovered.path);
+                        pin = Some((discovered.name, discovered.key));
                     }
                 }
                 let pending = trust.is_some().then(|| payload.form.ca_file.clone());
@@ -269,9 +283,11 @@ impl Client {
                     .connect(Login {
                         form: payload.form,
                         password: payload.password,
+                        join_code: payload.join_code,
                         register: payload.register,
                         host,
                         trust,
+                        pin,
                     })
                     .await;
                 // 会话没有启动时由这里清理；启动后由会话在结束时清理。
@@ -292,6 +308,25 @@ impl Client {
             "session.chooseCertificate" => {
                 let file = self.choose(Pick::Certificate).await?.into_iter().next();
                 return Ok(Some(json!({"certificateFile":file})));
+            }
+            "session.forgetHostPin" => {
+                let name = self
+                    .state
+                    .lock()
+                    .expect("client state")
+                    .discovered
+                    .find(&payload.host_id)
+                    .map(|host| host.name.clone())
+                    .context("房主已离开，请重新搜索")?;
+                let forgotten = Pins::load(self.dir.join(PINS_FILE))?.forget(&name)?;
+                return Ok(Some(json!({"forgotten":forgotten})));
+            }
+            "session.hostCertificateCode" => {
+                let pem = fs::read(self.host_dir.join("certs/server-lan.crt"))
+                    .context("房主证书还没有生成")?;
+                return Ok(Some(
+                    json!({"certificateCode":certificate_code_from_pem(&pem)?}),
+                ));
             }
             "message.copy" => self.ui.copy(&payload.text)?,
             "settings.setPerformanceMode" => {
@@ -728,6 +763,8 @@ impl Client {
                         };
                         message.target_user_code = payload.target_user_code;
                         message.message_id = payload.message_id;
+                        message.join_code = payload.join_code;
+                        message.enabled = payload.enabled;
                         message.command_id = id.clone();
                         delayed = kind == "message.recall"
                             || (session.has(LAN_ROOM_ROLES) && message.content == "mute");
@@ -1070,6 +1107,7 @@ impl Client {
             "connection_approval_result" => {
                 state.approvals.remove(&message.message_id);
             }
+            "join_code_state" => state.join = Some(message.clone()),
             "message_recalled" => {
                 state.recall(&message.message_id, &message.user_code);
                 if state.room_commands.remove(&message.command_id) {
@@ -1302,6 +1340,7 @@ mod tests {
     use base64::{Engine, engine::general_purpose::STANDARD};
 
     use super::*;
+    use crate::trust::certificate_key;
 
     struct Recorder(Mutex<Vec<(String, Value)>>);
 
@@ -1494,6 +1533,67 @@ mod tests {
             })
             .count();
         assert_eq!(leftovers, 0);
+        fs::remove_dir_all(dir).expect("清理临时目录");
+    }
+
+    #[tokio::test]
+    async fn changed_certificate_for_a_remembered_host_is_blocked_until_forgotten() {
+        let (client, ui, dir) = client(Edition::Lan);
+        let announce = |pem: &str, port: u16| {
+            serde_json::from_value(json!({
+                "service":"lan-chat","version":1,"hostName":"Alice PC","port":port,
+                "certificateBase64":STANDARD.encode(pem),"fingerprintSha256":checksum(pem.as_bytes())
+            }))
+            .expect("announcement")
+        };
+        let first = rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("证书");
+        let second = rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("证书");
+        let second_pem = second.cert.pem();
+        {
+            let mut state = client.state.lock().expect("client state");
+            assert!(
+                state
+                    .discovered
+                    .accept(announce(&second_pem, 9), IpAddr::V4(Ipv4Addr::LOCALHOST))
+            );
+        }
+        let host = client
+            .state
+            .lock()
+            .expect("client state")
+            .discovered
+            .values()
+            .next()
+            .cloned()
+            .expect("discovered");
+        // The summary carries the four digit check code of the announced certificate.
+        let code = certificate_code_from_pem(second_pem.as_bytes()).expect("code");
+        assert_eq!(host.summary()["certificateCode"], json!(code));
+
+        // "Alice PC" was first remembered with the other certificate.
+        Pins::load(dir.join(PINS_FILE))
+            .expect("pins")
+            .remember("Alice PC", &certificate_key(first.cert.der()))
+            .expect("remember");
+        let connect = json!({"hostId":host.id,"fingerprintSha256":host.id,
+            "username":"Bob","userCode":"B001"});
+        dispatch(&client, "blocked", "session.connectDiscoveredHost", connect).await;
+        assert!(failure(&ui, "blocked").contains("不一致"));
+        assert!(!dir.join("trusted-hosts").exists());
+
+        dispatch(
+            &client,
+            "forget",
+            "session.forgetHostPin",
+            json!({"hostId":host.id}),
+        )
+        .await;
+        assert_eq!(
+            Pins::load(dir.join(PINS_FILE))
+                .expect("pins")
+                .check("Alice PC", &host.key),
+            PinCheck::First
+        );
         fs::remove_dir_all(dir).expect("清理临时目录");
     }
 

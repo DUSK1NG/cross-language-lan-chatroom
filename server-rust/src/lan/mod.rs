@@ -13,7 +13,7 @@ use std::{
     collections::{HashMap, HashSet},
     io::{self, Read},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -28,7 +28,7 @@ use uuid::Uuid;
 
 use crate::{
     Args, accept_client,
-    admission::{AdmissionControl, AdmissionLimits},
+    admission::{AdmissionControl, AdmissionLimits, FailureLimiter, FailureLimits},
     lan::attachments::LanAttachmentLimits,
     lan::connection::{DeviceAuth, DeviceAuthLimits},
     load_tls,
@@ -37,6 +37,20 @@ use crate::{
 
 const LOBBY: &str = "lobby";
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
+/// Wrong join codes from one source before it is locked, and how long the lock lasts. These
+/// are independent of the device-secret limits in `DeviceAuthLimits`.
+const JOIN_FAIL_LIMIT: u32 = 5;
+const JOIN_LOCK: Duration = Duration::from_secs(60);
+const JOIN_MAX_SOURCES: usize = 4096;
+
+fn join_limiter(ipv6_prefix: u8) -> FailureLimiter {
+    FailureLimiter::new(FailureLimits {
+        fail_limit: JOIN_FAIL_LIMIT,
+        lock: JOIN_LOCK,
+        ipv6_prefix,
+        max_sources: JOIN_MAX_SOURCES,
+    })
+}
 
 #[derive(ClapArgs)]
 pub(crate) struct Options {
@@ -209,6 +223,7 @@ struct Hub {
     codes: HashMap<String, Uuid>,
     rooms: HashMap<String, Room>,
     pending: HashMap<String, Approval>,
+    join: approval::JoinPolicy,
     last_message: u64,
     history: mpsc::Sender<HistoryJob>,
     limits: RoomLimits,
@@ -220,6 +235,7 @@ struct Server {
     host_token: Option<String>,
     admission: Arc<AdmissionControl>,
     device_auth: DeviceAuth,
+    join_failures: FailureLimiter,
     sessions: Arc<Semaphore>,
     tls_handshake_timeout: Duration,
     login_frame_timeout: Duration,
@@ -306,6 +322,7 @@ pub(crate) async fn run(args: Args) -> Result<()> {
             ban: Duration::from_secs(args.lan.lan_auth_ban_secs),
             ipv6_prefix: args.ipv6_prefix,
         }),
+        join_failures: join_limiter(args.ipv6_prefix),
         sessions: Arc::new(Semaphore::new(args.max_clients)),
         tls_handshake_timeout: Duration::from_secs(args.lan.lan_tls_handshake_timeout_secs),
         login_frame_timeout: Duration::from_secs(args.lan.lan_login_frame_timeout_secs),
@@ -318,6 +335,7 @@ pub(crate) async fn run(args: Args) -> Result<()> {
             clients: HashMap::new(),
             codes: HashMap::new(),
             pending: HashMap::new(),
+            join: approval::JoinPolicy::new(Instant::now()),
             limits: RoomLimits {
                 max_rooms: args.lan.lan_max_rooms,
                 max_rooms_per_user: args.lan.lan_max_rooms_per_user,

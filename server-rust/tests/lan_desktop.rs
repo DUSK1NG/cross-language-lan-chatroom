@@ -158,6 +158,41 @@ async fn lan_desktop_hosts_approves_and_transfers_encrypted_attachment() -> Resu
     })
     .await;
 
+    // A guest holding the owner's join code gets in without a new approval request.
+    let code = owner.state()["joinCode"]["code"]
+        .as_str()
+        .expect("the owner receives the join code")
+        .to_owned();
+    assert_eq!(code.len(), 4);
+    let joiner_dir = tmp.join("joiner");
+    let joiner_ui = Desktop::new(&joiner_dir);
+    let joiner = Arc::new(Client::new(
+        Edition::Lan,
+        joiner_dir.clone(),
+        joiner_dir.join("host"),
+        PathBuf::new(),
+        joiner_ui.clone(),
+    )?);
+    dispatch(
+        &joiner,
+        "session.connectRemote",
+        json!({"username":"Joiner","userCode":"Join01","joinCode":code.to_lowercase(),
+        "serverIp":"127.0.0.1","serverPort":8888,"tlsServerName":"localhost",
+        "caFile":host_dir.join("certs/server-lan.crt")}),
+    )
+    .await?;
+    await_state(&joiner, &joiner_ui, |state| {
+        state["connection"]["phase"] == "connected"
+    })
+    .await;
+    assert!(
+        owner.state()["connectionApprovals"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    dispatch(&joiner, "session.disconnect", json!({})).await?;
+
     dispatch(
         &owner,
         "room.create",
@@ -338,22 +373,17 @@ async fn lan_desktop_hosts_approves_and_transfers_encrypted_attachment() -> Resu
         "caFile":host_dir.join("certs/server-lan.crt")}),
     )
     .await?;
-    let approval = await_state(&owner, &owner_ui, |state| {
-        state["connectionApprovals"][0]["id"].is_string()
-    })
-    .await;
-    assert_eq!(guest.state()["connection"]["phase"], "connecting");
-    dispatch(
-        &owner,
-        "admin.action",
-        json!({"action":"approve_connection","targetUserCode":"Guest1",
-        "messageId":approval["connectionApprovals"][0]["id"]}),
-    )
-    .await?;
+    // The device bound on the first login reconnects without a new approval request.
     await_state(&guest, &guest_ui, |state| {
         state["connection"]["phase"] == "connected"
     })
     .await;
+    assert!(
+        owner.state()["connectionApprovals"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     dispatch(
         &guest,
         "conversation.selectRoom",
