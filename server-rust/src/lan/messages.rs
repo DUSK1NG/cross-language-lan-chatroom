@@ -78,6 +78,9 @@ impl Hub {
             let _ = approval.decision.send(approved);
             return Ok(());
         }
+        if self.join_action(id, request)? {
+            return Ok(());
+        }
 
         let target = self
             .codes

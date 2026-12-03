@@ -7,7 +7,6 @@ use std::{
 
 use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use ring::digest::{SHA256, digest};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{
@@ -16,7 +15,10 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use crate::{Client, checksum};
+use crate::{
+    Client, checksum,
+    trust::{certificate_code, certificate_key},
+};
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -38,13 +40,17 @@ pub struct Discovered {
     pub port: u16,
     pub certificate: Vec<u8>,
     pub path: PathBuf,
+    /// 证书 DER 的 SHA-256（十六进制）：记住房主证书时用它判断证书是否变了。
+    pub key: String,
+    /// 四位证书核对码，房主与访客当面核对用。
+    pub code: String,
     last_seen: Instant,
 }
 
 impl Discovered {
     pub fn summary(&self) -> Value {
         json!({"id": self.id, "hostName":self.name,"serverIp":self.address,"serverPort":self.port,
-            "fingerprintSha256":self.id,"known":self.path.is_file()})
+            "fingerprintSha256":self.id,"certificateCode":self.code,"known":self.path.is_file()})
     }
 
     pub fn recent(&self) -> bool {
@@ -168,11 +174,7 @@ impl DiscoveryState {
         else {
             return false;
         };
-        let key = digest(&SHA256, der.as_ref())
-            .as_ref()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
+        let key = certificate_key(der.as_ref());
         let now = Instant::now();
         if !self.allow(from, now) {
             return false;
@@ -195,6 +197,8 @@ impl DiscoveryState {
             port: announce.port,
             certificate,
             path: self.trusted_dir.join(format!("{key}.crt")),
+            code: certificate_code(der.as_ref()),
+            key: key.clone(),
             last_seen: now,
         };
         let changed = self.hosts.get(&key).is_none_or(|old| {

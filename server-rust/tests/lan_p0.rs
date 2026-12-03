@@ -725,3 +725,215 @@ async fn lan_unbound_session_reads_private_history_only_after_login() -> Result<
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+async fn connect_with_join_code(
+    connector: &TlsConnector,
+    address: SocketAddr,
+    (username, user_code, device_secret): (&str, &str, &str),
+    join_code: &str,
+) -> Result<Peer> {
+    let socket = TcpStream::connect(address).await?;
+    let mut peer = connector
+        .connect(ServerName::try_from("localhost")?, socket)
+        .await?;
+    write_message(
+        &mut peer,
+        &Message {
+            kind: "login".into(),
+            username: username.into(),
+            user_code: user_code.into(),
+            device_secret: device_secret.into(),
+            join_code: join_code.into(),
+            capabilities: vec![lan_chat_protocol::LAN_JOIN_CODE.into()],
+            ..Message::default()
+        },
+    )
+    .await?;
+    Ok(peer)
+}
+
+async fn owner_with_join_state(
+    connector: &TlsConnector,
+    address: SocketAddr,
+) -> Result<(Peer, Message)> {
+    let mut owner = connect_with_capabilities(
+        connector,
+        address,
+        "Owner",
+        OWNER_CODE,
+        "",
+        &[lan_chat_protocol::LAN_JOIN_CODE],
+    )
+    .await?;
+    next_kind(&mut owner, "login_ok").await?;
+    let state = next_kind(&mut owner, "join_code_state").await?;
+    Ok((owner, state))
+}
+
+async fn owner_join_action(
+    owner: &mut Peer,
+    action: &str,
+    enabled: bool,
+    join_code: &str,
+) -> Result<Message> {
+    write_message(
+        owner,
+        &Message {
+            kind: "admin_action".into(),
+            content: action.into(),
+            enabled,
+            join_code: join_code.into(),
+            ..Message::default()
+        },
+    )
+    .await?;
+    next_kind(owner, "join_code_state").await
+}
+
+#[tokio::test]
+async fn bound_device_skips_approval_but_new_and_reset_devices_do_not() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("lan-p0-bound-{}", Uuid::new_v4()));
+    let (mut child, address, connector) = start_lan_server(&root).await?;
+    let mut owner = connect(&connector, address, "Owner", OWNER_CODE, "").await?;
+    next_kind(&mut owner, "login_ok").await?;
+
+    // A first login that submits its own device secret still waits for the owner.
+    let mut first = connect(&connector, address, "Alice", GUEST_CODE, "device-a").await?;
+    let pending = next_kind(&mut first, "login_pending").await?;
+    assert!(pending.seconds_left > 0);
+    wait_for_approval(&mut owner, &pending.message_id).await?;
+    approve(&mut owner, &pending.message_id).await?;
+    next_kind(&mut first, "login_ok").await?;
+    drop(first);
+
+    // The bound device comes back without approval; another device does not get in.
+    let mut again = connect(&connector, address, "Alice", GUEST_CODE, "device-a").await?;
+    assert_eq!(next_message(&mut again).await?.kind, "login_ok");
+    let mut other = connect(&connector, address, "Alice", GUEST_CODE, "device-b").await?;
+    assert_eq!(next_message(&mut other).await?.kind, "login_error");
+    let mut stranger = connect(&connector, address, "Bob", "BOB001", "bob-device").await?;
+    assert_eq!(next_message(&mut stranger).await?.kind, "login_pending");
+
+    // Kicking resets the binding, so the same device has to be approved again.
+    write_message(
+        &mut owner,
+        &Message {
+            kind: "admin_action".into(),
+            content: "kick".into(),
+            target_user_code: GUEST_CODE.into(),
+            ..Message::default()
+        },
+    )
+    .await?;
+    timeout(WAIT, async {
+        while read_message(&mut again).await.is_ok() {}
+    })
+    .await?;
+    let mut reset = connect(&connector, address, "Alice", GUEST_CODE, "device-a").await?;
+    assert_eq!(next_message(&mut reset).await?.kind, "login_pending");
+
+    drop((owner, reset, stranger, other));
+    child.kill().await?;
+    child.wait().await?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn join_code_admits_without_approval_and_owner_controls_it() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("lan-p0-join-{}", Uuid::new_v4()));
+    let (mut child, address, connector) = start_lan_server(&root).await?;
+    let (mut owner, state) = owner_with_join_state(&connector, address).await?;
+    assert_eq!(state.join_code.len(), 4);
+    assert!(state.join_open && state.manual_approval);
+    assert!((1..=300).contains(&state.seconds_left));
+
+    let carol = ("Carol", "CAROL1", "carol-device");
+    let mut joined =
+        connect_with_join_code(&connector, address, carol, &state.join_code.to_lowercase()).await?;
+    assert_eq!(next_message(&mut joined).await?.kind, "login_ok");
+    drop(joined);
+    // The code bound the device, so it returns without a code.
+    let mut returned = connect_with_join_code(&connector, address, carol, "").await?;
+    assert_eq!(next_message(&mut returned).await?.kind, "login_ok");
+
+    // Without a code the default is still manual approval.
+    let mut waiting =
+        connect_with_join_code(&connector, address, ("Dave", "DAVE01", "dave-device"), "").await?;
+    assert_eq!(next_message(&mut waiting).await?.kind, "login_pending");
+
+    let state = owner_join_action(&mut owner, "join_manual_approval", false, "").await?;
+    assert!(!state.manual_approval);
+    let dave = ("Dave", "DAVE01", "dave-device");
+    let mut refused = connect_with_join_code(&connector, address, dave, "").await?;
+    let error = next_message(&mut refused).await?;
+    assert_eq!(error.kind, "login_error");
+    assert!(error.content.contains("join code"));
+
+    let state = owner_join_action(&mut owner, "join_code_open", false, "").await?;
+    assert!(!state.join_open);
+    let erin = ("Erin", "ERIN01", "erin-device");
+    let mut closed = connect_with_join_code(&connector, address, erin, &state.join_code).await?;
+    assert_eq!(next_message(&mut closed).await?.kind, "login_error");
+
+    owner_join_action(&mut owner, "join_code_open", true, "").await?;
+    let state = owner_join_action(&mut owner, "join_code_set", false, "k7m2").await?;
+    assert_eq!(state.join_code, "K7M2");
+    assert!(state.join_open, "setting a code keeps the entry open");
+    let mut custom = connect_with_join_code(&connector, address, erin, "k7m2").await?;
+    assert_eq!(next_message(&mut custom).await?.kind, "login_ok");
+
+    let before = state.join_code;
+    let state = owner_join_action(&mut owner, "join_code_refresh", false, "").await?;
+    assert_ne!(state.join_code, before);
+
+    drop((owner, returned, waiting, refused, closed, custom));
+    child.kill().await?;
+    child.wait().await?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn wrong_join_codes_lock_the_source_without_touching_bound_devices() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("lan-p0-join-lock-{}", Uuid::new_v4()));
+    let (mut child, address, connector) = start_lan_server(&root).await?;
+    let (owner, state) = owner_with_join_state(&connector, address).await?;
+
+    let alice = ("Alice", "ALICE1", "device-a");
+    let mut bound = connect_with_join_code(&connector, address, alice, &state.join_code).await?;
+    assert_eq!(next_message(&mut bound).await?.kind, "login_ok");
+    drop(bound);
+
+    // "0000" can never be generated: the alphabet has no zero.
+    let dave = ("Dave", "DAVE01", "dave-device");
+    for left in [4, 3, 2, 1] {
+        let mut peer = connect_with_join_code(&connector, address, dave, "0000").await?;
+        let error = next_message(&mut peer).await?;
+        assert_eq!(
+            (error.kind.as_str(), error.attempts_left),
+            ("login_error", left)
+        );
+    }
+    let mut fifth = connect_with_join_code(&connector, address, dave, "0000").await?;
+    let locked = next_message(&mut fifth).await?;
+    assert_eq!(locked.kind, "login_error");
+    assert_eq!(locked.attempts_left, 0);
+    assert!((1..=60).contains(&locked.seconds_left));
+
+    // Even the right code is refused while the source is locked.
+    let mut right = connect_with_join_code(&connector, address, dave, &state.join_code).await?;
+    let refused = next_message(&mut right).await?;
+    assert_eq!(refused.kind, "login_error");
+    assert!(refused.content.contains("Too many"));
+
+    // The lock is separate from the device check: the bound device still gets in.
+    let mut returned = connect_with_join_code(&connector, address, alice, "").await?;
+    assert_eq!(next_message(&mut returned).await?.kind, "login_ok");
+
+    drop((owner, returned));
+    child.kill().await?;
+    child.wait().await?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

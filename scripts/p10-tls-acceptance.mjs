@@ -158,7 +158,7 @@ async function run() {
     bob.close(); await new Promise((resolve) => setTimeout(resolve, 600));
     alice.send({ type: 'private_chat', target_user_code: 'P10B001', content: 'P10离线私信' });
     await expectContent(alice, 'system', 'offline');
-    bob = new Client('P10Bob', 'P10B001'); await bob.connect(); await login(bob, alice);
+    bob = new Client('P10Bob', 'P10B001'); await bob.connect(); await login(bob);
     await bob.waitFor((message) => message.type === 'offline_message' && message.content === 'P10离线私信');
     checks.push('Offline private delivery + reconnect: passed');
 

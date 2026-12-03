@@ -869,6 +869,7 @@ mod tests {
                     ipv6_prefix: 64,
                 })),
                 device_auth: DeviceAuth::new(DeviceAuthLimits::default()),
+                join_failures: crate::lan::join_limiter(64),
                 sessions: Arc::new(Semaphore::new(1)),
                 tls_handshake_timeout: Duration::from_secs(5),
                 login_frame_timeout: Duration::from_secs(8),
@@ -881,6 +882,7 @@ mod tests {
                     codes,
                     last_message: 0,
                     pending: HashMap::new(),
+                    join: crate::lan::approval::JoinPolicy::new(std::time::Instant::now()),
                     limits: RoomLimits::default(),
                 }),
             });

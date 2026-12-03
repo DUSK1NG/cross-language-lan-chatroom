@@ -238,6 +238,21 @@ pub struct Message {
     /// 房间目录分页起点；旧客户端不带此字段，缺省为 0 且序列化时省略。
     #[serde(default, skip_serializing_if = "is_zero")]
     pub rooms_offset: i64,
+    /// 登录时客户端提交的入房码；房主收到的 `join_code_state` 里是当前入房码。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub join_code: String,
+    /// `login_error` 因入房码错误而拒绝时，该来源在锁定前还能再试的次数。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub attempts_left: i64,
+    /// 审批请求或入房码距离过期的剩余秒数。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub seconds_left: i64,
+    /// `join_code_state`：入房码入口是否开启。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub join_open: bool,
+    /// `join_code_state`：没带入房码的连接是否走房主手动审批。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub manual_approval: bool,
 }
 
 fn is_false(value: &bool) -> bool {

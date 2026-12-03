@@ -14,8 +14,8 @@ use base64::{
 };
 use lan_chat_protocol::{
     HEARTBEAT, HEARTBEAT_INTERVAL_SECS, HEARTBEAT_TIMEOUT_SECS, LAN_DIRECTORY_PAGE,
-    LAN_HISTORY_PAGES, LAN_ROOM_ROLES, LocalHostCredentials, MAX_FRAME_BYTES, Message,
-    ONLINE_ACCOUNTS, ONLINE_BOT_KEY_SYNC, ONLINE_BOT_PERSONA_SYNC, ONLINE_BOT_SETTINGS,
+    LAN_HISTORY_PAGES, LAN_JOIN_CODE, LAN_ROOM_ROLES, LocalHostCredentials, MAX_FRAME_BYTES,
+    Message, ONLINE_ACCOUNTS, ONLINE_BOT_KEY_SYNC, ONLINE_BOT_PERSONA_SYNC, ONLINE_BOT_SETTINGS,
     ONLINE_GROUP_ATTACHMENTS, ONLINE_GROUP_MANAGEMENT, ONLINE_GROUPS, ONLINE_SOCIAL, ROOM_PASSWORD,
     read_message, write_message,
 };
@@ -30,7 +30,12 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use crate::{Client, Edition, state::ConnectionForm, transfers::Cryptography};
+use crate::{
+    Client, Edition,
+    state::ConnectionForm,
+    transfers::Cryptography,
+    trust::{PINS_FILE, Pins},
+};
 
 #[derive(Clone)]
 pub struct Session {
@@ -152,11 +157,15 @@ impl Network {
 pub struct Login {
     pub form: ConnectionForm,
     pub password: String,
+    /// 房主给的四位入房码；登录成功后清掉，重连不再重复提交。
+    pub join_code: String,
     pub register: bool,
     pub host: bool,
     /// 首次连接发现的房主时，`form.ca_file` 指向信任目录外的临时证书；
     /// TLS 与登录成功后移到这个 trusted-hosts 路径，会话未成功结束则删除临时证书。
     pub trust: Option<PathBuf>,
+    /// 与 `trust` 同时设置：（房主名，证书 DER 摘要），登录成功后一起记住。
+    pub pin: Option<(String, String)>,
 }
 
 impl Client {
@@ -400,6 +409,7 @@ impl Client {
                 username: form.username.clone(),
                 user_code: form.user_code.clone(),
                 device_secret: self.device_secret.clone(),
+                join_code: login.join_code.clone(),
                 host_session_token: host_token.into(),
                 capabilities: vec![
                     ROOM_PASSWORD.into(),
@@ -407,6 +417,7 @@ impl Client {
                     LAN_HISTORY_PAGES.into(),
                     LAN_ROOM_ROLES.into(),
                     LAN_DIRECTORY_PAGE.into(),
+                    LAN_JOIN_CODE.into(),
                 ],
                 ..Message::default()
             }
@@ -432,8 +443,13 @@ impl Client {
         }
         ensure!(
             response.kind == "login_ok",
-            "服务器拒绝登录: {}",
-            response.content
+            "服务器拒绝登录: {}{}",
+            response.content,
+            if response.attempts_left > 0 {
+                format!("（还可尝试 {} 次）", response.attempts_left)
+            } else {
+                String::new()
+            }
         );
         ensure!(
             self.edition != Edition::Online
@@ -447,7 +463,11 @@ impl Client {
             std::fs::create_dir_all(path.parent().expect("trusted certificate parent"))?;
             std::fs::rename(&login.form.ca_file, &path)?;
             login.form.ca_file = path;
+            if let Some((host, key)) = login.pin.take() {
+                Pins::load(self.dir.join(PINS_FILE))?.remember(&host, &key)?;
+            }
         }
+        login.join_code.clear();
         let form = &login.form;
         // 只有服务端回显了心跳能力才启用；旧服务端（含 Go 版）保持原行为。
         let heartbeat = response

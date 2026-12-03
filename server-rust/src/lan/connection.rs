@@ -1,5 +1,6 @@
 use super::{
-    APPROVAL_TIMEOUT, LOBBY, Peer, Server, store::password_hash, store::verify_device_binding,
+    APPROVAL_TIMEOUT, LOBBY, Peer, Server, approval::JoinCheck, store::password_hash,
+    store::verify_device_binding,
 };
 use crate::{
     Budget,
@@ -10,8 +11,8 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use lan_chat_protocol::{
-    HEARTBEAT, LAN_DIRECTORY_PAGE, LAN_HISTORY_PAGES, LAN_ROOM_ROLES, MAX_COMMAND_ID_BYTES,
-    MAX_FRAME_BYTES, Message, ROOM_PASSWORD, read_lan_command, read_message,
+    HEARTBEAT, LAN_DIRECTORY_PAGE, LAN_HISTORY_PAGES, LAN_JOIN_CODE, LAN_ROOM_ROLES,
+    MAX_COMMAND_ID_BYTES, MAX_FRAME_BYTES, Message, ROOM_PASSWORD, read_lan_command, read_message,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -126,10 +127,16 @@ impl DeviceAuth {
         }
     }
 
-    async fn verify(&self, ip: IpAddr, device_hash: String, device_secret: String) -> Result<()> {
-        // Unbound accounts have nothing to check, so they take no bcrypt slot.
+    async fn verify(
+        &self,
+        ip: IpAddr,
+        device_hash: String,
+        device_secret: String,
+    ) -> Result<DeviceCheck> {
+        // Unbound accounts have nothing to check, so they take no bcrypt slot. A submitted
+        // secret proves nothing for them: only the stored hash can make a device `Verified`.
         if device_hash.is_empty() {
-            return Ok(());
+            return Ok(DeviceCheck::Unbound);
         }
         let refused = Rejected("Too many failed device checks; try again later");
         ensure!(!self.banned(ip), refused);
@@ -145,7 +152,98 @@ impl DeviceAuth {
         if result.is_err() {
             self.record_failure(ip);
         }
-        result
+        result.map(|()| DeviceCheck::Verified)
+    }
+}
+
+/// What the stored device binding says about a login.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DeviceCheck {
+    /// The account has no bound device (new, reset, or kicked): nothing was proven.
+    Unbound,
+    /// The account has a bound device and the submitted secret matched its stored hash.
+    Verified,
+}
+
+/// How a login gets past admission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Entry {
+    /// No code or approval needed.
+    Admitted,
+    /// The client sent a join code that must be checked.
+    JoinCode,
+    /// The room owner must approve the connection.
+    Approval,
+    /// No code was sent and manual approval is off.
+    CodeRequired,
+}
+
+/// Only the local host bootstrap and a device whose secret matched an existing stored hash
+/// skip the join code and the approval. Everything else, including a first login that merely
+/// submits a client-generated device secret, has to present a code or wait for approval.
+pub(super) fn entry(
+    bootstrap: bool,
+    device: DeviceCheck,
+    join_code: &str,
+    manual_approval: bool,
+) -> Entry {
+    if bootstrap || device == DeviceCheck::Verified {
+        Entry::Admitted
+    } else if !join_code.trim().is_empty() {
+        Entry::JoinCode
+    } else if manual_approval {
+        Entry::Approval
+    } else {
+        Entry::CodeRequired
+    }
+}
+
+fn login_error(content: impl Into<String>, attempts_left: u32) -> Message {
+    Message {
+        kind: "login_error".into(),
+        content: content.into(),
+        attempts_left: i64::from(attempts_left),
+        ..Message::default()
+    }
+}
+
+/// Checks a submitted join code against the room's code and this source's failure count.
+/// Returns the `login_error` to send back, or `None` when the code is accepted.
+fn join_code_rejection(server: &Server, ip: IpAddr, code: &str) -> Option<Message> {
+    let now = Instant::now();
+    let locked = |left: Duration| {
+        let seconds = left.as_secs() + u64::from(left.subsec_nanos() > 0);
+        let mut message = login_error(
+            format!("Too many wrong join codes; try again in {seconds} seconds"),
+            0,
+        );
+        message.seconds_left = seconds as i64;
+        message
+    };
+    if let Some(left) = server.join_failures.lock_left(ip, now) {
+        return Some(locked(left));
+    }
+    let check = server.lock_hub().join.code.check(code, now);
+    match check {
+        JoinCheck::Accepted => {
+            server.join_failures.record_success(ip);
+            None
+        }
+        JoinCheck::Wrong => {
+            server.join_failures.record_failure(ip, now);
+            Some(match server.join_failures.lock_left(ip, now) {
+                Some(left) => locked(left),
+                None => login_error("Wrong join code", server.join_failures.remaining(ip, now)),
+            })
+        }
+        JoinCheck::Expired => Some(login_error(
+            "The join code has expired; ask the room owner for a new one",
+            0,
+        )),
+        JoinCheck::Closed => Some(login_error(
+            "The room is not accepting join codes right now",
+            0,
+        )),
     }
 }
 
@@ -153,6 +251,7 @@ async fn bind_approved_device(
     server: &Arc<Server>,
     identity: &Identity,
     device_secret: &str,
+    require_bound: bool,
 ) -> Result<bool> {
     for _ in 0..4 {
         let current = {
@@ -161,6 +260,12 @@ async fn bind_approved_device(
             hub.store.lan_device_hash(identity)?
         };
         if current.is_empty() {
+            // The device was verified against a stored hash that is gone now (kicked or reset
+            // in between), so it no longer holds an admission.
+            ensure!(
+                !require_bound,
+                Rejected("The device binding was reset; reconnect to request access again")
+            );
             if device_secret.is_empty() {
                 return Ok(false);
             }
@@ -262,6 +367,7 @@ pub(super) async fn serve(
             LAN_HISTORY_PAGES,
             LAN_ROOM_ROLES,
             LAN_DIRECTORY_PAGE,
+            LAN_JOIN_CODE,
         ]
         .into_iter()
         .filter(|supported| {
@@ -278,6 +384,7 @@ pub(super) async fn serve(
             identity,
             device_hash,
             request.device_secret.clone(),
+            request.join_code.clone(),
             admin,
             bootstrap,
             capabilities,
@@ -285,40 +392,69 @@ pub(super) async fn serve(
         ))
     })
     .await?;
-    let (identity, device_hash, device_secret, admin, bootstrap, capabilities, heartbeat) =
-        match auth {
-            Ok(auth) => auth,
-            Err(error) => {
-                return send(
-                    &mut stream,
-                    &Message {
-                        kind: "login_error".into(),
-                        content: reason(&error, "Connection identity failed").into(),
-                        ..Message::default()
-                    },
-                )
-                .await;
-            }
-        };
+    let (
+        identity,
+        device_hash,
+        device_secret,
+        join_code,
+        admin,
+        bootstrap,
+        capabilities,
+        heartbeat,
+    ) = match auth {
+        Ok(auth) => auth,
+        Err(error) => {
+            return send(
+                &mut stream,
+                &Message {
+                    kind: "login_error".into(),
+                    content: reason(&error, "Connection identity failed").into(),
+                    ..Message::default()
+                },
+            )
+            .await;
+        }
+    };
 
     // 设备绑定校验要算一次 bcrypt：在 hub 锁外、阻塞线程池上执行，受全局名额与来源封禁限制。
-    if let Err(error) = server
+    let device_check = match server
         .device_auth
         .verify(address.ip(), device_hash, device_secret.clone())
         .await
     {
-        return send(
-            &mut stream,
-            &Message {
-                kind: "login_error".into(),
-                content: reason(&error, "Connection identity failed").into(),
-                ..Message::default()
-            },
-        )
-        .await;
+        Ok(check) => check,
+        Err(error) => {
+            return send(
+                &mut stream,
+                &Message {
+                    kind: "login_error".into(),
+                    content: reason(&error, "Connection identity failed").into(),
+                    ..Message::default()
+                },
+            )
+            .await;
+        }
+    };
+
+    let manual_approval = server.lock_hub().join.manual_approval;
+    let admission = entry(bootstrap, device_check, &join_code, manual_approval);
+    match admission {
+        Entry::Admitted | Entry::Approval => (),
+        Entry::JoinCode => {
+            if let Some(rejection) = join_code_rejection(&server, address.ip(), &join_code) {
+                return send(&mut stream, &rejection).await;
+            }
+        }
+        Entry::CodeRequired => {
+            return send(
+                &mut stream,
+                &login_error("A join code is required to enter this room", 0),
+            )
+            .await;
+        }
     }
 
-    if !bootstrap {
+    if admission == Entry::Approval {
         let (id, decision) = server.lock_hub().request_approval(&identity);
         let mut incoming = [0];
         let outcome = async {
@@ -326,6 +462,7 @@ pub(super) async fn serve(
                 &mut stream,
                 &Message {
                     kind: "login_pending".into(),
+                    seconds_left: APPROVAL_TIMEOUT.as_secs() as i64,
                     message_id: id.clone(),
                     content: "Waiting for the room owner to approve this connection".into(),
                     ..Message::default()
@@ -359,7 +496,14 @@ pub(super) async fn serve(
         }
     }
 
-    let device_bound = match bind_approved_device(&server, &identity, &device_secret).await {
+    let device_bound = match bind_approved_device(
+        &server,
+        &identity,
+        &device_secret,
+        device_check == DeviceCheck::Verified,
+    )
+    .await
+    {
         Ok(device_bound) => device_bound,
         Err(error) => {
             return send(
@@ -424,6 +568,9 @@ pub(super) async fn serve(
         }];
         initial.extend(backlog);
         initial.extend(welcomes);
+        if admin && capabilities_set.contains(LAN_JOIN_CODE) {
+            initial.push(hub.join_state(Instant::now()));
+        }
         hub.register(
             id,
             Peer {
@@ -526,4 +673,87 @@ pub(super) async fn serve(
     };
     server.lock_hub().remove(id, true);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Store;
+
+    fn source() -> IpAddr {
+        "192.168.1.9".parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn submitted_secret_does_not_verify_an_unbound_account() {
+        let auth = DeviceAuth::new(DeviceAuthLimits::default());
+        let check = auth
+            .verify(source(), String::new(), "client-made-secret".into())
+            .await
+            .unwrap();
+        assert_eq!(check, DeviceCheck::Unbound);
+        for manual in [true, false] {
+            for code in ["", "ab3d"] {
+                assert_ne!(entry(false, check, code, manual), Entry::Admitted);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_stored_secret_verifies_a_bound_account() {
+        let auth = DeviceAuth::new(DeviceAuthLimits::default());
+        let hash = password_hash("device-secret").unwrap();
+        let verified = auth
+            .verify(source(), hash.clone(), "device-secret".into())
+            .await
+            .unwrap();
+        assert_eq!(verified, DeviceCheck::Verified);
+        assert_eq!(entry(false, verified, "", false), Entry::Admitted);
+        assert!(
+            auth.verify(source(), hash.clone(), "other-secret".into())
+                .await
+                .is_err()
+        );
+        assert!(auth.verify(source(), hash, String::new()).await.is_err());
+    }
+
+    #[test]
+    fn code_less_login_follows_the_manual_approval_setting() {
+        let unbound = DeviceCheck::Unbound;
+        assert_eq!(entry(false, unbound, "", true), Entry::Approval);
+        assert_eq!(entry(false, unbound, "  ", true), Entry::Approval);
+        assert_eq!(entry(false, unbound, "", false), Entry::CodeRequired);
+        assert_eq!(entry(false, unbound, "ab3d", true), Entry::JoinCode);
+        assert_eq!(entry(false, unbound, "ab3d", false), Entry::JoinCode);
+    }
+
+    #[test]
+    fn local_host_bootstrap_skips_admission() {
+        assert_eq!(
+            entry(true, DeviceCheck::Unbound, "", false),
+            Entry::Admitted
+        );
+    }
+
+    #[test]
+    fn kicked_or_reset_device_is_unbound_again() {
+        let root = std::env::temp_dir().join(format!("lan-reset-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open_lan(&root.join("chat.db")).unwrap();
+        let (identity, hash) = store.lan_identity("Alice", "ALICE1").unwrap();
+        assert!(hash.is_empty(), "a new account has no bound device");
+        store.ensure_lan_account(&identity).unwrap();
+        assert!(
+            store
+                .bind_lan_device_if_empty(&identity, &password_hash("device-secret").unwrap())
+                .unwrap()
+        );
+        let (_, bound) = store.lan_identity("Alice", "ALICE1").unwrap();
+        assert!(verify_device_binding(&bound, "device-secret").is_ok());
+
+        store.reset_lan_device(&identity.code).unwrap();
+        let (_, after_reset) = store.lan_identity("Alice", "ALICE1").unwrap();
+        assert!(after_reset.is_empty(), "reset clears the stored hash");
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
