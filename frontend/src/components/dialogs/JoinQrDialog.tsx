@@ -56,7 +56,7 @@ export function JoinQrDialog({ bridge, open, onOpenChange, join }: JoinQrDialogP
       description="同一局域网内的新人扫码即可进入。二维码里没有密码或密钥。">
       <div className="flex flex-col items-center gap-4">
         {matrix && invite && (
-          <svg role="img" aria-label="入房二维码" viewBox={`-2 -2 ${matrix.length + 4} ${matrix.length + 4}`}
+          <svg role="img" aria-label="入房二维码" viewBox={`-4 -4 ${matrix.length + 8} ${matrix.length + 8}`}
             className="size-[240px] rounded-[10px] bg-white text-black" shapeRendering="crispEdges">
             <path d={qrPath(matrix)} fill="currentColor" />
           </svg>

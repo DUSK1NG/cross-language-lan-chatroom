@@ -33,7 +33,10 @@ describe('JoinQrDialog', () => {
     await act(async () => { bridge.publishResult({ id: requests(bridge)[0].id, ok: true, joinInvite: invite() }); });
 
     const dialog = screen.getByRole('dialog', { name: '入房二维码' });
-    expect(dialog).toContainElement(screen.getByRole('img', { name: '入房二维码' }));
+    const qr = screen.getByRole('img', { name: '入房二维码' });
+    expect(dialog).toContainElement(qr);
+    // Four modules of quiet zone on every side, as the QR standard asks.
+    expect(qr.getAttribute('viewBox')).toMatch(/^-4 -4 (\d+) \1$/);
     expect(screen.getByLabelText('当前入房码')).toHaveTextContent('AB3D');
     expect(screen.getByLabelText('当前入房码')).toHaveClass('tabular-nums');
     expect(screen.getByText('0427')).toBeInTheDocument();
