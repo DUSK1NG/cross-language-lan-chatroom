@@ -227,6 +227,7 @@ public final class MainActivity extends Activity {
     private final ExecutorService fileTransfers = Executors.newSingleThreadExecutor();
     private final ExecutorService imageLoads = Executors.newSingleThreadExecutor();
     private final ExecutorService socialRequests = Executors.newSingleThreadExecutor();
+    private final ExecutorService updateWork = Executors.newSingleThreadExecutor();
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Map<String, Contact> contacts = new LinkedHashMap<>();
     private final Map<String, Group> groupDirectory = new LinkedHashMap<>();
@@ -3707,6 +3708,7 @@ public final class MainActivity extends Activity {
         });
         permission.setBackground(ripple(card(WHITE, 18), false));
         addSpaced(options, permission, 8);
+        addSpaced(options, button("检查更新", false, this::showUpdates), 16);
         addSpaced(options, button("机器人设置", false, this::showBotSettings), 16);
         Button logout = button("退出登录", false, () -> {
             int unsent = unsentCount(ownCode);
@@ -3722,6 +3724,170 @@ public final class MainActivity extends Activity {
         logout.setTextColor(DANGER);
         addSpaced(options, logout, 26);
         enter(options, 12, 0, 260);
+    }
+
+    private void showUpdates() {
+        LinearLayout body = socialPage("检查更新", this::showSettings, false);
+        body.setPadding(0, dp(14), 0, dp(16));
+        new UpdateScreen(body);
+    }
+
+    /**
+     * Manual update check. The package is only offered for install after its minisign signature has
+     * verified; both sources are checked the same way.
+     */
+    private final class UpdateScreen {
+        private final LinearLayout body;
+        private final Button official;
+        private final Button mirror;
+        private final TextView status = label("", 14, MUTED);
+        private final TextView notesTitle = label("更新说明", 13, MUTED);
+        private final TextView notes = label("", 15, INK);
+        private final TextView verified = label("安装包已通过签名校验", 14, ACCENT);
+        private final Button action;
+        private UpdateSource source;
+        private UpdateController.Available available;
+        private File apk;
+        private boolean busy;
+
+        UpdateScreen(LinearLayout body) {
+            this.body = body;
+            source = savedUpdateSource();
+            addSpaced(body, label("更新源", 13, MUTED), 0);
+            LinearLayout choice = new LinearLayout(MainActivity.this);
+            official = button(UpdateSource.GITHUB.label(), false, () -> choose(UpdateSource.GITHUB));
+            mirror = button(UpdateSource.MIRROR.label(), false, () -> choose(UpdateSource.MIRROR));
+            choice.addView(official, new LinearLayout.LayoutParams(0, -2, 1));
+            LinearLayout.LayoutParams second = new LinearLayout.LayoutParams(0, -2, 1);
+            second.setMarginStart(dp(8));
+            choice.addView(mirror, second);
+            addSpaced(body, choice, 8);
+            addSpaced(body, label("国内网络打不开 GitHub 时选镜像源。两个源下载后都会用内置公钥验签，签名不对会直接终止。", 13, MUTED), 8);
+            action = button("检查更新", true, this::act);
+            addSpaced(body, action, 18);
+            addSpaced(body, status, 14);
+            addSpaced(body, notesTitle, 18);
+            addSpaced(body, notes, 6);
+            addSpaced(body, verified, 14);
+            notesTitle.setVisibility(View.GONE);
+            notes.setVisibility(View.GONE);
+            verified.setVisibility(View.GONE);
+            highlight();
+            updateWork.execute(() -> UpdateInstaller.clear(MainActivity.this));
+        }
+
+        private UpdateSource savedUpdateSource() {
+            try {
+                return UpdateSource.parse(preferences().getString(PREF_UPDATE_SOURCE, UpdateSource.GITHUB.id()));
+            } catch (IOException unknown) {
+                return UpdateSource.GITHUB;
+            }
+        }
+
+        private void choose(UpdateSource next) {
+            if (busy) return;
+            source = next;
+            preferences().edit().putString(PREF_UPDATE_SOURCE, next.id()).apply();
+            available = null;
+            apk = null;
+            action.setText("检查更新");
+            notesTitle.setVisibility(View.GONE);
+            notes.setVisibility(View.GONE);
+            verified.setVisibility(View.GONE);
+            status.setText("");
+            highlight();
+        }
+
+        private void highlight() {
+            official.setBackground(controlBackground(source == UpdateSource.GITHUB));
+            official.setTextColor(controlInk(source == UpdateSource.GITHUB));
+            mirror.setBackground(controlBackground(source == UpdateSource.MIRROR));
+            mirror.setTextColor(controlInk(source == UpdateSource.MIRROR));
+        }
+
+        private void act() {
+            if (busy) return;
+            if (apk != null) install();
+            else if (available != null) download();
+            else check();
+        }
+
+        private void working(String text) {
+            busy = true;
+            action.setEnabled(false);
+            status.setTextColor(MUTED);
+            status.setText(text);
+        }
+
+        private void settle(String text, boolean failed) {
+            busy = false;
+            action.setEnabled(true);
+            status.setTextColor(failed ? DANGER : MUTED);
+            status.setText(text);
+        }
+
+        private void check() {
+            working("正在检查…");
+            UpdateSource checked = source;
+            updateWork.execute(() -> {
+                try {
+                    UpdateController.Available found = controller().check(checked);
+                    main.post(() -> {
+                        if (!body.isAttachedToWindow()) return;
+                        available = found;
+                        if (found == null) {
+                            settle("已是最新版本", false);
+                            return;
+                        }
+                        settle("可更新至 " + found.release().version() + " · "
+                                + String.format(java.util.Locale.ROOT, "%.1f", found.release().size() / 1048576.0)
+                                + " MiB\n来源：" + found.source().label(), false);
+                        notesTitle.setVisibility(View.VISIBLE);
+                        notes.setText(found.release().notes().isEmpty() ? "这一版没有附更新说明。" : found.release().notes());
+                        notes.setVisibility(View.VISIBLE);
+                        action.setText("下载安装包");
+                    });
+                } catch (IOException error) {
+                    main.post(() -> { if (body.isAttachedToWindow()) settle(String.valueOf(error.getMessage()), true); });
+                }
+            });
+        }
+
+        private void download() {
+            working("正在下载 0%");
+            UpdateController.Available target = available;
+            updateWork.execute(() -> {
+                try {
+                    long total = target.release().size();
+                    File verifiedApk = controller().download(target, UpdateInstaller.directory(MainActivity.this), received ->
+                            main.post(() -> { if (busy) status.setText("正在下载 " + (received * 100 / total) + "%"); }));
+                    main.post(() -> {
+                        if (!body.isAttachedToWindow()) return;
+                        apk = verifiedApk;
+                        settle("下载完成", false);
+                        verified.setVisibility(View.VISIBLE);
+                        action.setText("安装更新");
+                    });
+                } catch (IOException error) {
+                    main.post(() -> { if (body.isAttachedToWindow()) settle(String.valueOf(error.getMessage()), true); });
+                }
+            });
+        }
+
+        private void install() {
+            if (!UpdateInstaller.mayInstall(MainActivity.this)) {
+                status.setTextColor(MUTED);
+                status.setText("请先允许本应用安装应用，返回后再点「安装更新」。");
+                startActivity(UpdateInstaller.permissionIntent(MainActivity.this));
+                return;
+            }
+            startActivity(UpdateInstaller.installIntent(MainActivity.this, apk));
+        }
+
+        private UpdateController controller() throws IOException {
+            return new UpdateController(new HttpsFetcher(), BuildConfig.UPDATER_PUBLIC_KEY,
+                    UpdateManifest.releaseVersion(BuildConfig.VERSION_NAME), System.getenv("LETSCHAT_MIRROR_PREFIX"));
+        }
     }
 
     private void showBotSettings() {
@@ -4114,6 +4280,7 @@ public final class MainActivity extends Activity {
     private static final String PREF_SERVER = "server_endpoint";
     /** 隐私模式：禁止截屏、录屏，最近任务里不显示内容。默认关闭，以免挡住用户自己截图。 */
     private static final String PREF_PRIVACY = "privacy_mode";
+    private static final String PREF_UPDATE_SOURCE = "update_source";
     /** 主题切换重建 Activity 后，下一次进入主页时改回设置页。 */
     private static boolean reopenSettingsAfterRecreate;
 

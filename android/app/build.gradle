@@ -23,6 +23,9 @@ if (!workspaceVersion.find()) {
 }
 def releasePatch = workspaceVersion.group(1).toInteger()
 def releaseKeystore = providers.environmentVariable('LANCHAT_ANDROID_KEYSTORE').orNull
+// The Online edition's updater public key, the one that signs the Android APK. Public by design:
+// it is the trust anchor the app checks downloaded updates against. Empty in local builds.
+def updaterPublicKey = providers.environmentVariable('LANCHAT_ONLINE_UPDATER_PUBLIC_KEY').getOrElse('').replaceAll('[^A-Za-z0-9+/=]', '')
 
 android {
     namespace 'dev.dusk1ng.lanchat'
@@ -36,6 +39,10 @@ android {
         versionCode (16 + releasePatch)
         versionName "0.4.${releasePatch}"
         ndk.abiFilters 'arm64-v8a'
+        buildConfigField 'String', 'UPDATER_PUBLIC_KEY', "\"${updaterPublicKey}\""
+    }
+    buildFeatures {
+        buildConfig true
     }
 
     if (releaseKeystore != null) {
