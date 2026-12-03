@@ -6,6 +6,7 @@ import { createCommand } from '../bridge/chatBridge';
 import type { BridgeState, ChatBridgeClient, ConnectionApprovalRequest, MemberSummary, MessageItem } from '../bridge/types';
 import { ConversationSidebar } from '../components/sidebar/ConversationSidebar';
 import { buildEntries, isActive, type ConversationFilter } from '../components/sidebar/conversations';
+import { ApprovalBanner } from '../components/chat/ApprovalBanner';
 import { ChatHeader } from '../components/chat/ChatHeader';
 import { ConnectionBanner } from '../components/chat/ConnectionBanner';
 import { MessageList, conversationKey } from '../components/chat/MessageList';
@@ -14,6 +15,7 @@ import { Composer, type QuoteDraft } from '../components/composer/Composer';
 import { InfoPanel } from '../components/shell/InfoPanel';
 import { ResizeHandle, useSidebarWidth } from '../components/shell/ResizeHandle';
 import { ApprovalDialog } from '../components/dialogs/ApprovalDialog';
+import { JoinQrDialog } from '../components/dialogs/JoinQrDialog';
 import { OnlineGroupInfo, OnlineGroupTools } from '../components/dialogs/OnlineGroups';
 import { AdminConfirmDialog, CreateRoomDialog, JoinRoomDialog, MemberDialog, RoomManageDialog, StartPrivateDialog, type AdminAction, type RoomAction } from '../components/dialogs/RoomDialogs';
 import { Avatar } from '../components/ui/avatar';
@@ -82,6 +84,7 @@ export function WorkspacePage({ bridge, state, onSettings, onReconnect, theme = 
   const [managePending, setManagePending] = useState(false);
   const [manageFeedback, setManageFeedback] = useState(idle);
   const [approvalsOpen, setApprovalsOpen] = useState(false);
+  const [qrOpen, setQrOpen] = useState(false);
   const [profile, setProfile] = useState<MemberSummary | null>(null);
   const [pendingAdmin, setPendingAdmin] = useState<{ action: AdminAction; member: MemberSummary } | null>(null);
   const [adminPending, setAdminPending] = useState(false);
@@ -128,16 +131,6 @@ export function WorkspacePage({ bridge, state, onSettings, onReconnect, theme = 
     setLocalDrafts((current) => ({ ...current, [key]: value }));
   }, [key, onDraftChange]);
   useEffect(() => { setQuote(null); setHistoryQuery(''); setSearchOpen(false); setManageOpen(false); }, [key]);
-
-  // Only a brand-new request pops the dialog; it can be dismissed at any time so the owner can
-  // keep chatting, and requests already seen never re-open it on their own.
-  const seenApprovals = useRef(new Set<string>());
-  const approvalIds = approvals.map((request) => request.id).join(',');
-  useEffect(() => {
-    const fresh = approvals.filter((request) => !seenApprovals.current.has(request.id));
-    for (const request of approvals) seenApprovals.current.add(request.id);
-    if (state.identity.admin && fresh.length > 0) setApprovalsOpen(true);
-  }, [approvalIds, approvals, state.identity.admin]);
 
   const selectFromList = () => { if (narrow) setPhoneView('chat'); };
 
@@ -274,7 +267,7 @@ export function WorkspacePage({ bridge, state, onSettings, onReconnect, theme = 
       : createCommand('conversation.selectDirect', { userCode: next.direct.userCode }));
   };
 
-  const anyDialog = createOpen || privateOpen || groupTools || joinRoom !== null || manageOpen || approvalsOpen || profile !== null || pendingAdmin !== null;
+  const anyDialog = createOpen || privateOpen || groupTools || joinRoom !== null || manageOpen || approvalsOpen || qrOpen || profile !== null || pendingAdmin !== null;
   useHotkeys({
     focusSearch: (event) => {
       const search = document.querySelector<HTMLInputElement>('[data-hotkey="search"]');
@@ -335,9 +328,13 @@ export function WorkspacePage({ bridge, state, onSettings, onReconnect, theme = 
             }} onDrop={onDrop}>
             <ChatHeader state={state} infoOpen={infoOpen} onToggleInfo={() => setInfoOpen((open) => !open)} canManage={canManageRoom}
               onManageRoom={openManage} onConnectionApprovals={() => setApprovalsOpen(true)} onRefresh={refresh}
+              bridge={bridge} onShowJoinQr={() => setQrOpen(true)}
               historyQuery={historyQuery} onHistoryQueryChange={updateHistoryQuery} searchOpen={searchOpen} onSearchOpenChange={setSearchOpen}
               onBack={narrow ? () => setPhoneView('list') : undefined} />
             <ConnectionBanner connection={state.connection} onReconnect={onReconnect} />
+            {state.identity.admin && approvals.length > 0 && (
+              <ApprovalBanner requests={approvals} onResolve={resolveApproval} onOpenAll={() => setApprovalsOpen(true)} />
+            )}
             {searchOpen && historyQuery.trim() && state.searchHasMore && (
               <Button variant="ghost" size="sm" className="self-center" aria-disabled={state.searchLoading}
                 onClick={() => { if (!state.searchLoading) bridge.dispatch(createCommand('history.searchMore', {})); }}>
@@ -379,6 +376,7 @@ export function WorkspacePage({ bridge, state, onSettings, onReconnect, theme = 
       <RoomManageDialog key={activeRoom} open={manageOpen && canManageRoom} onOpenChange={setManageOpen} room={activeRoom} pending={managePending} feedback={manageFeedback}
         canDelete={canAdministerRoom} canEditRoles={canEditRoomRoles} canSetPassword={canEditRoomRoles && room?.private === true} onAction={roomAction} />
       <ApprovalDialog open={approvalsOpen} onOpenChange={setApprovalsOpen} requests={approvals} onResolve={resolveApproval} />
+      {state.joinCode && <JoinQrDialog bridge={bridge} open={qrOpen} onOpenChange={setQrOpen} join={state.joinCode} />}
       <MemberDialog member={profile} localUserCode={state.identity.userCode} canManage={state.identity.admin} feedback={adminFeedback} pending={adminPending}
         onOpenChange={(open) => { if (!open) setProfile(null); }} onDirect={startDirect}
         onAdmin={(action, member) => { setAdminFeedback(idle); setPendingAdmin({ action, member }); }} />

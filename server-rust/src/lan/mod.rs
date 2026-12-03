@@ -18,7 +18,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use clap::Args as ClapArgs;
+use clap::{Args as ClapArgs, ValueEnum};
 use lan_chat_protocol::{LocalHostCredentials, Message};
 use tokio::{
     net::TcpListener,
@@ -52,8 +52,20 @@ fn join_limiter(ipv6_prefix: u8) -> FailureLimiter {
     })
 }
 
+/// How a connection that is not a verified device gets in when it sends no join code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum JoinMode {
+    /// Wait for the owner's approval.
+    Manual,
+    /// Refuse: a join code is required. The owner can switch to manual approval at runtime.
+    Code,
+}
+
 #[derive(ClapArgs)]
 pub(crate) struct Options {
+    /// 没带入房码的连接如何处理：`manual` 等房主审批，`code` 直接拒绝并要求入房码。
+    #[arg(long, value_enum, default_value_t = JoinMode::Manual)]
+    lan_join_mode: JoinMode,
     #[arg(long)]
     auto_cert: bool,
     #[arg(long)]
@@ -335,7 +347,7 @@ pub(crate) async fn run(args: Args) -> Result<()> {
             clients: HashMap::new(),
             codes: HashMap::new(),
             pending: HashMap::new(),
-            join: approval::JoinPolicy::new(Instant::now()),
+            join: approval::JoinPolicy::new(Instant::now(), args.lan.lan_join_mode == JoinMode::Manual),
             limits: RoomLimits {
                 max_rooms: args.lan.lan_max_rooms,
                 max_rooms_per_user: args.lan.lan_max_rooms_per_user,

@@ -154,6 +154,45 @@ impl Network {
     }
 }
 
+/// The server refused a join code and reported how many tries remain or how long the lock lasts.
+#[derive(Debug)]
+pub(crate) struct JoinRejected {
+    pub content: String,
+    pub attempts_left: i64,
+    pub lock_seconds: i64,
+}
+
+impl std::fmt::Display for JoinRejected {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "服务器拒绝登录: {}", self.content)?;
+        if self.attempts_left > 0 {
+            write!(formatter, "（还可尝试 {} 次）", self.attempts_left)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for JoinRejected {}
+
+/// The `lastError` published when a session ends: a join code rejection also carries the
+/// remaining tries and the lock length so the page can show them without parsing text.
+pub(crate) fn connection_failure(error: &anyhow::Error) -> serde_json::Value {
+    let mut payload = crate::error_payload(
+        "connection_failed",
+        &format!("{error:#}"),
+        "controller",
+        "",
+        true,
+    );
+    if let Some(rejection) = error.downcast_ref::<JoinRejected>() {
+        payload["joinFailure"] = json!({
+            "attemptsLeft": rejection.attempts_left,
+            "lockSeconds": rejection.lock_seconds
+        });
+    }
+    payload
+}
+
 pub struct Login {
     pub form: ConnectionForm,
     pub password: String,
@@ -441,15 +480,20 @@ impl Client {
                 .await
                 .context("房主审批超时")??;
         }
+        if response.kind == "login_error"
+            && (response.attempts_left > 0 || response.seconds_left > 0)
+        {
+            return Err(JoinRejected {
+                content: response.content,
+                attempts_left: response.attempts_left,
+                lock_seconds: response.seconds_left,
+            }
+            .into());
+        }
         ensure!(
             response.kind == "login_ok",
-            "服务器拒绝登录: {}{}",
-            response.content,
-            if response.attempts_left > 0 {
-                format!("（还可尝试 {} 次）", response.attempts_left)
-            } else {
-                String::new()
-            }
+            "服务器拒绝登录: {}",
+            response.content
         );
         ensure!(
             self.edition != Edition::Online
@@ -652,13 +696,7 @@ impl Client {
         }
         state.phase = "error";
         state.status = "连接中断";
-        state.last_error = Some(crate::error_payload(
-            "connection_failed",
-            &format!("{error:#}"),
-            "controller",
-            "",
-            true,
-        ));
+        state.last_error = Some(connection_failure(error));
         for id in state.room_commands.drain() {
             self.result(&id, Err(anyhow::anyhow!("连接中断")));
         }
@@ -700,6 +738,8 @@ impl Client {
             .args(args)
             .args([
                 "--lan-discovery",
+                "--lan-join-mode",
+                "code",
                 "--discovery-name",
                 &login.form.username,
                 "--admin-code",
@@ -748,4 +788,43 @@ fn server_process(path: &PathBuf) -> Command {
     #[cfg(windows)]
     command.creation_flags(0x08000000);
     command
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn join_rejection_reports_attempts_and_lock_as_fields() {
+        let wrong = anyhow::Error::new(JoinRejected {
+            content: "Wrong join code".into(),
+            attempts_left: 3,
+            lock_seconds: 0,
+        });
+        let payload = connection_failure(&wrong);
+        assert_eq!(payload["joinFailure"]["attemptsLeft"], 3);
+        assert_eq!(payload["joinFailure"]["lockSeconds"], 0);
+        assert!(
+            payload["message"]
+                .as_str()
+                .unwrap()
+                .contains("还可尝试 3 次")
+        );
+
+        let locked = anyhow::Error::new(JoinRejected {
+            content: "Too many wrong join codes; try again in 60 seconds".into(),
+            attempts_left: 0,
+            lock_seconds: 60,
+        });
+        assert_eq!(
+            connection_failure(&locked)["joinFailure"]["lockSeconds"],
+            60
+        );
+    }
+
+    #[test]
+    fn other_failures_carry_no_join_failure() {
+        let payload = connection_failure(&anyhow::anyhow!("服务器拒绝登录: Expired"));
+        assert!(payload.get("joinFailure").is_none());
+    }
 }

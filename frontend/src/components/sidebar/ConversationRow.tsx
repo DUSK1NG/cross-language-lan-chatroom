@@ -27,7 +27,9 @@ export const ConversationRow = memo(function ConversationRow({ entry, active, on
         ringClass={active ? 'ring-active' : 'ring-sidebar group-hover:ring-hover'} />
       <span className="flex min-w-0 flex-1 flex-col">
         <span className="flex min-w-0 items-center gap-1">
-          {entry.kind === 'room' && entry.room.private && <Lock size={14} aria-hidden="true" className={cn('shrink-0', active ? 'text-ink-2' : 'text-ink-3')} />}
+          {entry.kind === 'room' && entry.room.private && (
+            <span role="img" aria-label="私密频道" title="私密频道" className="inline-flex shrink-0 text-warning"><Lock size={14} aria-hidden="true" /></span>
+          )}
           <span className="truncate text-[13px] leading-[18px] font-medium text-ink">{entry.title}</span>
           {mls && (
             <span title="端到端加密" aria-label={`${entry.title} 端到端加密`} className="inline-flex shrink-0 text-ink-3">

@@ -13,6 +13,9 @@ use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter, Manager, Url, async_runtime::Mutex};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
+use mirror::{Prefix, Source};
+
+mod mirror;
 mod statement;
 
 const EDITION: &str = if cfg!(feature = "online") {
@@ -52,15 +55,24 @@ pub struct Updates(Mutex<Option<Pending>>);
 
 struct Pending {
     update: Update,
+    /// Where the installer is downloaded from: the official URL or its mirror.
+    download_url: Url,
     statement: statement::Statement,
     size: u64,
     bytes: Option<Vec<u8>>,
 }
 
+fn floor_log(app: &AppHandle) -> Result<PathBuf> {
+    Ok(app.path().app_local_data_dir()?.join(format!("updater-floor-{EDITION}.log")))
+}
+
 fn saved_floor(app: &AppHandle) -> Result<String> {
-    let path = app.path().app_local_data_dir()?.join(format!("updater-floor-{EDITION}.log"));
-    match fs::read_to_string(&path) {
-        Ok(text) => floor_from_log(&text, &path),
+    saved_floor_at(&floor_log(app)?)
+}
+
+fn saved_floor_at(path: &Path) -> Result<String> {
+    match fs::read_to_string(path) {
+        Ok(text) => floor_from_log(&text, path),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(env!("CARGO_PKG_VERSION").to_owned()),
         Err(error) => Err(error.into()),
     }
@@ -76,14 +88,22 @@ fn floor_from_log(text: &str, path: &Path) -> Result<String> {
     Ok(floor)
 }
 
-fn persist_floor(app: &AppHandle, floor: &str) -> Result<()> {
-    if statement::version(floor)? <= statement::version(&saved_floor(app)?)? { return Ok(()); }
-    let dir = app.path().app_local_data_dir()?;
-    fs::create_dir_all(&dir)?;
-    let mut file = OpenOptions::new().create(true).append(true).open(dir.join(format!("updater-floor-{EDITION}.log")))?;
+/// Raises the stored floor. Only `commit_install` calls this, so a check, a cancelled install, a
+/// failed download or a failed signature check can never lock the floor.
+fn raise_floor_at(path: &Path, floor: &str) -> Result<()> {
+    if statement::version(floor)? <= statement::version(&saved_floor_at(path)?)? { return Ok(()); }
+    if let Some(dir) = path.parent() { fs::create_dir_all(dir)?; }
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     writeln!(file, "{floor}")?;
     file.sync_all()?;
     Ok(())
+}
+
+/// The last step before the installer is started: the downloaded bytes must match the signed
+/// statement, and only then does the statement's floor become the stored floor.
+fn commit_install(statement: &statement::Statement, bytes: &[u8], log: &Path) -> Result<()> {
+    statement.verify_bytes(bytes)?;
+    raise_floor_at(log, &statement.floor)
 }
 
 async fn bounded_document(url: Url) -> Result<Vec<u8>> {
@@ -147,15 +167,18 @@ fn https_client(
 }
 
 #[tauri::command]
-pub async fn check_desktop_update(app: AppHandle) -> Result<Option<Value>, String> {
+pub async fn check_desktop_update(app: AppHandle, source: Option<String>) -> Result<Option<Value>, String> {
     async {
+        let source = Source::parse(source.as_deref().unwrap_or("github"))?;
+        let prefix = Prefix::new(std::env::var("LETSCHAT_MIRROR_PREFIX").ok().as_deref())?;
         let state = app.state::<Updates>();
         let mut pending = state.0.lock().await;
         *pending = None;
         let key = PUBLIC_KEY
             .filter(|key| !key.trim().is_empty())
             .context("当前构建未配置签名更新公钥")?;
-        let endpoint = Url::parse(option_env!("LANCHAT_UPDATER_ENDPOINT").unwrap_or(CHANNEL))?;
+        let official = Url::parse(option_env!("LANCHAT_UPDATER_ENDPOINT").unwrap_or(CHANNEL))?;
+        let endpoint = mirror::manifest_endpoint(source, &official, &prefix)?;
         https(&endpoint)?;
         let roots = tls_roots()?;
         let updater = app
@@ -183,11 +206,12 @@ pub async fn check_desktop_update(app: AppHandle) -> Result<Option<Value>, Strin
         // Resolve beside the installer, never trust metadata to supply a different signing key.
         let suffix = if update.download_url.path().contains("-rc.") { "-rc" } else { "" };
         let name = format!("release-{EDITION}{suffix}.json");
-        let bytes = bounded_document(update.download_url.join(&name)?).await?;
-        let signature = bounded_document(update.download_url.join(&format!("{name}.sig"))?).await?;
+        let download_url = mirror::download_url(source, &update.download_url, update.raw_json["platforms"][TARGET]["mirror_url"].as_str(), &prefix)?;
+        ensure!(download_url.path_segments().and_then(Iterator::last) == Some(INSTALLER), "镜像资产与当前安装版不匹配");
+        let bytes = bounded_document(download_url.join(&name)?).await?;
+        let signature = bounded_document(download_url.join(&format!("{name}.sig"))?).await?;
         let statement = statement::verify(&bytes, &signature, key)?;
         statement.validate(env!("CARGO_PKG_VERSION"), &update.version, size, &saved_floor(&app)?, chrono::Utc::now())?;
-        persist_floor(&app, &statement.floor)?;
         let summary = json!({
             "version": update.version,
             "notes": update.body,
@@ -195,9 +219,11 @@ pub async fn check_desktop_update(app: AppHandle) -> Result<Option<Value>, Strin
             "size": size,
             "installed": is_installed()?,
             "portableUrl": update.download_url.join(ZIP)?,
+            "source": match source { Source::Github => "github", Source::Mirror => "mirror" },
         });
         *pending = Some(Pending {
             update,
+            download_url,
             statement,
             size,
             bytes: None,
@@ -220,7 +246,7 @@ pub async fn download_desktop_update(app: AppHandle, version: String) -> Result<
         pending.bytes = None;
         let mut response = https_client(reqwest::Client::builder(), tls_roots()?)
             .build()?
-            .get(pending.update.download_url.as_str())
+            .get(pending.download_url.as_str())
             .send()
             .await?
             .error_for_status()?;
@@ -273,7 +299,8 @@ pub async fn install_desktop_update(app: AppHandle, version: String) -> Result<(
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-
+        // The installer is verified and on disk; this is the point where the update is committed.
+        commit_install(&pending.statement, bytes, &floor_log(&app)?)?;
         let mut directory = std::ffi::OsString::from("/DIR=");
         directory.push(executable_dir()?);
         app.state::<Arc<Client>>().close().await?;
@@ -292,6 +319,59 @@ pub async fn install_desktop_update(app: AppHandle, version: String) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn statement(floor: &str, bytes: &[u8]) -> statement::Statement {
+        let sha256: String = ring::digest::digest(&ring::digest::SHA256, bytes)
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        serde_json::from_value(json!({
+            "schema": 1, "edition": EDITION, "target": TARGET, "version": "99.1.0",
+            "installer": INSTALLER, "sha256": sha256, "size": bytes.len(), "min_supported": "1.0.0",
+            "floor": floor, "key_id": "0000000000000000",
+            "issued_at": "2026-11-01T00:00:00Z", "expires_at": "2026-12-01T00:00:00Z"
+        }))
+        .unwrap()
+    }
+
+    fn log() -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("lan-floor-{}", std::process::id()))
+            .join(format!("{:x}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        (dir.join("updater-floor.log"), dir)
+    }
+
+    #[test]
+    fn a_failed_verification_never_raises_the_floor() {
+        let (log, dir) = log();
+        let statement = statement("99.0.0", b"installer");
+        for bad in [&b"tampered"[..], b"", b"installerinstaller"] {
+            assert!(commit_install(&statement, bad, &log).is_err());
+            assert!(!log.exists(), "the floor log must not be created");
+        }
+        assert_eq!(saved_floor_at(&log).unwrap(), env!("CARGO_PKG_VERSION"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_verified_installer_raises_the_floor_once() {
+        let (log, dir) = log();
+        let statement = statement("99.0.0", b"installer");
+        commit_install(&statement, b"installer", &log).unwrap();
+        commit_install(&statement, b"installer", &log).unwrap();
+        assert_eq!(saved_floor_at(&log).unwrap(), "99.0.0");
+        assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_older_statement_floor_never_lowers_the_stored_floor() {
+        let (log, dir) = log();
+        commit_install(&statement("99.5.0", b"a"), b"a", &log).unwrap();
+        commit_install(&statement("99.0.0", b"b"), b"b", &log).unwrap();
+        assert_eq!(saved_floor_at(&log).unwrap(), "99.5.0");
+        let _ = fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn corrupt_floor_log_names_the_file_and_the_fix() {

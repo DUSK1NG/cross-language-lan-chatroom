@@ -187,6 +187,12 @@ export function verifyReleaseAssets({ releaseDir, edition, verifier, publicKey, 
   if (platform.size !== size) {
     throw new Error(`manifest size ${platform.size} 与安装器实际大小 ${size} 不一致`);
   }
+  // The mirror link is `<https prefix><official url>`; clients download the same bytes from it
+  // and still check them against the signature, so it only has to point at the same installer.
+  if (typeof platform.mirror_url !== 'string' || !/^https:\/\/[^/]+\/.*https:\/\//.test(platform.mirror_url)
+    || !platform.mirror_url.endsWith(platform.url)) {
+    throw new Error(`manifest 缺少镜像链接，或镜像链接没有指向 ${platform.url}`);
+  }
   const signature = readFileSync(join(releaseDir, `${installer}.sig`), 'utf8').trim();
   if (platform.signature !== signature) {
     throw new Error('manifest 中的签名与安装器签名文件不一致');

@@ -1,0 +1,112 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+
+import {
+  DEFAULT_MIRROR_PREFIX,
+  buildManifest,
+  mirrorUrl,
+  officialDownloadUrl,
+  plainNotes,
+  releaseNotesPath
+} from '../updater-manifest.mjs';
+
+const notesFile = [
+  '# LAN Chat 1.5.0',
+  '',
+  '这一版加入了入房码。',
+  '',
+  '## 更新说明',
+  '',
+  '- 进房间只要输入 4 位入房码，不用再等房主批准。',
+  '- 国内网络打不开 GitHub 时，可以在设置里改用镜像源更新。',
+  '',
+  '## 技术说明',
+  '',
+  '- 新增能力 lan-join-code-v1。',
+  ''
+].join('\n');
+
+const inputs = {
+  tag: 'v1.5.0',
+  version: '1.5.0',
+  edition: 'lan',
+  installer: 'LANChat-Setup-x64.exe',
+  signature: 'c2lnbmF0dXJl',
+  size: 1234,
+  notes: '更新说明',
+  keyId: '0123456789abcdef',
+  now: new Date('2026-12-03T00:00:00Z')
+};
+
+describe('release notes', () => {
+  it('finds the notes file for a version, final or release candidate', () => {
+    assert.equal(releaseNotesPath('1.5.0'), 'docs/release-notes/v1.5.0.md');
+  });
+
+  it('uses only the plain-language section when the file has one', () => {
+    assert.equal(plainNotes(notesFile), [
+      '- 进房间只要输入 4 位入房码，不用再等房主批准。',
+      '- 国内网络打不开 GitHub 时，可以在设置里改用镜像源更新。'
+    ].join('\n'));
+  });
+
+  it('uses the whole file when it has no plain-language section', () => {
+    assert.equal(plainNotes('# LAN Chat 1.4.3\n\n修复了一个问题。\n'), '# LAN Chat 1.4.3\n\n修复了一个问题。');
+  });
+
+  it('refuses an empty note or an empty plain-language section', () => {
+    assert.throws(() => plainNotes('  \n'), /更新说明为空/);
+    assert.throws(() => plainNotes('# x\n\n## 更新说明\n\n## 技术说明\n- a\n'), /更新说明为空/);
+  });
+});
+
+describe('mirror links', () => {
+  it('prefixes the official URL', () => {
+    assert.equal(DEFAULT_MIRROR_PREFIX, 'https://dl.dusk1ng.dev/');
+    assert.equal(
+      mirrorUrl(DEFAULT_MIRROR_PREFIX, 'https://github.com/o/r/releases/download/v1.5.0/a.exe'),
+      'https://dl.dusk1ng.dev/https://github.com/o/r/releases/download/v1.5.0/a.exe'
+    );
+  });
+
+  it('refuses a prefix that is not a plain https directory', () => {
+    for (const prefix of ['http://dl.example/', 'https://dl.example', 'https://u@dl.example/', 'https://dl.example/?x=1', 'dl.example/']) {
+      assert.throws(() => mirrorUrl(prefix, 'https://github.com/o/r/a.exe'), /镜像前缀/, prefix);
+    }
+  });
+});
+
+describe('updater manifest', () => {
+  it('carries the official link, the mirror link, the signature and the notes', () => {
+    const manifest = buildManifest(inputs);
+    const official = officialDownloadUrl('v1.5.0', 'LANChat-Setup-x64.exe');
+    const platform = manifest.platforms['windows-x86_64-lan'];
+
+    assert.equal(manifest.version, '1.5.0');
+    assert.equal(manifest.pub_date, '2026-12-03T00:00:00.000Z');
+    assert.equal(manifest.notes, '更新说明');
+    assert.equal(platform.url, official);
+    assert.equal(platform.mirror_url, `${DEFAULT_MIRROR_PREFIX}${official}`);
+    assert.equal(platform.signature, 'c2lnbmF0dXJl');
+    assert.equal(platform.size, 1234);
+    assert.equal(manifest.signature_key_id, '0123456789abcdef');
+  });
+
+  it('honours a different mirror prefix', () => {
+    const manifest = buildManifest({ ...inputs, mirrorPrefix: 'https://mirror.example/gh/' });
+    assert.match(manifest.platforms['windows-x86_64-lan'].mirror_url, /^https:\/\/mirror\.example\/gh\/https:\/\/github\.com\//);
+  });
+
+  it('names the online edition target', () => {
+    const manifest = buildManifest({ ...inputs, edition: 'online', installer: 'LANChat-Online-Setup-x64.exe' });
+    assert.ok(manifest.platforms['windows-x86_64-online']);
+  });
+
+  it('rejects a signature that is not base64', () => {
+    assert.throws(() => buildManifest({ ...inputs, signature: 'not base64!' }), /签名格式无效/);
+  });
+
+  it('rejects a key id that is not 16 hex digits', () => {
+    assert.throws(() => buildManifest({ ...inputs, keyId: 'nope' }), /key_id/);
+  });
+});

@@ -132,6 +132,21 @@ async fn lan_desktop_hosts_approves_and_transfers_encrypted_attachment() -> Resu
         state["identity"]["admin"] == true
     })
     .await;
+    // A hosted room starts in join-code mode; this test also covers the owner's manual approval.
+    await_state(&owner, &owner_ui, |state| {
+        state["joinCode"]["manualApproval"] == false
+    })
+    .await;
+    dispatch(
+        &owner,
+        "admin.action",
+        json!({"action":"join_manual_approval","enabled":true}),
+    )
+    .await?;
+    await_state(&owner, &owner_ui, |state| {
+        state["joinCode"]["manualApproval"] == true
+    })
+    .await;
 
     dispatch(
         &guest,

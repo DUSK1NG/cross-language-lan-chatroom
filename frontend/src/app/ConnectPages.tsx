@@ -6,7 +6,10 @@ import type { BridgeState, ChatBridgeClient, LanDiscoveredHost } from '../bridge
 import catBrandMark from '../assets/lan-chat-cat.png';
 import { Button } from '../components/ui/button';
 import { IconButton } from '../components/ui/icon-button';
+import { JoinCodeInput } from '../components/connect/JoinCodeInput';
+import { useCountdown } from '../hooks/useCountdown';
 import { cn } from '../lib/cn';
+import { joinCodeLength } from '../lib/joinCode';
 
 export type ConnectionMode = 'remote' | 'guest' | 'tunnel';
 const discoveryRefreshIntervalMs = 3000;
@@ -46,6 +49,8 @@ function PageHeader({ title, onBack, busy }: { title: string; onBack: () => void
 
 function ConnectionStatus({ state }: { state: BridgeState }) {
   const message = state.connection.lastError?.message;
+  // A refused join code is explained next to the code cells instead.
+  if (state.connection.lastError?.joinFailure) return null;
   if (!message) return <p className="text-small text-ink-2">{state.connection.statusText}</p>;
   return <p role="alert" className="rounded-md bg-hover px-3 py-2 text-small text-danger-text">{message}</p>;
 }
@@ -205,6 +210,11 @@ export function RemoteConnectionPage({ bridge, state, mode, onBack }: {
   const [selectedHostId, setSelectedHostId] = useState('');
   const [manualEntry, setManualEntry] = useState(!guest);
   const [fingerprintConfirmed, setFingerprintConfirmed] = useState(false);
+  const [joinCode, setJoinCode] = useState('');
+  const [shakeToken, setShakeToken] = useState(0);
+  const [failureToken, setFailureToken] = useState(0);
+  const [connectError, setConnectError] = useState<{ code: string; message: string } | null>(null);
+  const connectRequest = useRef('');
   const busy = state.connection.phase === 'connecting' || state.connection.phase === 'reconnecting';
   const validPort = Number.isInteger(Number(serverPort)) && Number(serverPort) >= 1 && Number(serverPort) <= 65535;
   const discovery = state.lanDiscovery ?? { scanning: false, hosts: [] };
@@ -217,6 +227,26 @@ export function RemoteConnectionPage({ bridge, state, mode, onBack }: {
   const selectedHostMissing = Boolean(selectedHost) && !liveHost;
   const showManualFields = !guest || manualEntry || !selectedHost;
   const joiningHost = guest && selectedHost && !manualEntry;
+
+  useEffect(() => bridge.subscribeCommandResult((result) => {
+    if (result.id !== connectRequest.current) return;
+    connectRequest.current = '';
+    if (!result.ok) setConnectError({ code: result.error?.code ?? '', message: result.error?.message ?? '无法连接聊天室' });
+  }), [bridge]);
+
+  // A refused code empties the cells and shakes them; a lock keeps them shut until it runs out.
+  const failure = state.connection.phase === 'error' ? state.connection.lastError?.joinFailure : undefined;
+  const failed = failure !== undefined;
+  const attemptsLeft = failure?.attemptsLeft;
+  const lockSeconds = failure?.lockSeconds ?? 0;
+  useEffect(() => {
+    if (!failed) return;
+    setJoinCode('');
+    setShakeToken((token) => token + 1);
+    setFailureToken((token) => token + 1);
+  }, [failed, attemptsLeft, lockSeconds, state.connection.lastError?.message]);
+  const lockLeft = useCountdown(lockSeconds, String(failureToken));
+  const locked = failed && lockSeconds > 0 && lockLeft > 0;
 
   useEffect(() => bridge.subscribeCommandResult((result) => {
     if (result.id !== certificateRequest.current) return;
@@ -250,22 +280,35 @@ export function RemoteConnectionPage({ bridge, state, mode, onBack }: {
     return () => window.clearTimeout(timer);
   }, [selectedHostId, hostIds, discovery.hosts]);
 
-  function connect() {
-    if (busy || !username.trim() || !userCode.trim()) return;
+  function send(command: ReturnType<typeof createCommand>) {
+    connectRequest.current = command.id;
+    setConnectError(null);
+    bridge.dispatch(command);
+  }
+
+  function connect(code = joinCode, confirmed = fingerprintConfirmed) {
+    if (busy || locked || !username.trim() || !userCode.trim()) return;
+    const joinPart = code.length === joinCodeLength ? { joinCode: code } : {};
     if (joiningHost) {
-      if (!selectedHost.known && !fingerprintConfirmed) return;
-      bridge.dispatch(createCommand('session.connectDiscoveredHost', {
-        hostId: selectedHost.id, username: username.trim(), userCode: userCode.trim(),
-        ...(fingerprintConfirmed ? { fingerprintSha256: selectedHost.fingerprintSha256 } : {})
+      if (!selectedHost.known && !confirmed) return;
+      send(createCommand('session.connectDiscoveredHost', {
+        hostId: selectedHost.id, username: username.trim(), userCode: userCode.trim(), ...joinPart,
+        ...(confirmed ? { fingerprintSha256: selectedHost.fingerprintSha256 } : {})
       }));
       return;
     }
     if (!serverIp.trim() || !validPort) return;
-    bridge.dispatch(createCommand('session.connectRemote', {
+    send(createCommand('session.connectRemote', {
       serverIp: serverIp.trim(), serverPort: Number(serverPort), username: username.trim(),
-      userCode: userCode.trim(), caFile: caFile.trim(),
+      userCode: userCode.trim(), caFile: caFile.trim(), ...joinPart,
       ...(tunnel ? { tlsServerName: 'localhost' } : {})
     }));
+  }
+
+  function forgetPinnedCertificate() {
+    if (!selectedHost) return;
+    bridge.dispatch(createCommand('session.forgetHostPin', { hostId: selectedHost.id }));
+    setConnectError(null);
   }
 
   function selectHost(hostId: string) {
@@ -325,14 +368,25 @@ export function RemoteConnectionPage({ bridge, state, mode, onBack }: {
           )}
           {joiningHost && (
             <div className="flex flex-col gap-2 border-t border-divider pt-3 text-small text-ink-2">
+              {selectedHost.certificateCode && (
+                <p className="flex items-center gap-3"><KeyRound size={16} aria-hidden="true" className="shrink-0" />
+                  <span>房主证书核对码</span>
+                  <strong aria-label="房主证书核对码" className="tabular-nums text-[28px] font-semibold tracking-[0.2em] text-ink">{selectedHost.certificateCode}</strong>
+                </p>
+              )}
               <p className="flex items-start gap-2"><KeyRound size={16} aria-hidden="true" className="mt-0.5 shrink-0" /><span>房主证书指纹<span className="num block break-all">{selectedHost.fingerprintSha256}</span></span></p>
               {selectedHostMissing && (
                 <p role="status" className="flex items-start gap-2 text-warning"><RefreshCw size={14} aria-hidden="true" className="mt-0.5 shrink-0 animate-[spin_2s_linear_infinite]" /><span>暂时没有收到房主广播，正在重新搜索；核对中的选择会保留片刻。</span></p>
               )}
               {!selectedHost.known && <label className="flex cursor-pointer items-start gap-2 text-ink">
                 <input type="checkbox" className="mt-0.5 size-4 accent-[var(--accent)]" checked={fingerprintConfirmed}
-                  onChange={(event) => setFingerprintConfirmed(event.target.checked)} disabled={busy} />
-                我已通过可信渠道核对房主名称和上述指纹
+                  onChange={(event) => {
+                    setFingerprintConfirmed(event.target.checked);
+                    if (event.target.checked && joinCode.length === joinCodeLength) connect(joinCode, true);
+                  }} disabled={busy} />
+                {selectedHost.certificateCode
+                  ? `我已核对房主屏幕上的证书核对码 ${selectedHost.certificateCode}，与上面一致`
+                  : '我已通过可信渠道核对房主名称和上述指纹'}
               </label>}
             </div>
           )}
@@ -358,9 +412,27 @@ export function RemoteConnectionPage({ bridge, state, mode, onBack }: {
           {certificateError && <p role="alert" className="w-full text-small text-danger-text">{certificateError}</p>}
         </div>}
       </div>
+      <section aria-label="join-code" className="flex flex-col items-center gap-2 rounded-md bg-bg p-4">
+        <strong className="text-body font-medium">输入房主给你的入房码</strong>
+        <JoinCodeInput value={joinCode} onChange={setJoinCode} onComplete={(code) => connect(code)} disabled={busy || locked} shakeToken={shakeToken} />
+        {locked ? (
+          <p role="status" className="text-small text-warning">错误次数过多，{lockLeft} 秒后可重试</p>
+        ) : failed && attemptsLeft !== undefined && attemptsLeft > 0 ? (
+          <p role="status" className="text-small text-warning">入房码不对，还可以再试 {attemptsLeft} 次</p>
+        ) : (
+          <small className="text-small text-ink-2">没有入房码时，可以直接加入并等房主批准。</small>
+        )}
+      </section>
+      {connectError && (connectError.code === 'certificate_changed' ? (
+        <div role="alert" className="flex flex-col gap-2 rounded-md border border-danger-text bg-hover p-3 text-small text-danger-text">
+          <strong className="text-body">房主的证书变了，已拦截连接</strong>
+          <p>{connectError.message}</p>
+          {selectedHost && <Button variant="danger-outline" size="sm" className="self-start" onClick={forgetPinnedCertificate}>移除旧记录</Button>}
+        </div>
+      ) : <p role="alert" className="text-small text-danger-text">{connectError.message}</p>)}
       <div className="flex justify-end gap-2 pt-2">
         <Button variant="ghost" onClick={onBack} disabled={busy}>返回</Button>
-        <Button variant="primary" aria-label={joiningHost ? 'one-click-join' : 'connect-session'} onClick={connect} disabled={disabled}>
+        <Button variant="primary" aria-label={joiningHost ? 'one-click-join' : 'connect-session'} onClick={() => connect()} disabled={disabled || locked}>
           {busy && <Loader2 size={16} aria-hidden="true" className="animate-[spin_0.8s_linear_infinite]" />}
           {busy ? '连接中…' : (joiningHost ? '确认并加入' : '连接')}
         </Button>

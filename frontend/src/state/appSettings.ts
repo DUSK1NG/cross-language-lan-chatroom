@@ -6,6 +6,8 @@ export type SizePreference = 'small' | 'medium' | 'large';
 export type NewTextMotion = 'fade' | 'instant';
 export type BubbleMotion = 'pop' | 'morph' | 'rise' | 'fly';
 export type ScrollMotion = 'smooth' | 'jump';
+/** Where the desktop app looks for updates: GitHub releases, or the mirror for networks that cannot reach it. */
+export type UpdateSource = 'github' | 'mirror';
 
 export type AppSettings = {
   showSendTime: boolean;
@@ -17,13 +19,14 @@ export type AppSettings = {
   bubbleMotion: BubbleMotion;
   scrollMotion: ScrollMotion;
   caretMotion: boolean;
+  updateSource: UpdateSource;
 };
 
 const STORAGE_KEY = 'lan-chat.settings';
 const SETTINGS_EVENT = 'lan-chat-settings-changed';
 const defaults: AppSettings = {
   showSendTime: true, theme: 'system', accent: 'orange', messageSize: 'medium', bubbleRadius: 'medium',
-  newText: 'fade', bubbleMotion: 'fly', scrollMotion: 'smooth', caretMotion: true
+  newText: 'fade', bubbleMotion: 'fly', scrollMotion: 'smooth', caretMotion: true, updateSource: 'github'
 };
 const themes: ThemePreference[] = ['system', 'light', 'dark'];
 export const accentPresets: AccentPreset[] = ['blue', 'green', 'violet', 'orange', 'rose'];
@@ -31,6 +34,7 @@ const sizes: SizePreference[] = ['small', 'medium', 'large'];
 const newTextMotions: NewTextMotion[] = ['fade', 'instant'];
 const bubbleMotions: BubbleMotion[] = ['pop', 'morph', 'rise', 'fly'];
 const scrollMotions: ScrollMotion[] = ['smooth', 'jump'];
+const updateSources: UpdateSource[] = ['github', 'mirror'];
 
 /** Drops unknown values from storage so a hand-edited or older entry cannot break the UI. */
 function sanitize(settings: AppSettings): AppSettings {
@@ -44,7 +48,8 @@ function sanitize(settings: AppSettings): AppSettings {
     bubbleMotion: bubbleMotions.includes(settings.bubbleMotion) ? settings.bubbleMotion
       : (settings.bubbleMotion as string) === 'grow' ? 'pop' : defaults.bubbleMotion,
     scrollMotion: scrollMotions.includes(settings.scrollMotion) ? settings.scrollMotion : defaults.scrollMotion,
-    caretMotion: settings.caretMotion !== false
+    caretMotion: settings.caretMotion !== false,
+    updateSource: updateSources.includes(settings.updateSource) ? settings.updateSource : defaults.updateSource
   };
 }
 

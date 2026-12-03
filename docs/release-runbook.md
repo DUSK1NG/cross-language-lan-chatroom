@@ -22,6 +22,8 @@ node .\scripts\check-version.mjs   # 必须输出“发布版本一致：X.Y.Z�
 
 先修改根 `Cargo.toml` 的工作区版本和桌面版本说明，再运行 `node scripts/check-version.mjs --sync`。发行说明位于 `docs/release-notes/vX.Y.Z.md`。
 
+升级清单里的更新说明取自这份发行说明：文件里有 `## 更新说明` 一节时，只把这一节（写给不读代码的人看的话）放进清单；没有这一节的旧说明整份放进去。清单同时带官方源链接（`url`）、国内镜像源链接（`mirror_url`，格式为 `<镜像前缀><官方链接>`）和签名信息（`signature`、`signature_key_id`）。镜像前缀默认 `https://dl.dusk1ng.dev/`，发版时用环境变量 `LETSCHAT_MIRROR_PREFIX` 覆盖。`verify-release-assets` 会拒绝没有镜像链接、或镜像链接指向别的文件的清单。镜像只负责转发：客户端下载后无论从哪个源，都要用内置公钥验签。
+
 签名发布由 `.github/workflows/release.yml` 处理。在 GitHub 的 `release` 环境配置发布审批。LAN 使用 `LANCHAT_UPDATER_PRIVATE_KEY` 和 `LANCHAT_UPDATER_PRIVATE_KEY_PASSWORD`，Online 使用 `LANCHAT_ONLINE_UPDATER_PRIVATE_KEY` 和 `LANCHAT_ONLINE_UPDATER_PRIVATE_KEY_PASSWORD`，两版使用不同的签名密钥。仓库变量 `LANCHAT_UPDATER_PUBLIC_KEY` 和 `LANCHAT_ONLINE_UPDATER_PUBLIC_KEY` 配置各版随客户端编译的公钥。
 
 Android 发布使用 Secrets `LANCHAT_ANDROID_KEYSTORE_BASE64`、`LANCHAT_ANDROID_KEY_ALIAS`、`LANCHAT_ANDROID_STORE_PASSWORD`、`LANCHAT_ANDROID_KEY_PASSWORD` 和 `LANCHAT_ANDROID_GOOGLE_SERVICES_JSON`。签名密钥须能覆盖已发行 APK。工作流解码 keystore 到 runner 临时目录，构建结束后删除临时签名文件。

@@ -443,6 +443,14 @@ html[data-effects='off'] {
 html[data-effects='off'] .surface-glass { background-color: var(--bg-elevated); backdrop-filter: none; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @keyframes skeleton-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.55; } }
+@keyframes join-code-shake {
+  0%, 100% { transform: translateX(0); }
+  20% { transform: translateX(-8px); }
+  40% { transform: translateX(7px); }
+  60% { transform: translateX(-5px); }
+  80% { transform: translateX(3px); }
+}
+.join-code-input[data-shake='true'] { animation: join-code-shake 0.35s ease-in-out; }
 
 /* 切换主题时 300ms 颜色交叉淡化（首次绘制不触发） */
 html.theme-transition:not([data-effects='off']) *,

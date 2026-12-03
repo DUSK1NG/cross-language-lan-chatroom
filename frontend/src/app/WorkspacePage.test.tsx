@@ -462,7 +462,7 @@ describe('WorkspacePage', () => {
     }));
   });
 
-  it('lets an administrator resolve a pending member connection', () => {
+  it('lets an administrator resolve a pending member connection from the banner', () => {
     const state: BridgeState = {
       ...workspaceState,
       identity: { ...workspaceState.identity, admin: true },
@@ -471,10 +471,10 @@ describe('WorkspacePage', () => {
     const bridge = createFakeBridge(state);
     render(<WorkspacePage bridge={bridge} state={state} />);
 
-    const dialog = screen.getByRole('dialog', { name: '连接审批' });
-    expect(within(dialog).getByText('Cara#C003')).toBeInTheDocument();
-    expect(within(dialog).getByText(/用户名和用户代码不是密码/)).toBeInTheDocument();
-    fireEvent.click(within(dialog).getByRole('button', { name: '允许连接' }));
+    const banner = screen.getByRole('region', { name: '待审批连接' });
+    expect(within(banner).getByText(/Cara#C003/)).toBeInTheDocument();
+    expect(screen.queryByRole('dialog', { name: '连接审批' })).not.toBeInTheDocument();
+    fireEvent.click(within(banner).getByRole('button', { name: '允许' }));
 
     expect(bridge.commands).toContainEqual(expect.objectContaining({
       type: 'admin.action',
@@ -482,21 +482,23 @@ describe('WorkspacePage', () => {
     }));
   });
 
-  it('opens connection approval immediately when an administrator receives a member request', () => {
+  it('shows a new member request as a banner without taking over the screen', () => {
     const state: BridgeState = { ...workspaceState, identity: { ...workspaceState.identity, admin: true }, connectionApprovals: [] };
     const bridge = createFakeBridge(state);
     const { rerender } = render(<WorkspacePage bridge={bridge} state={state} />);
-    expect(screen.queryByRole('dialog', { name: '连接审批' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: '待审批连接' })).not.toBeInTheDocument();
 
     rerender(<WorkspacePage bridge={bridge} state={{
-      ...state, connectionApprovals: [{ id: '42', displayName: 'Cara', userCode: 'C003', requestedAt: '2026-08-24T10:00:00Z' }]
+      ...state, connectionApprovals: [{ id: '42', displayName: 'Cara', userCode: 'C003', requestedAt: new Date().toISOString() }]
     }} />);
 
-    expect(screen.getByRole('dialog', { name: '连接审批' })).toBeInTheDocument();
-    expect(screen.getByText('Cara#C003')).toBeInTheDocument();
+    expect(screen.getByRole('region', { name: '待审批连接' })).toHaveTextContent('Cara#C003');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    // The composer stays usable while the request waits.
+    expect(screen.getByLabelText('消息输入框')).toBeEnabled();
   });
 
-  it('lets the owner collapse a pending connection approval without a decision', async () => {
+  it('opens the full approval list from the header while the banner stays', async () => {
     const state: BridgeState = {
       ...workspaceState,
       identity: { ...workspaceState.identity, admin: true },
@@ -504,15 +506,33 @@ describe('WorkspacePage', () => {
     };
     render(<WorkspacePage bridge={createFakeBridge(state)} state={state} />);
 
+    fireEvent.click(screen.getByRole('button', { name: /连接审批/ }));
     const dialog = screen.getByRole('dialog', { name: '连接审批' });
-    fireEvent.pointerDown(document.body);
     fireEvent.keyDown(dialog, { key: 'Escape' });
 
     await waitFor(() => expect(screen.queryByRole('dialog', { name: '连接审批' })).not.toBeInTheDocument());
-    // The request is still pending and stays reachable from the header badge.
-    expect(screen.getByRole('button', { name: /连接审批/ })).toBeInTheDocument();
+    expect(screen.getByRole('region', { name: '待审批连接' })).toBeInTheDocument();
   });
 
+  it('shows the join code capsule to the owner only, and opens the QR code from it', () => {
+    const owner: BridgeState = {
+      ...workspaceState,
+      identity: { ...workspaceState.identity, admin: true },
+      joinCode: { code: 'AB3D', secondsLeft: 200, open: true, manualApproval: false }
+    };
+    const bridge = createFakeBridge(owner);
+    const { unmount } = render(<WorkspacePage bridge={bridge} state={owner} />);
+    expect(screen.getByLabelText('当前入房码')).toHaveTextContent('AB3D');
+
+    fireEvent.click(screen.getByRole('button', { name: '显示入房二维码' }));
+    expect(screen.getByRole('dialog', { name: '入房二维码' })).toBeInTheDocument();
+    expect(bridge.commands).toContainEqual(expect.objectContaining({ type: 'session.joinInvite' }));
+    unmount();
+
+    const member: BridgeState = { ...workspaceState, joinCode: { code: 'AB3D', secondsLeft: 200, open: true, manualApproval: false } };
+    render(<WorkspacePage bridge={createFakeBridge(member)} state={member} />);
+    expect(screen.queryByLabelText('当前入房码')).not.toBeInTheDocument();
+  });
   it('keeps the administrator connection approval inbox available when it is empty', () => {
     const state: BridgeState = { ...workspaceState, identity: { ...workspaceState.identity, admin: true }, connectionApprovals: [] };
     render(<WorkspacePage bridge={createFakeBridge(state)} state={state} />);

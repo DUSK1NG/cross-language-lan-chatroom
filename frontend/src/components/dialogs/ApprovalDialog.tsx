@@ -12,7 +12,7 @@ import { EmptyState } from '../ui/states';
 
 /** Matches the server's connection approval timeout. */
 export const approvalTimeoutMs = 60_000;
-const fadeAfterExpiryMs = 1500;
+export const fadeAfterExpiryMs = 1500;
 
 type ApprovalDialogProps = {
   open: boolean;
@@ -28,7 +28,7 @@ type ApprovalDialogProps = {
  * normally shares the server's clock, but a remote admin may not, so a timestamp that is
  * in the future or already older than the timeout counts from when this UI first saw it.
  */
-function deadlineFor(request: ConnectionApprovalRequest, firstSeen: number): number {
+export function deadlineFor(request: ConnectionApprovalRequest, firstSeen: number): number {
   const created = Date.parse(request.requestedAt);
   const age = firstSeen - created;
   const trusted = Number.isFinite(created) && age >= 0 && age < approvalTimeoutMs;

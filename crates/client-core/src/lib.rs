@@ -18,7 +18,7 @@ use anyhow::{Context, Result, bail, ensure};
 use chrono::{SecondsFormat, Utc};
 use lan_chat_protocol::{
     BOT_PERSONA_ERROR_MAX_BYTES, BOT_PERSONA_ID_MAX_BYTES, BOT_PERSONA_PROMPT_MAX_BYTES,
-    BotPersona, BotPersonaRef, BotPersonaSummary, LAN_DIRECTORY_PAGE, LAN_HISTORY_PAGES,
+    BotPersona, BotPersonaRef, BotPersonaSummary, JoinUri, LAN_DIRECTORY_PAGE, LAN_HISTORY_PAGES,
     LAN_ROOM_ROLES, MAX_FRAME_BYTES, Message, ONLINE_BOT_KEY_SYNC, ONLINE_BOT_PERSONA_SYNC,
     ONLINE_BOT_SETTINGS, ONLINE_FILES, ONLINE_GROUP_ATTACHMENTS, ONLINE_GROUP_MANAGEMENT,
     ONLINE_GROUPS, ONLINE_HISTORY_PAGES, ONLINE_IMAGES, ONLINE_SOCIAL, OnlineBotSettings,
@@ -31,7 +31,7 @@ use uuid::Uuid;
 
 use session::{Login, Network};
 use state::{ConnectionForm, Conversation, State, merge};
-use trust::{PINS_FILE, PinCheck, Pins};
+use trust::{CertificateChanged, PINS_FILE, PinCheck, Pins};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Edition {
@@ -257,13 +257,15 @@ impl Client {
                     if discovered.path.is_file() {
                         payload.form.ca_file = discovered.path;
                     } else {
-                        ensure!(
-                            Pins::load(self.dir.join(PINS_FILE))?
-                                .check(&discovered.name, &discovered.key)
-                                != PinCheck::Changed,
-                            "房主「{}」的证书与首次记住的不一致，已拦截连接。确认房主重装过证书后，先移除这条记录再连接",
-                            discovered.name
-                        );
+                        if Pins::load(self.dir.join(PINS_FILE))?
+                            .check(&discovered.name, &discovered.key)
+                            == PinCheck::Changed
+                        {
+                            return Err(CertificateChanged {
+                                host: discovered.name,
+                            }
+                            .into());
+                        }
                         ensure!(
                             payload.fingerprint_sha256 == discovered.id,
                             "请先核对并确认房主证书指纹"
@@ -327,6 +329,38 @@ impl Client {
                 return Ok(Some(
                     json!({"certificateCode":certificate_code_from_pem(&pem)?}),
                 ));
+            }
+            "session.joinInvite" => {
+                ensure!(self.edition == Edition::Lan, "在线版没有入房码");
+                let (code, name) = {
+                    let state = self.state.lock().expect("client state");
+                    let (join, _) = state
+                        .join
+                        .as_ref()
+                        .context("入房码尚未就绪，请先作为房主连接")?;
+                    (join.join_code.clone(), state.identity.username.clone())
+                };
+                let host = if payload.form.server_ip.trim().is_empty() {
+                    lan_ipv4().context("无法确定本机局域网地址，请手动填写")?
+                } else {
+                    payload.form.server_ip.trim().to_owned()
+                };
+                let pem = fs::read(self.host_dir.join("certs/server-lan.crt"))
+                    .context("房主证书还没有生成")?;
+                let invite = JoinUri {
+                    host,
+                    port: 8888,
+                    code: code.to_ascii_uppercase(),
+                    fingerprint: certificate_code_from_pem(&pem)?,
+                    name: (!name.is_empty()).then_some(name),
+                };
+                // Round-trip through the parser so the QR never carries a link guests reject.
+                let uri = invite.to_string();
+                uri.parse::<JoinUri>().context("入房链接无效")?;
+                return Ok(Some(json!({"joinInvite":{
+                    "uri":uri,"host":invite.host,"port":invite.port,"code":invite.code,
+                    "certificateCode":invite.fingerprint
+                }})));
             }
             "message.copy" => self.ui.copy(&payload.text)?,
             "settings.setPerformanceMode" => {
@@ -1107,7 +1141,7 @@ impl Client {
             "connection_approval_result" => {
                 state.approvals.remove(&message.message_id);
             }
-            "join_code_state" => state.join = Some(message.clone()),
+            "join_code_state" => state.join = Some((message.clone(), std::time::Instant::now())),
             "message_recalled" => {
                 state.recall(&message.message_id, &message.user_code);
                 if state.room_commands.remove(&message.command_id) {
@@ -1239,7 +1273,12 @@ impl Client {
         let message = match result {
             Ok(()) => json!({"id":id,"ok":true}),
             Err(error) => {
-                json!({"id":id,"ok":false,"error":error_payload("command_failed",&error.to_string(),"controller",id,false)})
+                let code = if error.downcast_ref::<CertificateChanged>().is_some() {
+                    "certificate_changed"
+                } else {
+                    "command_failed"
+                };
+                json!({"id":id,"ok":false,"error":error_payload(code,&error.to_string(),"controller",id,false)})
             }
         };
         self.ui.emit("chat:result", message);
@@ -1308,6 +1347,21 @@ fn error_payload(code: &str, detail: &str, source: &str, id: &str, retryable: bo
 
 fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::AutoSi, true)
+}
+
+/// The address other machines on the LAN reach this one at: the source address the OS picks
+/// for an outbound packet. Connecting a UDP socket sends nothing.
+fn lan_ipv4() -> Option<String> {
+    let socket = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket
+        .connect((std::net::Ipv4Addr::new(192, 0, 2, 1), 9))
+        .ok()?;
+    match socket.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => {
+            Some(ip.to_string())
+        }
+        _ => None,
+    }
 }
 
 fn checksum(bytes: &[u8]) -> String {
@@ -1579,6 +1633,14 @@ mod tests {
             "username":"Bob","userCode":"B001"});
         dispatch(&client, "blocked", "session.connectDiscoveredHost", connect).await;
         assert!(failure(&ui, "blocked").contains("不一致"));
+        let code =
+            ui.0.lock()
+                .expect("events")
+                .iter()
+                .find(|(event, payload)| event == "chat:result" && payload["id"] == "blocked")
+                .map(|(_, payload)| payload["error"]["code"].clone())
+                .expect("blocked 应有结果");
+        assert_eq!(code, json!("certificate_changed"));
         assert!(!dir.join("trusted-hosts").exists());
 
         dispatch(
@@ -1593,6 +1655,65 @@ mod tests {
                 .expect("pins")
                 .check("Alice PC", &host.key),
             PinCheck::First
+        );
+        fs::remove_dir_all(dir).expect("清理临时目录");
+    }
+
+    #[tokio::test]
+    async fn join_invite_needs_the_owner_code_and_uses_the_host_certificate() {
+        let (client, ui, dir) = client(Edition::Lan);
+        dispatch(
+            &client,
+            "early",
+            "session.joinInvite",
+            json!({"serverIp":"192.168.1.9"}),
+        )
+        .await;
+        assert!(failure(&ui, "early").contains("入房码"));
+
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("证书");
+        fs::create_dir_all(dir.join("host/certs")).expect("证书目录");
+        fs::write(dir.join("host/certs/server-lan.crt"), cert.cert.pem()).expect("写证书");
+        {
+            let mut state = client.state.lock().expect("client state");
+            state.identity.username = "Alice".into();
+            state.join = Some((
+                Message {
+                    kind: "join_code_state".into(),
+                    join_code: "ab3d".into(),
+                    seconds_left: 200,
+                    join_open: true,
+                    ..Message::default()
+                },
+                std::time::Instant::now(),
+            ));
+        }
+        dispatch(
+            &client,
+            "invite",
+            "session.joinInvite",
+            json!({"serverIp":"192.168.1.9"}),
+        )
+        .await;
+        let result =
+            ui.0.lock()
+                .expect("events")
+                .iter()
+                .find(|(event, payload)| event == "chat:result" && payload["id"] == "invite")
+                .map(|(_, payload)| payload.clone())
+                .expect("命令 invite 应有结果");
+        assert_eq!(result["ok"], true, "{result}");
+        let expected = lan_chat_protocol::JoinUri {
+            host: "192.168.1.9".into(),
+            port: 8888,
+            code: "AB3D".into(),
+            fingerprint: certificate_code(cert.cert.der()),
+            name: Some("Alice".into()),
+        };
+        assert_eq!(result["joinInvite"]["uri"], json!(expected.to_string()));
+        assert_eq!(
+            result["joinInvite"]["certificateCode"],
+            json!(expected.fingerprint)
         );
         fs::remove_dir_all(dir).expect("清理临时目录");
     }

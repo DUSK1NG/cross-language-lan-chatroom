@@ -1,9 +1,11 @@
+mod join_uri;
 mod message;
 
 use std::io;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+pub use join_uri::*;
 pub use message::*;
 
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;

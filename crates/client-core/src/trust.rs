@@ -36,6 +36,24 @@ pub fn certificate_code_from_pem(pem: &[u8]) -> Result<String> {
     Ok(certificate_code(der.as_ref()))
 }
 
+/// A host name that was remembered with one certificate now presents another.
+#[derive(Debug)]
+pub(crate) struct CertificateChanged {
+    pub host: String,
+}
+
+impl std::fmt::Display for CertificateChanged {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "房主「{}」的证书与首次记住的不一致，已拦截连接。确认房主重装过证书后，先移除这条记录再连接",
+            self.host
+        )
+    }
+}
+
+impl std::error::Error for CertificateChanged {}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum PinCheck {
     /// No certificate has been remembered for this host name yet.
