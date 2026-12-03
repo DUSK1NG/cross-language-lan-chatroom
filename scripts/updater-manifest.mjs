@@ -77,6 +77,11 @@ export function buildManifest({
 export const ANDROID_APK = 'LANChat-Android-arm64.apk';
 export const ANDROID_TARGET = 'android-arm64';
 
+/** RC tags publish `latest-android-rc.json`; final releases keep the bare name. */
+export function androidManifestName(tag) {
+  return /-rc\.[1-9]\d*$/.test(tag ?? '') ? 'latest-android-rc.json' : 'latest-android.json';
+}
+
 /**
  * The `version:X.Y.Z` the signer bound into a signature's trusted comment. The signature is the
  * base64-wrapped minisign file the Tauri CLI writes; the trusted comment is covered by the

@@ -102,7 +102,7 @@ jobs:
   # Signs what `desktop` built. It never compiles the application: it installs the pinned signer,
   # signs, and writes the manifest and the release statement.
   sign-desktop:
-    needs: [validate, desktop]
+    needs: [validate, desktop, android]
     runs-on: windows-latest
     # Each matrix job resolves only its own Environment, so GitHub injects exactly one edition's
     # signing key. A single shared Environment would expose both keys to both jobs. The LAN key
@@ -135,6 +135,12 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: desktop-build-${{ matrix.edition }}
+          path: release
+      # The Android updater is signed with the Online key, so only that leg receives the APK.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: matrix.edition == 'online'
+        with:
+          name: android-release
           path: release
       # sign.mjs runs the pinned Tauri CLI from tools/release-signing/node_modules.
       - name: Install the pinned release signer
@@ -178,6 +184,14 @@ jobs:
             }
             node scripts/make-updater-manifest.mjs $env:RELEASE_TAG release "docs/release-notes/v$env:RELEASE_VERSION.md" $env:EDITION
             if ($LASTEXITCODE) { throw "Creating the manifest failed ($LASTEXITCODE)" }
+            # The phone updater verifies the APK against the Online key, so the Online leg signs it
+            # and writes latest-android[-rc].json from that signature.
+            if ($env:EDITION -eq 'online') {
+              node tools/release-signing/sign.mjs --file "release/LANChat-Android-arm64.apk" --version $env:RELEASE_VERSION --edition online
+              if ($LASTEXITCODE) { throw "Signing the Android package failed ($LASTEXITCODE)" }
+              node scripts/make-android-manifest.mjs $env:RELEASE_TAG release "docs/release-notes/v$env:RELEASE_VERSION.md"
+              if ($LASTEXITCODE) { throw "Creating the Android manifest failed ($LASTEXITCODE)" }
+            }
             # Sign the release statement with the same edition key that signed the installer. The
             # statement is what clients trust for version and floor, so an unsigned one must never
             # reach a release. Doing it here keeps key isolation: this job already holds the key.
@@ -223,6 +237,8 @@ jobs:
       - run: rustup target add aarch64-linux-android
       - name: Build signed Android package
         env:
+          # Built into the APK: the key the in-app updater verifies downloads against.
+          LANCHAT_ONLINE_UPDATER_PUBLIC_KEY: ${{ vars.LANCHAT_ONLINE_UPDATER_PUBLIC_KEY }}
           LANCHAT_ANDROID_KEYSTORE_BASE64: ${{ secrets.LANCHAT_ANDROID_KEYSTORE_BASE64 }}
           LANCHAT_ANDROID_KEY_ALIAS: ${{ secrets.LANCHAT_ANDROID_KEY_ALIAS }}
           LANCHAT_ANDROID_STORE_PASSWORD: ${{ secrets.LANCHAT_ANDROID_STORE_PASSWORD }}
@@ -234,6 +250,7 @@ jobs:
           test -n "$LANCHAT_ANDROID_KEYSTORE_BASE64"
           test -n "$LANCHAT_ANDROID_GOOGLE_SERVICES_JSON"
           test -n "$LANCHAT_ANDROID_CERT_SHA256"
+          test -n "$LANCHAT_ONLINE_UPDATER_PUBLIC_KEY"
           export LANCHAT_ANDROID_KEYSTORE="$RUNNER_TEMP/android-release.jks"
           trap 'rm -f "$LANCHAT_ANDROID_KEYSTORE" android/app/google-services.json' EXIT
           printf '%s' "$LANCHAT_ANDROID_KEYSTORE_BASE64" | base64 --decode > "$LANCHAT_ANDROID_KEYSTORE"

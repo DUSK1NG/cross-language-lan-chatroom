@@ -6,6 +6,7 @@ import { keyIdFromPublicKey } from './updater-statement.mjs';
 import {
   ANDROID_APK,
   DEFAULT_MIRROR_PREFIX,
+  androidManifestName,
   buildAndroidManifest,
   plainNotes,
   releaseNotesPath
@@ -19,7 +20,7 @@ const release = /^v(\d+\.\d+\.\d+)(-rc\.[1-9]\d*)?$/.exec(tag ?? '');
 if (!release || !directory) {
   throw new Error('用法: node scripts/make-android-manifest.mjs vX.Y.Z[-rc.N] <发布目录> [说明文件]');
 }
-const [, version, candidate] = release;
+const [, version] = release;
 if (checkVersions() !== version) throw new Error(`标签 ${tag} 与工作区版本不一致`);
 
 const apk = path.join(directory, ANDROID_APK);
@@ -42,6 +43,6 @@ const manifest = buildAndroidManifest({
   keyId: keyIdFromPublicKey(publicKey),
   mirrorPrefix: env.LETSCHAT_MIRROR_PREFIX?.trim() || DEFAULT_MIRROR_PREFIX
 });
-const file = path.join(directory, `latest-android${candidate ? '-rc' : ''}.json`);
+const file = path.join(directory, androidManifestName(tag));
 fs.writeFileSync(file, `${JSON.stringify(manifest, null, 2)}\n`);
 console.log(file);

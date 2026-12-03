@@ -28,6 +28,8 @@ node .\scripts\check-version.mjs   # 必须输出“发布版本一致：X.Y.Z�
 
 Android 发布使用 Secrets `LANCHAT_ANDROID_KEYSTORE_BASE64`、`LANCHAT_ANDROID_KEY_ALIAS`、`LANCHAT_ANDROID_STORE_PASSWORD`、`LANCHAT_ANDROID_KEY_PASSWORD` 和 `LANCHAT_ANDROID_GOOGLE_SERVICES_JSON`。签名密钥须能覆盖已发行 APK。工作流解码 keystore 到 runner 临时目录，构建结束后删除临时签名文件。
 
+Android 应用内更新使用 Online 版的更新密钥：`sign-desktop` 的 online 分支用它给 `LANChat-Android-arm64.apk` 签名（生成 `.apk.sig`），并写出 `latest-android.json`（候选版为 `latest-android-rc.json`），格式与桌面清单相同，平台名为 `android-arm64`。`android` 作业需要仓库变量 `LANCHAT_ONLINE_UPDATER_PUBLIC_KEY`，它被编译进 APK，手机下载后用它验签，失败即停止安装。签名的 `version:` 必须等于发布版本，`verify-release-assets` 对 online 版别检查 APK 签名和 Android 清单。
+
 工作流根据已存在的 `vX.Y.Z` 或 `vX.Y.Z-rc.N` 标签生成两版桌面 ZIP、Inno 安装器、签名、独立清单和已签名 Android APK。稳定版使用 `latest-lan.json` 与 `latest-online.json`，候选版清单名带 `-rc`，候选客户端绑定该候选标签的更新地址。清单生成时核对安装器实际产品名和版本。全部资产构建成功后创建草稿，公开发布按批准范围执行。
 
 ### 更新签名密钥管理
