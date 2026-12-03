@@ -67,6 +67,26 @@ describe('ConversationSidebar', () => {
     expect(screen.queryByLabelText('study 端到端加密')).not.toBeInTheDocument();
   });
 
+  it('marks private channels with an amber lock and asks for the channel password on click', () => {
+    const onJoinProtectedRoom = vi.fn();
+    const state: BridgeState = { ...sidebarState, rooms: [
+      { roomName: 'lobby', memberCount: 2, unreadCount: 0 },
+      { roomName: 'secret', memberCount: 1, unreadCount: 0, private: true, passwordRequired: true },
+      { roomName: 'club', memberCount: 3, unreadCount: 0, private: true }
+    ] };
+    renderSidebar(state, { onJoinProtectedRoom });
+
+    const lock = within(screen.getByRole('button', { name: 'room-secret' })).getByRole('img', { name: '私密频道' });
+    expect(lock).toHaveClass('text-warning');
+    expect(within(screen.getByRole('button', { name: 'room-club' })).getByRole('img', { name: '私密频道' })).toBeInTheDocument();
+    expect(within(screen.getByRole('button', { name: 'room-lobby' })).queryByRole('img', { name: '私密频道' })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'room-secret' }));
+    expect(onJoinProtectedRoom).toHaveBeenCalledWith('secret');
+    fireEvent.click(screen.getByRole('button', { name: 'room-club' }));
+    expect(onJoinProtectedRoom).toHaveBeenCalledTimes(1);
+  });
+
   it('caps unread badges at 99+ and marks the active conversation', () => {
     expect(formatUnread(99)).toBe('99');
     expect(formatUnread(100)).toBe('99+');

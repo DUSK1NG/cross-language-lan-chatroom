@@ -882,7 +882,7 @@ mod tests {
                     codes,
                     last_message: 0,
                     pending: HashMap::new(),
-                    join: crate::lan::approval::JoinPolicy::new(std::time::Instant::now()),
+                    join: crate::lan::approval::JoinPolicy::new(std::time::Instant::now(), true),
                     limits: RoomLimits::default(),
                 }),
             });

@@ -24,6 +24,8 @@ export type BridgeError = {
   retryable: boolean;
   source: 'bridge' | 'controller' | 'server';
   commandId?: string;
+  /** Set when the host refused a join code: tries left, or how long this source is locked. */
+  joinFailure?: { attemptsLeft: number; lockSeconds: number };
 };
 
 export type RoomSummary = {
@@ -82,6 +84,8 @@ export type ConnectionApprovalRequest = {
   displayName: string;
   userCode: string;
   requestedAt: string;
+  /** Seconds the host gave when the request arrived (60). */
+  secondsLeft?: number;
 };
 
 export type HostDefaults = {
@@ -95,12 +99,30 @@ export type LanDiscoveredHost = {
   serverIp: string;
   serverPort: number;
   fingerprintSha256: string;
+  /** Four digits derived from the host certificate, read aloud between owner and guest. */
+  certificateCode?: string;
   known: boolean;
 };
 
 export type LanDiscoveryState = {
   scanning: boolean;
   hosts: LanDiscoveredHost[];
+};
+
+/** The owner's current join code; null or absent for everyone else. */
+export type JoinCodeState = {
+  code: string;
+  secondsLeft: number;
+  open: boolean;
+  manualApproval: boolean;
+};
+
+export type JoinInvite = {
+  uri: string;
+  host: string;
+  port: number;
+  code: string;
+  certificateCode: string;
 };
 
 export type PerformanceState = {
@@ -171,6 +193,7 @@ export type BridgeState = {
   members: MemberSummary[];
   permissions: { activeRoomCanManage: boolean };
   connectionApprovals?: ConnectionApprovalRequest[];
+  joinCode?: JoinCodeState | null;
   savedConnection: {
     serverIp: string;
     serverPort: number;
@@ -205,6 +228,7 @@ export type CommandResult = {
   ok: boolean;
   error?: BridgeError;
   certificateFile?: string;
+  joinInvite?: JoinInvite;
   imageUrl?: string;
   botSettings?: {
     revision: number;

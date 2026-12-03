@@ -159,8 +159,8 @@ pub struct State {
     pub histories: HashMap<String, Vec<Row>>,
     pub unread: HashMap<String, usize>,
     pub approvals: HashMap<String, Message>,
-    /// 房主最近一次收到的 `join_code_state`；非房主永远为空。
-    pub join: Option<Message>,
+    /// 房主最近一次收到的 `join_code_state` 和收到的时刻；非房主永远为空。
+    pub join: Option<(Message, std::time::Instant)>,
     pub hidden: HashSet<String>,
     pub outgoing: HashMap<String, Message>,
     pub room_commands: HashSet<String>,
@@ -320,8 +320,10 @@ impl State {
             "id":request.message_id,"displayName":request.username,"userCode":request.user_code,"requestedAt":request.content,
             "secondsLeft":request.seconds_left
         })).collect::<Vec<_>>();
-        let join_code = self.join.as_ref().map(|state| json!({
-            "code":state.join_code,"secondsLeft":state.seconds_left,"open":state.join_open,"manualApproval":state.manual_approval
+        // 入房码的剩余秒数是收到时的值，这里按收到后过去的时间折算，页面倒计时才不会跳回去。
+        let join_code = self.join.as_ref().map(|(state, received)| json!({
+            "code":state.join_code,"open":state.join_open,"manualApproval":state.manual_approval,
+            "secondsLeft":state.seconds_left.saturating_sub(received.elapsed().as_secs() as i64)
         }));
         let active_rows = if self.query.is_empty() {
             self.active
@@ -593,14 +595,18 @@ mod tests {
         let mut state = State::new(Edition::Lan, ConnectionForm::default());
         assert!(state.snapshot(Edition::Lan, false)["joinCode"].is_null());
 
-        state.join = Some(Message {
-            kind: "join_code_state".into(),
-            join_code: "AB3D".into(),
-            seconds_left: 240,
-            join_open: true,
-            manual_approval: true,
-            ..Message::default()
-        });
+        let received = std::time::Instant::now() - std::time::Duration::from_secs(40);
+        state.join = Some((
+            Message {
+                kind: "join_code_state".into(),
+                join_code: "AB3D".into(),
+                seconds_left: 240,
+                join_open: true,
+                manual_approval: true,
+                ..Message::default()
+            },
+            received,
+        ));
         state.approvals.insert(
             "connection-1".into(),
             Message {
@@ -614,7 +620,7 @@ mod tests {
         let snapshot = state.snapshot(Edition::Lan, false);
         assert_eq!(
             snapshot["joinCode"],
-            json!({"code":"AB3D","secondsLeft":240,"open":true,"manualApproval":true})
+            json!({"code":"AB3D","secondsLeft":200,"open":true,"manualApproval":true})
         );
         assert_eq!(snapshot["connectionApprovals"][0]["secondsLeft"], 60);
     }

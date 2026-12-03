@@ -791,6 +791,52 @@ async fn owner_join_action(
 }
 
 #[tokio::test]
+async fn code_mode_refuses_codeless_logins_but_admits_codes_and_bound_devices() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("lan-p0-code-mode-{}", Uuid::new_v4()));
+    let (mut child, address, connector) =
+        start_lan_server_with_args(&root, &["--lan-join-mode", "code"]).await?;
+    let (mut owner, state) = owner_with_join_state(&connector, address).await?;
+    assert!(state.join_open && !state.manual_approval);
+
+    let carol = ("Carol", "CAROL1", "carol-device");
+    let mut codeless = connect_with_join_code(&connector, address, carol, "").await?;
+    let refused = next_message(&mut codeless).await?;
+    assert_eq!(refused.kind, "login_error");
+    assert!(refused.content.contains("join code"));
+
+    let mut joined = connect_with_join_code(&connector, address, carol, &state.join_code).await?;
+    assert_eq!(next_message(&mut joined).await?.kind, "login_ok");
+    drop(joined);
+    let mut returned = connect_with_join_code(&connector, address, carol, "").await?;
+    assert_eq!(next_message(&mut returned).await?.kind, "login_ok");
+
+    // The owner can still switch to manual approval at runtime.
+    let state = owner_join_action(&mut owner, "join_manual_approval", true, "").await?;
+    assert!(state.manual_approval);
+    let dave = ("Dave", "DAVE01", "dave-device");
+    let mut waiting = connect_with_join_code(&connector, address, dave, "").await?;
+    assert_eq!(next_message(&mut waiting).await?.kind, "login_pending");
+
+    drop((owner, returned, waiting));
+    child.kill().await?;
+    child.wait().await?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unknown_join_mode_is_rejected_at_startup() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("lan-p0-bad-mode-{}", Uuid::new_v4()));
+    assert!(
+        start_lan_server_with_args(&root, &["--lan-join-mode", "anyone"])
+            .await
+            .is_err()
+    );
+    let _ = fs::remove_dir_all(root);
+    Ok(())
+}
+
+#[tokio::test]
 async fn bound_device_skips_approval_but_new_and_reset_devices_do_not() -> Result<()> {
     let root = std::env::temp_dir().join(format!("lan-p0-bound-{}", Uuid::new_v4()));
     let (mut child, address, connector) = start_lan_server(&root).await?;

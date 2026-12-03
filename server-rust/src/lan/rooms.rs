@@ -485,7 +485,7 @@ pub(crate) fn test_hub(root: &std::path::Path) -> Result<Hub> {
         codes: HashMap::new(),
         rooms,
         pending: HashMap::new(),
-        join: super::approval::JoinPolicy::new(std::time::Instant::now()),
+        join: super::approval::JoinPolicy::new(std::time::Instant::now(), true),
         last_message: 0,
         history,
         limits: RoomLimits::default(),

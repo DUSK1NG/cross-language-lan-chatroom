@@ -84,6 +84,7 @@ function writeManifest(directory, edition, keys) {
     platforms: {
       [TARGETS[edition]]: {
         url: `https://github.com/example/releases/download/${tag}/${installer}`,
+        mirror_url: `https://dl.example/https://github.com/example/releases/download/${tag}/${installer}`,
         signature,
         size
       }
@@ -278,6 +279,17 @@ describe('verify-release-assets', { skip: ready ? false : 'run `cargo build -p l
     writeFileSync(join(fixture.directory, 'latest-lan.json'), `${JSON.stringify(manifest)}\n`);
     resealSums(fixture.directory, fixture.keys);
     assert.throws(verify(fixture), /manifest size/);
+  });
+
+  it('rejects a manifest without a mirror link or with one for another file', () => {
+    for (const mirror of [undefined, 'https://dl.example/https://github.com/example/releases/download/v0/Other.exe', 'http://dl.example/x']) {
+      const fixture = makeReleaseFixture();
+      const platform = { ...fixture.manifests.lan.platforms[TARGETS.lan], mirror_url: mirror };
+      const manifest = { ...fixture.manifests.lan, platforms: { [TARGETS.lan]: platform } };
+      writeFileSync(join(fixture.directory, 'latest-lan.json'), `${JSON.stringify(manifest)}\n`);
+      resealSums(fixture.directory, fixture.keys);
+      assert.throws(verify(fixture), /镜像链接/, String(mirror));
+    }
   });
 
   it('rejects a manifest signature that does not match the installer', () => {

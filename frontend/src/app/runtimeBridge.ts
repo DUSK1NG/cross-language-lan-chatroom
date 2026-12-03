@@ -48,12 +48,14 @@ export type DesktopUpdate = {
   size: number;
   installed: boolean;
   portableUrl: string;
+  /** Where this update was found: "github" or "mirror". */
+  source?: 'github' | 'mirror';
 };
 
 export function desktopUpdateRuntime() {
   if (!isTauri()) return undefined;
   return {
-    check: () => invoke<DesktopUpdate | null>('check_desktop_update'),
+    check: (source: 'github' | 'mirror') => invoke<DesktopUpdate | null>('check_desktop_update', { source }),
     download: (version: string) => invoke<void>('download_desktop_update', { version }),
     install: (version: string) => invoke<void>('install_desktop_update', { version }),
     progress: (update: (received: number) => void) => listen<number>('desktop-update:progress', ({ payload }) => update(payload)),

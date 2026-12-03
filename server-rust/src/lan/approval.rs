@@ -122,10 +122,10 @@ pub(super) struct JoinPolicy {
 }
 
 impl JoinPolicy {
-    pub(super) fn new(now: Instant) -> Self {
+    pub(super) fn new(now: Instant, manual_approval: bool) -> Self {
         Self {
             code: JoinCode::generate(now),
-            manual_approval: true,
+            manual_approval,
         }
     }
 }

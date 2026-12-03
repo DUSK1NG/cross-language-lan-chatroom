@@ -55,6 +55,11 @@ export class FakeChatBridge implements ChatBridgeClient {
     this.presenceListeners.forEach((listener) => listener(message));
   }
 
+  /** Test helper: deliver a command result with data, as the desktop host does for queries. */
+  publishResult(result: CommandResult): void {
+    this.resultListeners.forEach((listener) => listener(result));
+  }
+
   publish(state: BridgeState): void {
     this.state = state;
     this.listeners.forEach((listener) => listener(state));

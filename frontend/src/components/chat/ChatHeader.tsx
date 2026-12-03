@@ -2,11 +2,12 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { motion, useAnimationControls } from 'framer-motion';
 import { ArrowLeft, Lock, MoreVertical, RefreshCw, Search, ShieldCheck, SlidersHorizontal, Users, X } from 'lucide-react';
 
-import type { BridgeState } from '../../bridge/types';
+import type { BridgeState, ChatBridgeClient } from '../../bridge/types';
 import { Avatar } from '../ui/avatar';
 import { IconButton } from '../ui/icon-button';
 import { DropdownMenu, type MenuItem } from '../ui/menu';
 import { cn } from '../../lib/cn';
+import { JoinCodeCapsule } from './JoinCodeCapsule';
 
 type ChatHeaderProps = {
   state: BridgeState;
@@ -16,6 +17,9 @@ type ChatHeaderProps = {
   onManageRoom?: () => void;
   onConnectionApprovals?: () => void;
   onRefresh?: () => void;
+  /** The owner's join code capsule needs the bridge for its commands and a way to open the QR. */
+  bridge?: ChatBridgeClient;
+  onShowJoinQr?: () => void;
   historyQuery?: string;
   onHistoryQueryChange?: (query: string) => void;
   searchOpen: boolean;
@@ -25,7 +29,7 @@ type ChatHeaderProps = {
 };
 
 /** Chat header (spec §4): avatar · name · subtitle, then search / approvals / more. */
-export function ChatHeader({ state, infoOpen, onToggleInfo, canManage = false, onManageRoom, onConnectionApprovals, onRefresh, historyQuery = '', onHistoryQueryChange, searchOpen, onSearchOpenChange, onBack }: ChatHeaderProps) {
+export function ChatHeader({ state, infoOpen, onToggleInfo, canManage = false, onManageRoom, onConnectionApprovals, onRefresh, bridge, onShowJoinQr, historyQuery = '', onHistoryQueryChange, searchOpen, onSearchOpenChange, onBack }: ChatHeaderProps) {
   const conversation = state.navigation.activeConversation;
   const onlineEdition = state.edition === 'online';
   const isRoom = conversation?.kind === 'room';
@@ -81,6 +85,9 @@ export function ChatHeader({ state, infoOpen, onToggleInfo, canManage = false, o
         </button>
       )}
       {!conversation && <span className="flex-1" />}
+      {state.identity.admin && state.joinCode && bridge && onShowJoinQr && (
+        <JoinCodeCapsule bridge={bridge} join={state.joinCode} onShowQr={onShowJoinQr} />
+      )}
       {onHistoryQueryChange && (
         <div id={searchId} data-state={searchOpen ? 'open' : 'closed'} inert={!searchOpen} aria-hidden={!searchOpen || undefined}
           className="chat-search-field h-9 w-[240px] min-w-0 shrink items-center gap-2 rounded-full border border-accent bg-input px-3">
