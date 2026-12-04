@@ -352,7 +352,7 @@ impl Client {
                     port: 8888,
                     code: code.to_ascii_uppercase(),
                     fingerprint: certificate_code_from_pem(&pem)?,
-                    name: (!name.is_empty()).then_some(name),
+                    name: (!name.is_empty()).then(|| truncate(&name, INVITE_NAME_BYTES).to_owned()),
                 };
                 // Round-trip through the parser so the QR never carries a link guests reject.
                 let uri = invite.to_string();
@@ -1373,6 +1373,9 @@ fn checksum(bytes: &[u8]) -> String {
 }
 
 /// 按字节上限截断，退到最近的 UTF-8 字符边界。
+/// The name in a join link is only a preview; keeping it short keeps the QR code sparse.
+const INVITE_NAME_BYTES: usize = 24;
+
 fn truncate(text: &str, limit: usize) -> &str {
     let mut end = text.len().min(limit);
     while !text.is_char_boundary(end) {
@@ -1715,6 +1718,43 @@ mod tests {
             result["joinInvite"]["certificateCode"],
             json!(expected.fingerprint)
         );
+        fs::remove_dir_all(dir).expect("清理临时目录");
+    }
+
+    #[tokio::test]
+    async fn join_invite_keeps_the_preview_name_short_so_the_qr_stays_sparse() {
+        let (client, ui, dir) = client(Edition::Lan);
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("证书");
+        fs::create_dir_all(dir.join("host/certs")).expect("证书目录");
+        fs::write(dir.join("host/certs/server-lan.crt"), cert.cert.pem()).expect("写证书");
+        {
+            let mut state = client.state.lock().expect("client state");
+            state.identity.username = "名".repeat(20);
+            state.join = Some((
+                Message {
+                    join_code: "AB3D".into(),
+                    ..Message::default()
+                },
+                std::time::Instant::now(),
+            ));
+        }
+        dispatch(
+            &client,
+            "invite",
+            "session.joinInvite",
+            json!({"serverIp":"192.168.1.9"}),
+        )
+        .await;
+        let uri = ui
+            .0
+            .lock()
+            .expect("events")
+            .iter()
+            .find(|(event, payload)| event == "chat:result" && payload["id"] == "invite")
+            .and_then(|(_, payload)| payload["joinInvite"]["uri"].as_str().map(str::to_owned))
+            .expect("邀请链接");
+        let name = uri.parse::<JoinUri>().expect("链接有效").name.expect("有名字");
+        assert_eq!(name, "名".repeat(8));
         fs::remove_dir_all(dir).expect("清理临时目录");
     }
 
