@@ -147,7 +147,7 @@ Created from commit: `$($mainCommit[0])
 ## Start on the new PC
 
 1. Extract this archive.
-2. Open `LANChat-Source` and read `docs/CODEX_HANDOFF.md` first.
+2. Open `LANChat-Source` and read `docs/README.md` first.
 3. Prepare the build dependencies listed in the README, then run `LANChat-Launcher.exe`.
 4. To recover branch history, create a new repository from `LANChat-Source` and import `git-history.bundle` after reviewing its refs.
 5. Optionally copy `Codex-optional/AGENTS.md` and the folders inside `Codex-optional/skills` into the new PC's Codex profile. Do not copy an old Codex configuration or authentication file; sign in again locally.

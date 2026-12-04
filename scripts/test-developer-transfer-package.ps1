@@ -27,7 +27,7 @@ foreach ($required in @(
     'README-TRANSFER.md',
     'LANChat-Source\README.md',
     'LANChat-Source\LANChat-Launcher.exe',
-    'LANChat-Source\docs\CODEX_HANDOFF.md',
+    'LANChat-Source\docs\README.md',
     'git-history.bundle',
     'Codex-optional\AGENTS.md',
     'worktree-snapshots\README.md',
@@ -63,7 +63,7 @@ if (-not [string]::IsNullOrWhiteSpace($ArchivePath)) {
         $entries = @($zip.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
         foreach ($required in @(
             'README-TRANSFER.md',
-            'LANChat-Source/docs/CODEX_HANDOFF.md',
+            'LANChat-Source/docs/README.md',
             'git-history.bundle',
             'Codex-optional/AGENTS.md',
             'worktree-snapshots/README.md'

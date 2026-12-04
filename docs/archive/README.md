@@ -6,6 +6,8 @@
 
 归档范围：`docs/superpowers/` 全量、`docs/project/specs/` 全量、`docs/handover/`、`docs/prompts/`、`docs/stage9-lan-test.md`、`docs/developer-transfer.md`。
 
+2026-12-04 追加归档两份 Rust 时期的文档：`docs/CODEX_HANDOFF.md`（2026-11-22 的交接说明）和 `docs/plans/2026-11-30-updater-rollback-mls-identity-drills.md`（设计计划，部分落地）。两份都在文首加了归档横幅，说明哪些内容已经过时。
+
 ## 规则
 
 - **只读**：归档文档不再更新；与 `docs/` 下现行文档冲突时，以现行文档为准。
@@ -24,6 +26,8 @@
 | `docs/prompts/…` | `docs/archive/prompts/…` |
 | `docs/stage9-lan-test.md` | `docs/archive/stage9-lan-test.md` |
 | `docs/developer-transfer.md` | `docs/archive/developer-transfer.md` |
+| `docs/CODEX_HANDOFF.md` | `docs/archive/CODEX_HANDOFF.md` |
+| `docs/plans/…` | `docs/archive/…`（文件名不变） |
 
 ## 目录结构
 
@@ -36,6 +40,8 @@ docs/archive/
   prompts/{,v1.4/}
   stage9-lan-test.md
   developer-transfer.md
+  CODEX_HANDOFF.md
+  2026-11-30-updater-rollback-mls-identity-drills.md
 ```
 
 ## 索引
@@ -48,6 +54,7 @@ docs/archive/
 | [handover](handover/) | 1 | 2026-09-01 | 加密附件交接记录，索引 server-go 与 client-cpp 代码位置 | [protocol.md](../protocol.md)、[architecture.md](../architecture.md) |
 | [prompts](prompts/) | 12 | 2026-11-22 – 11-23 | Rust 迁移执行 Prompt；v1.4 阶段执行计划 00–05 与 H1–H4（v1.4.0 已发布，计划执行完毕） | [rust-migration.md](../rust-migration.md)、[ADR-0001](../decisions/0001-rust-only.md)、[superpowers/specs](superpowers/specs/) |
 | 单篇 | 2 | 2026-09 – 10 | stage9 局域网测试记录、developer-transfer 打包说明（引用已删除的 client-cpp 路径） | [testing.md](../testing.md)、[installer.md](../installer.md) |
+| 单篇（Rust 时期） | 2 | 2026-11-22 – 11-30 | 交接说明；更新器防回滚、MLS 身份绑定与压测演练的设计计划 | [README.md](../README.md)、[release-runbook.md](../release-runbook.md)、[operations.md](../operations.md) |
 
 ## 已知局限
 

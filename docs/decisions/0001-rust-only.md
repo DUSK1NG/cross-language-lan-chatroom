@@ -4,7 +4,7 @@
 - 日期：2026-11-22
 - 决策：项目所有者
 - 影响范围：桌面客户端、局域网服务端、在线服务端、协议层、Android 传输层、构建与发布脚本
-- 相关文档：[Rust 迁移完成报告](../rust-migration.md)、[架构说明](../architecture.md)、[交接说明](../CODEX_HANDOFF.md)
+- 相关文档：[Rust 迁移完成报告](../rust-migration.md)、[架构说明](../architecture.md)、[交接说明（已归档）](../archive/CODEX_HANDOFF.md)
 
 ## 背景
 

@@ -45,7 +45,7 @@ function Test-SourcePackageDirectory([string]$Directory) {
         'scripts\build-desktop.ps1',
         'apps\desktop\src-tauri\Cargo.toml',
         'scripts\package-source-launcher.ps1',
-        'docs\CODEX_HANDOFF.md',
+        'docs\README.md',
         'tools\bootstrap\Cargo.toml',
         'tools\bootstrap\src\main.rs'
     )) {
@@ -84,7 +84,7 @@ function Test-SourceArchive([string]$Archive) {
             'scripts/build-desktop.ps1',
             'apps/desktop/src-tauri/Cargo.toml',
             'scripts/package-source-launcher.ps1',
-            'docs/CODEX_HANDOFF.md',
+            'docs/README.md',
             'tools/bootstrap/Cargo.toml',
             'tools/bootstrap/src/main.rs'
         )) {
