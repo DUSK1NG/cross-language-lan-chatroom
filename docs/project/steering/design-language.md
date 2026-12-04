@@ -15,7 +15,7 @@ fileMatchPattern: "frontend/**"
 - 沿用令牌的字号、圆角和间距，按消息分组与阅读层级组织聊天区。
 
 ## 2. 组件
-- 只使用 `components/ui/*` 的基础组件（Radix 提供语义与焦点管理）；图标统一 lucide-react。
+- 只使用 `components/ui/*` 的基础组件（Radix 提供语义与焦点管理）；图标统一 lucide-react。这一条和颜色限制一样由 ESLint 拦截，`frontend/src/eslintRules.test.ts` 验证拦截确实生效。
 - 纯图标按钮必须用 `IconButton`（aria-label + tooltip）。所有操作反馈用 toast 或就地 `CommandFeedback`，禁止 `alert()`。
 - 列表可能超过百行时用 @tanstack/react-virtual；行组件用 `React.memo`。
 
