@@ -4,7 +4,6 @@
 
 ## 先读这几篇
 
-- [交接说明](CODEX_HANDOFF.md)：新接手者第一站，含交付状态、架构边界、构建命令与已知问题。
 - [架构说明](architecture.md)：运行时链路、协议与桥接边界、安全与资源限制。
 - [协议规范](protocol.md)：帧格式、消息类型与兼容规则。
 
@@ -46,7 +45,6 @@
 - [配额与客户端兼容](archive/superpowers/plans/2026-11-28-quota-client-compatibility.md)
 - [发布链供应链加固](archive/superpowers/plans/2026-11-28-release-supply-chain.md)
 - [运维与数据恢复](archive/superpowers/plans/2026-11-28-operations-data-recovery.md)
-- [更新器回滚与 MLS 身份演练](plans/2026-11-30-updater-rollback-mls-identity-drills.md)
 
 ## 已知问题
 
@@ -54,7 +52,7 @@
 
 ## 历史文档
 
-Go + Wails + C++ 时代的计划、规格、交接记录与迁移执行 Prompt 已归档到 [docs/archive/](archive/README.md)，只读保留，供回溯。
+Go + Wails + C++ 时代的计划、规格、交接记录与迁移执行 Prompt 已归档到 [docs/archive/](archive/README.md)，只读保留，供回溯。之后归档的文档也放在那里，目前有两份：2026-11-22 的 [交接说明](archive/CODEX_HANDOFF.md) 和 2026-11-30 的 [更新器防回滚 · MLS 身份 · 压测演练设计计划](archive/2026-11-30-updater-rollback-mls-identity-drills.md)。
 
 ## 维护约定
 

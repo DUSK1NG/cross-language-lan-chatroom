@@ -5,7 +5,7 @@ inclusion: always
 # 工程方法论（所有执行代理必须遵守）
 
 ## 1. 执行单元
-- 以 `docs/project/specs/<NN-name>/tasks.md` 中的**单个子任务**为执行单元；一次只做一个，完成后勾选 `[x]` 并在任务下追加一行 `> 证据：<命令/测试名/截图路径>`。历史批次（01–04）已归档到 `docs/archive/project-specs/`，只读；新批次在 `docs/project/specs/` 下新建并沿用同一格式。
+- 以**单个可以独立验证的小任务**为执行单元：一次只做一个，完成后在 PR 描述里写明证据（命令、测试名或截图路径）。旧的规格批次 01–04 已归档到 `docs/archive/project-specs/`，只读；原来的 `docs/project/specs/` 目录已不存在，不要再按它新建文件。
 - 历史批次的执行顺序为 `01-stability-release` → `02-design-system` → `03-media-preview` → `04-desktop-notifications`（均已归档，仅作顺序参考）。新批次仍须遵守：后一个规格不得在前一个规格的「验收门」通过前开始。
 - 标注 **⛔ 决策门** 的任务：停止执行，向用户陈述选项、取舍与推荐，等待明确答复后再继续。不得自行选择。
 

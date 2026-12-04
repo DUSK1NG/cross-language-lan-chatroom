@@ -1,5 +1,7 @@
 # LAN Chat 项目交接说明
 
+> **归档（2026-12-04）**：这是 2026-11-22 的交接说明，功能清单、已知问题和“下一步”都停在当天，不再更新。接手入口改为 [文档索引](../README.md)。文中的安全底线（不关闭证书校验、不删除用户数据、私钥和聊天数据不进仓库）现在仍然有效。
+
 更新：2026-11-22。此文档供新的 Codex 对话接手；历史实施记录见 `docs/archive/superpowers/`，当前状态以仓库代码和 Git 状态为准。
 
 ## 1. 当前交付状态
@@ -119,7 +121,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\package-installer.
 ~~~
 
 - 发布脚本输出：release\LANChat-Desktop-Windows-x64.zip 和 release\LANChat-Setup-x64.exe。
-- 打包后按 [发布基线与恢复验收清单](release-checklist.md) 复核启动与 ZIP 内容。
+- 打包后按 [发布基线与恢复验收清单](../release-checklist.md) 复核启动与 ZIP 内容。
 
 ### 8.1 Rust 工作区
 
