@@ -12,7 +12,8 @@ import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { checksumNames } from './write-checksums.mjs';
-import { readStatement, statementName } from './updater-statement.mjs';
+import { keyIdFromPublicKey, readStatement, statementName } from './updater-statement.mjs';
+import { ANDROID_APK, ANDROID_TARGET, androidManifestName } from './updater-manifest.mjs';
 
 const EDITIONS = ['lan', 'online'];
 const DESKTOP = {
@@ -91,6 +92,54 @@ function verifySignature({ verifier, publicKey, signature, file, version, name }
 }
 
 /**
+ * The in-app Android updater trusts three things: the APK's minisign signature, the manifest
+ * that announces it, and the key id inside the manifest. Each must agree with the bytes on disk,
+ * otherwise a phone would be offered a download it can never verify (or a stale one).
+ */
+function verifyAndroidUpdate({ releaseDir, present, verifier, publicKey, version, releaseTag }) {
+  if (!present.has(ANDROID_APK) || statSync(join(releaseDir, ANDROID_APK)).size <= 0) {
+    throw new Error(`缺少资产: ${ANDROID_APK}`);
+  }
+  const signatureFile = `${ANDROID_APK}.sig`;
+  if (!present.has(signatureFile)) throw new Error(`APK 未签名: ${ANDROID_APK}`);
+  verifySignature({
+    verifier,
+    publicKey,
+    signature: join(releaseDir, signatureFile),
+    file: join(releaseDir, ANDROID_APK),
+    version,
+    name: ANDROID_APK
+  });
+
+  const manifestFile = androidManifestName(releaseTag);
+  if (!present.has(manifestFile)) throw new Error(`缺少 Android 清单: ${manifestFile}`);
+  const manifest = JSON.parse(readFileSync(join(releaseDir, manifestFile), 'utf8'));
+  if (manifest.version !== version) {
+    throw new Error(`Android 清单版本 ${manifest.version} 与期望 ${version} 不一致`);
+  }
+  const platform = manifest.platforms?.[ANDROID_TARGET];
+  if (!platform) throw new Error(`Android 清单缺少 ${ANDROID_TARGET} 平台`);
+  if (typeof platform.url !== 'string' || !platform.url.endsWith(`/${ANDROID_APK}`)) {
+    throw new Error(`Android 清单 url 指向 ${platform.url}，期望资产 ${ANDROID_APK}`);
+  }
+  const size = statSync(join(releaseDir, ANDROID_APK)).size;
+  if (platform.size !== size) {
+    throw new Error(`Android 清单 size ${platform.size} 与 APK 实际大小 ${size} 不一致`);
+  }
+  if (typeof platform.mirror_url !== 'string' || !/^https:\/\/[^/]+\/.*https:\/\//.test(platform.mirror_url)
+    || !platform.mirror_url.endsWith(platform.url)) {
+    throw new Error(`Android 清单缺少镜像链接，或镜像链接没有指向 ${platform.url}`);
+  }
+  const signature = readFileSync(join(releaseDir, signatureFile), 'utf8').trim();
+  if (platform.signature !== signature) {
+    throw new Error('Android 清单中的签名与 APK 签名文件不一致');
+  }
+  if (manifest.signature_key_id !== keyIdFromPublicKey(publicKey)) {
+    throw new Error('Android 清单的 signature_key_id 与 Online 更新公钥不一致');
+  }
+}
+
+/**
  * Every file a release directory may hold for `tag`: the checksummed set, the checksum manifest
  * and its per-edition signatures, and the portable zips' signatures (signed, but not hashed).
  */
@@ -139,6 +188,9 @@ export function verifyReleaseAssets({ releaseDir, edition, verifier, publicKey, 
       name
     });
   }
+
+  // Only the Online key signs the Android update path, so only its verification pass checks it.
+  if (edition === 'online') verifyAndroidUpdate({ releaseDir, present, verifier, publicKey, version, releaseTag });
 
   assertNoUnexpectedAssets(present, releaseTag);
 

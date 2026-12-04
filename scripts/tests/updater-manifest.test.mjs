@@ -3,11 +3,13 @@ import { describe, it } from 'node:test';
 
 import {
   DEFAULT_MIRROR_PREFIX,
+  buildAndroidManifest,
   buildManifest,
   mirrorUrl,
   officialDownloadUrl,
   plainNotes,
-  releaseNotesPath
+  releaseNotesPath,
+  signedVersion
 } from '../updater-manifest.mjs';
 
 const notesFile = [
@@ -108,5 +110,43 @@ describe('updater manifest', () => {
 
   it('rejects a key id that is not 16 hex digits', () => {
     assert.throws(() => buildManifest({ ...inputs, keyId: 'nope' }), /key_id/);
+  });
+});
+
+// A real signature from the pinned Tauri signer, over a file signed as version 1.4.9.
+const apkSignature = 'dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTM0l4Vmt1aUNCYmk3TE5ORjdWQUlnczBWSmQvd2RQajRmY0w5dlNERVNDS1ljZTBoUDF2bE5nWXRtZ211VnRwZzl0SzhVSTVDWGhJc3Jyd2U4Zk5rZEVic0pZWTNvbmdvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2Mjg4MTM5CWZpbGU6cGF5bG9hZC5iaW4JdmVyc2lvbjoxLjQuOQo1a1d0R0Zib2o3bm5FOXRRM1BBdjhXZEVoNFRpV1FTRmlYdzJVMnpXcFBKaXcwMXRTUSs5N05wNTJvemNCQWdidFVOTWwwUHAvNUdiR3NvR21OVUNEUT09Cg==';
+
+describe('android manifest', () => {
+  const android = {
+    tag: 'v1.4.9',
+    version: '1.4.9',
+    signature: apkSignature,
+    size: 4321,
+    notes: '更新说明',
+    keyId: '0123456789abcdef',
+    now: new Date('2026-12-03T00:00:00Z')
+  };
+
+  it('reads the version the signer bound into the signature', () => {
+    assert.equal(signedVersion(apkSignature), '1.4.9');
+    assert.throws(() => signedVersion('not a signature'), /签名/);
+  });
+
+  it('describes the APK for the android-arm64 target with both download links', () => {
+    const manifest = buildAndroidManifest(android);
+    const official = 'https://github.com/DUSK1NG/cross-language-lan-chatroom/releases/download/v1.4.9/LANChat-Android-arm64.apk';
+    const platform = manifest.platforms['android-arm64'];
+
+    assert.deepEqual(Object.keys(manifest.platforms), ['android-arm64']);
+    assert.equal(manifest.version, '1.4.9');
+    assert.equal(platform.url, official);
+    assert.equal(platform.mirror_url, `${DEFAULT_MIRROR_PREFIX}${official}`);
+    assert.equal(platform.signature, apkSignature);
+    assert.equal(platform.size, 4321);
+    assert.equal(manifest.signature_key_id, '0123456789abcdef');
+  });
+
+  it('refuses a signature made for another release', () => {
+    assert.throws(() => buildAndroidManifest({ ...android, version: '1.4.10', tag: 'v1.4.10' }), /签名里的版本/);
   });
 });

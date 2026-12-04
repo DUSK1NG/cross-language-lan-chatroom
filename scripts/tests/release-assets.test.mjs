@@ -20,6 +20,7 @@ import {
   verifyReleaseAssets
 } from '../verify-release-assets.mjs';
 import { checksumNames, createSums } from '../write-checksums.mjs';
+import { ANDROID_APK, androidManifestName, buildAndroidManifest } from '../updater-manifest.mjs';
 import {
   DEFAULT_STATEMENT_DAYS,
   INSTALLERS,
@@ -97,6 +98,21 @@ function writeManifest(directory, edition, keys) {
   return manifest;
 }
 
+/** Writes the Android manifest the Online signing job would publish, from the APK it signed. */
+function writeAndroidManifest(directory, keys) {
+  const manifest = buildAndroidManifest({
+    tag,
+    version,
+    signature: readFileSync(join(directory, `${ANDROID_APK}.sig`), 'utf8').trim(),
+    size: readFileSync(join(directory, ANDROID_APK)).length,
+    notes: 'notes',
+    keyId: keyIdFromPublicKey(readFileSync(keys.online.publicKeyFile, 'utf8')),
+    mirrorPrefix: 'https://dl.example/'
+  });
+  writeFileSync(join(directory, androidManifestName(tag)), `${JSON.stringify(manifest, null, 2)}\n`);
+  return manifest;
+}
+
 /** Writes and signs the release statement an edition's build job would publish. */
 function writeStatement(directory, edition, keys) {
   const installer = INSTALLERS[edition];
@@ -157,9 +173,12 @@ function makeReleaseFixture({ skipZipSignature = false } = {}) {
     }
   }
   // Hashed-but-not-minisign'd assets that ride along in every release.
-  writeFileSync(join(directory, 'LANChat-Android-arm64.apk'), 'apk bytes');
+  writeFileSync(join(directory, ANDROID_APK), 'apk bytes');
   writeFileSync(join(directory, 'lan-chat-server-linux-x86_64'), 'server bytes');
   writeFileSync(join(directory, 'lan-chat-backup-linux-x86_64'), 'backup bytes');
+  // The APK is signed with the Online edition's key, and its manifest says where to fetch it.
+  sign(directory, ANDROID_APK, keys.online.privateKey);
+  const androidManifest = writeAndroidManifest(directory, keys);
 
   const manifests = {};
   const statements = {};
@@ -169,7 +188,7 @@ function makeReleaseFixture({ skipZipSignature = false } = {}) {
   }
 
   resealSums(directory, keys);
-  return { directory, keys, manifests, statements };
+  return { directory, keys, manifests, statements, androidManifest };
 }
 
 function verify(fixture, options = {}) {
@@ -206,6 +225,45 @@ describe('verify-release-assets', { skip: ready ? false : 'run `cargo build -p l
     const online = verify(fixture, { edition: 'online' })();
     assert.equal(online.statement.edition, 'online');
     assert.ok(online.sums.has('release-online.json'));
+  });
+
+  it('verifies the APK signature and manifest only against the Online key', () => {
+    const fixture = makeReleaseFixture();
+    // The LAN key never signs the APK, so a broken Android manifest must not fail the LAN run...
+    const manifest = { ...fixture.androidManifest, signature_key_id: '0000000000000000' };
+    writeFileSync(join(fixture.directory, androidManifestName(tag)), `${JSON.stringify(manifest)}\n`);
+    resealSums(fixture.directory, fixture.keys);
+    assert.doesNotThrow(verify(fixture));
+    assert.throws(verify(fixture, { edition: 'online' }), /Android 清单/);
+    // ...while a missing APK signature stops the Online publish.
+    rmSync(join(fixture.directory, `${ANDROID_APK}.sig`));
+    assert.throws(verify(fixture, { edition: 'online' }), /APK 未签名/);
+  });
+
+  it('rejects an APK that does not match its signature', () => {
+    const fixture = makeReleaseFixture();
+    writeFileSync(join(fixture.directory, ANDROID_APK), 'tampered apk');
+    assert.throws(verify(fixture, { edition: 'online' }), /签名/);
+  });
+
+  it('rejects an Android manifest that disagrees with the signed APK', () => {
+    const edits = [
+      (manifest) => { manifest.version = '1.4.2'; },
+      (manifest) => { manifest.platforms['android-arm64'].size = 1; },
+      (manifest) => { manifest.platforms['android-arm64'].signature = 'AAAA'; },
+      (manifest) => { delete manifest.platforms['android-arm64'].mirror_url; },
+      (manifest) => { manifest.platforms['android-arm64'].mirror_url = 'https://dl.example/https://github.com/x/Other.apk'; },
+      (manifest) => { manifest.platforms['android-arm64'].url = 'https://github.com/x/Other.apk'; },
+      (manifest) => { manifest.signature_key_id = '0000000000000000'; }
+    ];
+    for (const edit of edits) {
+      const fixture = makeReleaseFixture();
+      const manifest = structuredClone(fixture.androidManifest);
+      edit(manifest);
+      writeFileSync(join(fixture.directory, androidManifestName(tag)), `${JSON.stringify(manifest)}\n`);
+      resealSums(fixture.directory, fixture.keys);
+      assert.throws(verify(fixture, { edition: 'online' }), /Android 清单/, edit.toString());
+    }
   });
 
   it('rejects an unsigned zip', () => {
@@ -381,6 +439,13 @@ describe('checksum manifest', () => {
     const names = checksumNames('v1.4.1');
     assert.ok(names.includes('latest-lan.json'));
     assert.ok(names.includes('latest-online.json'));
+  });
+
+  it('covers the APK signature and the Android manifest', () => {
+    assert.ok(checksumNames('v1.4.1').includes('LANChat-Android-arm64.apk.sig'));
+    assert.ok(checksumNames('v1.4.1').includes('latest-android.json'));
+    assert.ok(checksumNames('v1.4.1-rc.1').includes('latest-android-rc.json'));
+    assert.ok(!checksumNames('v1.4.1-rc.1').includes('latest-android.json'));
   });
 
   it('covers both editions release statements and their signatures', () => {
