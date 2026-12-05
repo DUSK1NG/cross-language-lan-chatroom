@@ -20,8 +20,7 @@ const BOT_TYPES: &[&str] = &["dsh", "astrbot", "open"];
 const VISIBILITY_SCOPES: &[&str] = &["self_dm", "selected_groups"];
 const TRIGGER_MODES: &[&str] = &["mention", "all"];
 
-/// Outbound server-to-Bot real-time event hook (consumed by `/bot/v1/ws` in PR 2).
-#[allow(dead_code)]
+/// Outbound server-to-Bot real-time event hook (consumed by `/bot/v1/ws`).
 #[derive(Clone, Debug)]
 pub struct BotRuntimeEvent {
     pub bot_id: String,
@@ -128,7 +127,6 @@ const BOT_COLUMNS: &str = "bot_id,owner_code,bot_type,display_name,avatar,visibi
     enabled,created_at,updated_at";
 
 impl Online {
-    #[allow(dead_code)]
     pub fn set_bot_event_sink(&mut self, sink: Option<BotEventSink>) {
         self.bot_events = sink;
     }
@@ -428,7 +426,6 @@ impl Store {
     }
 
     /// Authenticate a raw Bearer `bot_token` using SHA-256 + constant-time hash comparison.
-    #[allow(dead_code)]
     pub fn authenticate_bot_token(&self, raw_token: &str) -> Result<AccountBot> {
         let trimmed = raw_token.trim();
         ensure!(
@@ -691,7 +688,6 @@ impl Store {
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub(crate) fn insert_confirm_card(
         &self,
         bot_id: &str,

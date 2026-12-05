@@ -10,7 +10,6 @@ pub(crate) mod storage;
 mod transfer;
 
 pub use auth::{AuthConfig, AuthControl};
-#[allow(unused_imports)]
 pub use bots::{BotEventSink, BotRuntimeEvent};
 pub(crate) use auth::{
     INVALID_CREDENTIALS_MSG, is_invalid_credentials_error, login_error_code, validate_credentials,
@@ -256,7 +255,7 @@ impl Online {
         }
     }
 
-    fn deliver_account(&mut self, code: &str, message: &Message) {
+    pub(crate) fn deliver_account(&mut self, code: &str, message: &Message) {
         let Some(sessions) = self.accounts.get(code).cloned() else {
             return;
         };
