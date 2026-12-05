@@ -293,6 +293,7 @@ async fn rate_limiting_per_account_session_cap_and_android_safe_errors() -> Resu
     )
     .await?;
     assert_eq!(reg_err.kind, "login_error");
+    assert_eq!(reg_err.error_code, "rate_limited");
     assert_ne!(reg_err.content, "用户名或密码不正确");
 
     // Login still works because source_login is independent from source_register,
@@ -314,6 +315,7 @@ async fn rate_limiting_per_account_session_cap_and_android_safe_errors() -> Resu
     let mut alice3 = tls_connect(&connector, address).await?;
     let cap_err = send_auth(&mut alice3, "account_login", "Alice", "", "pass12345").await?;
     assert_eq!(cap_err.kind, "login_error");
+    assert_eq!(cap_err.error_code, "session_limit");
     assert_ne!(cap_err.content, "用户名或密码不正确");
     assert!(cap_err.content.contains("上限"), "{}", cap_err.content);
     drop(alice3);
@@ -334,6 +336,7 @@ async fn rate_limiting_per_account_session_cap_and_android_safe_errors() -> Resu
         let mut p = tls_connect(&connector, address).await?;
         let wrong = send_auth(&mut p, "account_login", "Bob", "", "wrongpass").await?;
         assert_eq!(wrong.kind, "login_error");
+        assert_eq!(wrong.error_code, "invalid_credentials");
         assert_eq!(wrong.content, "用户名或密码不正确");
     }
 

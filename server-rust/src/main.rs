@@ -31,7 +31,7 @@ use lan_chat_protocol::{
 };
 use online::{
     AuthConfig, AuthControl, DEFAULT_FILE_IO_CONCURRENCY, FileIoService, Online, OnlineLimits,
-    auth::PreAuthPermit, is_invalid_credentials_error,
+    auth::PreAuthPermit, is_invalid_credentials_error, login_error_code,
 };
 use store::{AuthPool, Rejected, Store};
 use tokio::{
@@ -667,6 +667,7 @@ async fn serve(
                     &mut stream,
                     &Message {
                         kind: "login_error".into(),
+                        error_code: login_error_code(&error).into(),
                         content: content.into(),
                         ..Message::default()
                     },
@@ -685,6 +686,7 @@ async fn serve(
                 &mut stream,
                 &Message {
                     kind: "login_error".into(),
+                    error_code: login_error_code(&error).into(),
                     content: content.into(),
                     ..Message::default()
                 },
@@ -717,6 +719,7 @@ async fn serve(
                 &mut stream,
                 &Message {
                     kind: "login_error".into(),
+                    error_code: login_error_code(&error).into(),
                     content: content.into(),
                     ..Message::default()
                 },
@@ -731,6 +734,7 @@ async fn serve(
                 &mut stream,
                 &Message {
                     kind: "login_error".into(),
+                    error_code: "auth_busy".into(),
                     content: "认证服务繁忙，请稍后再试".into(),
                     ..Message::default()
                 },
@@ -748,6 +752,7 @@ async fn serve(
             &mut stream,
             &Message {
                 kind: "login_error".into(),
+                error_code: "server_full".into(),
                 content: "服务器当前在线人数已满，请稍后再试".into(),
                 ..Message::default()
             },
@@ -812,6 +817,7 @@ async fn serve(
                 &mut stream,
                 &Message {
                     kind: "login_error".into(),
+                    error_code: login_error_code(&error).into(),
                     content: content.into(),
                     ..Message::default()
                 },

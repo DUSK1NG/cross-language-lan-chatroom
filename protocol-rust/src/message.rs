@@ -253,6 +253,9 @@ pub struct Message {
     /// `join_code_state`：没带入房码的连接是否走房主手动审批。
     #[serde(default, skip_serializing_if = "is_false")]
     pub manual_approval: bool,
+    /// 结构化错误码（如 `invalid_credentials`、`rate_limited`、`server_full`）；旧客户端可安全忽略。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error_code: String,
 }
 
 fn is_false(value: &bool) -> bool {

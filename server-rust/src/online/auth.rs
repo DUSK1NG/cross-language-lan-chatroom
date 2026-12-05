@@ -128,6 +128,19 @@ pub(crate) fn is_invalid_credentials_error(error: &anyhow::Error) -> bool {
         .is_some_and(|rejected| rejected.0 == INVALID_CREDENTIALS_MSG)
 }
 
+pub(crate) fn login_error_code(error: &anyhow::Error) -> &'static str {
+    match error.downcast_ref::<Rejected>().map(|rejected| rejected.0) {
+        Some(INVALID_CREDENTIALS_MSG) => "invalid_credentials",
+        Some(msg) if msg == RATE_LIMITED.0 || msg == REGISTER_RATE_LIMITED.0 => "rate_limited",
+        Some(msg) if msg == AUTH_BUSY.0 => "auth_busy",
+        Some(msg) if msg == SERVER_FULL.0 => "server_full",
+        Some("该账号同时在线设备数已达上限") => "session_limit",
+        Some("用户名或用户代码已被使用") => "account_conflict",
+        Some(_) => "invalid_request",
+        None => "service_unavailable",
+    }
+}
+
 pub struct PreAuthPermit {
     _global: OwnedSemaphorePermit,
     per_source: Arc<Mutex<HashMap<IpAddr, usize>>>,

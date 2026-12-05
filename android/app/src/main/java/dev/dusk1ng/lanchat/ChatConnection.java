@@ -117,6 +117,30 @@ final class ChatConnection implements Closeable {
         AuthenticationException(String message) { super(message); }
     }
 
+    /** Classifies a non-{@code login_ok} reply using structured {@code error_code} first, falling back to legacy Chinese text. */
+    static IOException loginFailure(JSONObject response) {
+        String code = response.optString("error_code", "");
+        String reason = response.optString("content", "");
+        if ("invalid_credentials".equals(code) || (code.isEmpty() && "用户名或密码不正确".equals(reason))) {
+            return new AuthenticationException(reason.isEmpty() ? "用户名或密码不正确" : reason);
+        }
+        String mapped = switch (code) {
+            case "rate_limited" -> "操作过于频繁，请稍后再试";
+            case "auth_busy" -> "认证服务繁忙，请稍后再试";
+            case "server_full" -> "服务器当前在线人数已满，请稍后再试";
+            case "session_limit" -> "该账号同时在线设备数已达上限";
+            case "account_conflict" -> "用户名或用户代码已被使用";
+            case "invalid_request" -> "登录请求无效，请检查后重试";
+            case "service_unavailable" -> "账号服务暂不可用，请稍后再试";
+            default -> "";
+        };
+        boolean reasonHasChinese = reason.codePoints()
+                .anyMatch(c -> Character.UnicodeScript.of(c) == Character.UnicodeScript.HAN);
+        if (reasonHasChinese) return new IOException(reason);
+        if (!mapped.isEmpty()) return new IOException(mapped);
+        return new IOException("登录失败，请稍后再试");
+    }
+
     /**
      * The user cancelled a transfer. {@code serverUploadPending} is true when an upload had been
      * started on the server and the server could not be told to drop it: it then expires there on
@@ -160,9 +184,7 @@ final class ChatConnection implements Closeable {
         send(request);
         JSONObject response = receive();
         if (!response.getString("type").equals("login_ok")) {
-            String reason = response.getString("content");
-            if ("用户名或密码不正确".equals(reason)) throw new AuthenticationException(reason);
-            throw new IOException(reason);
+            throw loginFailure(response);
         }
         // The foreground client requests its contact list every two minutes.
         socket.setSoTimeout(150000);

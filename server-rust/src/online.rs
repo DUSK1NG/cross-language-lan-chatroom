@@ -8,7 +8,7 @@ mod transfer;
 
 pub use auth::{AuthConfig, AuthControl};
 pub(crate) use auth::{
-    INVALID_CREDENTIALS_MSG, is_invalid_credentials_error, validate_credentials,
+    INVALID_CREDENTIALS_MSG, is_invalid_credentials_error, login_error_code, validate_credentials,
 };
 pub(crate) use files::{migrate_schema, migrate_storage};
 pub(crate) use io::{
