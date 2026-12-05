@@ -1788,4 +1788,80 @@ mod tests {
         assert_eq!(error["stack"].as_str().map(str::len), Some(2048));
         fs::remove_dir_all(dir).expect("清理临时目录");
     }
+
+    #[tokio::test]
+    async fn no_log_file_receives_chat_text_passwords_keys_or_the_device_secret() {
+        let (client, _ui, dir) = client(Edition::Online);
+        let device_secret = fs::read_to_string(dir.join("device-secret"))
+            .expect("device secret");
+        dispatch(
+            &client,
+            "logging",
+            "settings.setConnectionLogging",
+            json!({"enabled":true}),
+        )
+        .await;
+        // Each command carries a secret and then fails, because no server answers. That is the
+        // everyday case in which widening a log would be most tempting.
+        dispatch(
+            &client,
+            "login",
+            "session.connectOnline",
+            json!({"serverIp":"127.0.0.1","serverPort":1,"username":"alice",
+                "password":"correct-horse-battery","openapiKey":"sk-live-0123456789"}),
+        )
+        .await;
+        dispatch(
+            &client,
+            "chat",
+            "chat.sendRoom",
+            json!({"room":"lobby","content":"明天的暗号是蓝鲸-42"}),
+        )
+        .await;
+        // An error report may carry more than its name and stack; the rest must stay out of the log.
+        dispatch(
+            &client,
+            "error",
+            "diagnostics.frontendError",
+            json!({"name":"TypeError","stack":"at Composer","message":"我邀请了 42 位成员",
+                "token":"bot-live-9876543210","reason":"room-password-7788"}),
+        )
+        .await;
+
+        fn logs(directory: &Path) -> Vec<PathBuf> {
+            let mut found = Vec::new();
+            let mut pending = vec![directory.to_path_buf()];
+            while let Some(current) = pending.pop() {
+                for entry in fs::read_dir(&current).expect("read directory").flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        pending.push(path);
+                    } else if path.extension().is_some_and(|extension| extension == "log") {
+                        found.push(path);
+                    }
+                }
+            }
+            found
+        }
+        let logs = logs(&dir);
+        assert!(!logs.is_empty(), "logging is on, so an error was written");
+        let text = logs
+            .iter()
+            .map(|path| fs::read_to_string(path).expect("log"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("TypeError"), "the error report itself is logged");
+        for secret in [
+            "明天的暗号是蓝鲸-42",
+            "correct-horse-battery",
+            "sk-live-0123456789",
+            "我邀请了 42 位成员",
+            "bot-live-9876543210",
+            "room-password-7788",
+            device_secret.trim(),
+        ] {
+            assert!(!text.contains(secret), "a log file contains {secret}");
+        }
+        fs::remove_dir_all(dir).expect("清理临时目录");
+    }
 }

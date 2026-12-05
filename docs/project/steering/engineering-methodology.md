@@ -20,9 +20,11 @@ inclusion: always
 - 前端不接触**文件路径与密钥**（`frontend/src/components/composer/Composer.tsx` 的 `chooseUpload` 只派发命令，由 Tauri 侧的 Rust 后端选择、加密、分块）。经用户 2026-10-21 批准修订：前端可以通过会话内有效、可作废的 `lanchat-media://` 不透明令牌显示已解密的媒体；明文只存在于当前用户应用缓存目录，文件名随机，默认在退出时清除（规格 03 D1）。
 - 附件清单只经 MLS 保护后传输，密钥不进入界面。
 - 服务端永不获得明文文件名、MIME、缩略图或密钥（`server-rust/src/lan/attachments.rs`）。
-- 入站附件命令使用字段白名单（`docs/archive/handover/2026-09-01-encrypted-attachments.md:24`）。
+- 入站附件命令与数据只接受已知字段：服务端 `attachment.*` 入站命令白名单（`protocol-rust/src/lib.rs`）与客户端附件加密信封、清单（`crates/client-core/src/transfers.rs`）出现不认识的字段就拒绝。
+- 客户端连接时必须核对服务器证书，不允许跳过（`desktop-rust/tests/tls_verification.rs` 用真实连接验证）。
 - 每个成员连接仍须房主批准；不得新增绕过审批的路径。
-- 测试只使用临时数据目录，不触碰真实 `%LOCALAPPDATA%` 数据。
+- 测试只使用临时数据目录，不触碰真实 `%LOCALAPPDATA%` 数据。只有桌面程序入口 `apps/desktop/src-tauri/src/main.rs` 可以定位真实数据目录，其他代码的目录都由调用方传入（`protocol-rust/tests/source_invariants.rs` 检查）。
+- 日志不写入聊天原文、密码、密钥和设备密钥（`crates/client-core/src/lib.rs` 的 `no_log_file_receives_*` 测试把关）。
 
 ## 4. 门禁（每个 PR 合并前）
 | 层 | 命令 | 运行环境 |

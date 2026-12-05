@@ -57,7 +57,9 @@ impl Cryptography {
     }
 }
 
+// Both arrive from other clients over the network, so they accept their known fields and nothing else.
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Manifest {
     v: u8,
     attachment_id: String,
@@ -115,6 +117,7 @@ impl Manifest {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Envelope {
     v: u8,
     alg: String,
@@ -828,5 +831,40 @@ impl Drop for TemporaryFile {
         {
             eprintln!("清理部分下载失败: {error}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn envelope() -> Value {
+        json!({"v":1,"alg":MLS,"group_id":"7d9d2f46-5b1e-4cbb-9d3a-1b2c3d4e5f60","epoch":3,"ciphertext":"AA=="})
+    }
+
+    fn manifest() -> Value {
+        json!({"v":1,"attachment_id":"7d9d2f46-5b1e-4cbb-9d3a-1b2c3d4e5f60","file_name":"会议纪要.txt",
+            "room":"lobby","group_id":"7d9d2f46-5b1e-4cbb-9d3a-1b2c3d4e5f61","logical_size":10,
+            "chunk_size":ATTACHMENT_CHUNK_BYTES,"epoch":1,"key":STANDARD.encode([7u8; 32])})
+    }
+
+    #[test]
+    fn an_inbound_envelope_carries_exactly_the_known_fields() {
+        serde_json::from_value::<Envelope>(envelope()).expect("the known fields parse");
+        let mut smuggled = envelope();
+        smuggled["file_name"] = json!("明文文件名");
+        assert!(serde_json::from_value::<Envelope>(smuggled).is_err());
+    }
+
+    #[test]
+    fn an_inbound_manifest_carries_exactly_the_known_fields() {
+        let parsed: Manifest = serde_json::from_value(manifest()).expect("the known fields parse");
+        parsed.check().expect("valid manifest");
+        // A manifest this client writes itself is still accepted.
+        let written = serde_json::to_value(&parsed).expect("serialize");
+        serde_json::from_value::<Manifest>(written).expect("own output parses");
+        let mut smuggled = manifest();
+        smuggled["path"] = json!("/etc/passwd");
+        assert!(serde_json::from_value::<Manifest>(smuggled).is_err());
     }
 }
