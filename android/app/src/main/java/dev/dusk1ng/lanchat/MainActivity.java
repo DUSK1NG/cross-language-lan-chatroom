@@ -273,6 +273,15 @@ public final class MainActivity extends Activity {
     private boolean botKeySyncAvailable;
     private boolean botPersonaSyncAvailable;
     private boolean recoveryBackupAvailable;
+    private boolean e2eeGroupTextAvailable;
+    private boolean e2eeDmTextAvailable;
+    private boolean lanMode;
+    private boolean lanLoginTab;
+    private String lanServerDraft = "";
+    private String lanJoinCodeDraft = "";
+    private String lanExpectedFpDraft = "";
+    private String lanUserCodeDraft = "";
+    private volatile MlsSessionManager mlsSession;
     private Contact groupDetails;
     private boolean directorySelected;
     private LinearLayout messages;
@@ -614,9 +623,35 @@ public final class MainActivity extends Activity {
         form.setPadding(dp(18), dp(16), dp(18), dp(18));
         form.setBackground(card(WHITE, 23));
         addSpaced(content, form, 14);
+
+        LinearLayout modeTabs = new LinearLayout(this);
+        Button onlineTab = button("在线账号", !lanLoginTab, () -> {
+            if (lanLoginTab) {
+                lanLoginTab = false;
+                showLogin("");
+            }
+        });
+        Button lanTab = button("局域网进房", lanLoginTab, () -> {
+            if (!lanLoginTab) {
+                lanLoginTab = true;
+                showLogin("");
+            }
+        });
+        modeTabs.addView(onlineTab, new LinearLayout.LayoutParams(0, -2, 1));
+        LinearLayout.LayoutParams lanTabLp = new LinearLayout.LayoutParams(0, -2, 1);
+        lanTabLp.setMarginStart(dp(8));
+        modeTabs.addView(lanTab, lanTabLp);
+        form.addView(modeTabs);
+
+        if (lanLoginTab) {
+            buildLanLoginForm(form, error);
+            if (!authenticating && error.isEmpty()) enter(content, 0, 14, 275);
+            return;
+        }
+
         TextView heading = title(registering ? "创建账号" : "登录");
         heading.setTextSize(24);
-        form.addView(heading);
+        addSpaced(form, heading, 12);
 
         EditText server = field("服务器地址，如 chat.example.com:8888",
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
@@ -700,6 +735,8 @@ public final class MainActivity extends Activity {
                 boolean supportsBotKeySync = supports(capabilities, "online-bot-key-sync-v1");
                 boolean supportsBotPersonaSync = supports(capabilities, "online-bot-persona-sync-v1");
                 boolean supportsRecoveryBackup = supports(capabilities, "recovery-backup-v1");
+                boolean supportsE2eeGroup = supports(capabilities, "e2ee-group-text-v1");
+                boolean supportsE2eeDm = supports(capabilities, "e2ee-dm-text-v1");
                 main.post(() -> {
                     if (isDestroyed() || generation != attempt) {
                         closeConnection(session);
@@ -735,8 +772,14 @@ public final class MainActivity extends Activity {
                     botKeySyncAvailable = supportsBotKeySync;
                     botPersonaSyncAvailable = supportsBotPersonaSync;
                     recoveryBackupAvailable = supportsRecoveryBackup;
+                    e2eeGroupTextAvailable = supportsE2eeGroup;
+                    e2eeDmTextAvailable = supportsE2eeDm;
+                    lanMode = false;
                     authenticating = false;
                     reconnectDelay = 2000;
+                    if (supportsE2eeGroup || supportsE2eeDm) {
+                        initMlsSessionAsync(session, userCode, supportsE2eeDm ? deviceTag() : "");
+                    }
                     if (firstLogin) {
                         restorePendingTexts();
                         connectionStatus = "";
@@ -1012,6 +1055,47 @@ public final class MainActivity extends Activity {
             case "friends_changed" -> {
                 if (friendRows != null) refreshFriends();
             }
+            case "mls.group.welcome", "mls.group.proposal", "mls.group.commit", "mls.group.rejoin_request" -> {
+                MlsSessionManager mls = mlsSession;
+                ChatConnection session = connection;
+                if (mls != null && session != null) {
+                    socialRequests.execute(() -> {
+                        try {
+                            mls.handleMlsEvent(packet, session::request);
+                        } catch (IOException | JSONException ignored) {
+                            // Sync retry on next send handles transient MLS control errors.
+                        }
+                    });
+                }
+            }
+            case "rooms_list" -> {
+                JSONArray details = packet.optJSONArray("room_details");
+                JSONArray names = packet.optJSONArray("rooms");
+                groupDirectory.clear();
+                if (details != null) {
+                    for (int i = 0; i < details.length(); i++) {
+                        JSONObject item = details.getJSONObject(i);
+                        String rName = item.getString("name");
+                        groupDirectory.put(key(rName), new Group(new Contact(rName, "# " + rName, true), 0, "", "", "", 0));
+                    }
+                } else if (names != null) {
+                    for (int i = 0; i < names.length(); i++) {
+                        String rName = names.getString(i);
+                        groupDirectory.put(key(rName), new Group(new Contact(rName, "# " + rName, true), 0, "", "", "", 0));
+                    }
+                }
+                if (active == null && !settings) renderContacts(false);
+            }
+            case "chat" -> {
+                String room = packet.optString("room", "lobby");
+                if (room.isEmpty()) room = "lobby";
+                groupDirectory.putIfAbsent(key(room), new Group(new Contact(room, "# " + room, true), 0, "", "", "", 0));
+                ChatMessage row = message(packet);
+                boolean self = ownCode != null && ownCode.equalsIgnoreCase(row.author());
+                if (self) confirmText(row.id());
+                addMessage(room, row, true);
+                if (active == null && !settings) renderContacts(false);
+            }
             case "groups_changed" -> {
                 refreshGroups(false, packet.optString("group_id"));
             }
@@ -1049,8 +1133,12 @@ public final class MainActivity extends Activity {
         ChatConnection.Attachment attachment = !recalled && packet.has("attachment_id")
                 ? ChatConnection.Attachment.read(packet) : null;
         String author = packet.getString("user_code");
+        MlsSessionManager mls = mlsSession;
+        String decrypted = mls != null ? mls.decryptPacketContent(packet) : null;
+        String body = recalled ? RECALLED_TEXT
+                : (decrypted != null ? decrypted : packet.optString("content", ""));
         return new ChatMessage(packet.getString("message_id"), author, packet.optString("username", author),
-                recalled ? RECALLED_TEXT : packet.getString("content"), recalled ? 0 : size, time,
+                body, recalled ? 0 : size, time,
                 packet.optString("delivery_state"), packet.optLong("revision"), recalled, attachment);
     }
 
@@ -1735,7 +1823,15 @@ public final class MainActivity extends Activity {
         if (contactRows == null) return;
         boolean reveal = animate || (contactRows.getChildCount() == 1 && contactRows.getChildAt(0) instanceof TextView);
         contactRows.removeAllViews();
-        List<Contact> conversations = new ArrayList<>(contacts.values());
+        List<Contact> conversations = new ArrayList<>();
+        if (ownCode != null && !ownCode.isEmpty()) {
+            conversations.add(new Contact(ownCode, MlsSessionManager.FILE_HELPER_TITLE));
+        }
+        for (Contact c : contacts.values()) {
+            if (ownCode == null || !ownCode.equalsIgnoreCase(c.code())) {
+                conversations.add(c);
+            }
+        }
         for (Group group : groupDirectory.values()) conversations.add(group.contact());
         if (conversations.isEmpty()) {
             TextView empty = label("还没有会话", 15, MUTED);
@@ -1856,6 +1952,22 @@ public final class MainActivity extends Activity {
         FrameLayout headerSlot = new FrameLayout(this);
         headerSlot.addView(header, new FrameLayout.LayoutParams(-1, -2));
         page.addView(headerSlot);
+
+        boolean isSelfHelper = !contact.group() && ownCode != null && ownCode.equalsIgnoreCase(contact.code());
+        boolean isAiBot = !contact.group() && !isSelfHelper && MlsSessionManager.isBotPeer(contact.code(), contact.name());
+        boolean isEncryptedChat = contact.group()
+                ? e2eeGroupTextAvailable
+                : (e2eeDmTextAvailable && !isAiBot);
+        if (isSelfHelper || isAiBot || isEncryptedChat) {
+            String badgeText = isAiBot
+                    ? "🤖 AI 对话 · 非加密"
+                    : isSelfHelper
+                            ? (isEncryptedChat ? "🔒 我的设备 · 端到端加密 · 跨设备互传" : "我的设备 · 跨设备互传")
+                            : "🔒 端到端加密";
+            TextView chatBadge = label(badgeText, 12, isAiBot ? MUTED : ACCENT);
+            chatBadge.setPadding(dp(12), dp(4), dp(12), dp(4));
+            page.addView(chatBadge);
+        }
 
         chatBody = new FrameLayout(this);
         LinearLayout conversation = column();
@@ -2400,8 +2512,40 @@ public final class MainActivity extends Activity {
         writers.execute(() -> {
             try {
                 boolean group = pending.peer().group();
-                session.send(packet(group ? "group_send" : "private_chat", group ? "group_id" : "target_user_code", pending.peer().code(),
-                        "content", pending.text(), "message_id", id));
+                MlsSessionManager mls = mlsSession;
+                boolean isSelfHelper = !group && ownCode != null && ownCode.equalsIgnoreCase(pending.peer().code());
+                boolean isAiBot = !group && !isSelfHelper && MlsSessionManager.isBotPeer(pending.peer().code(), pending.peer().name());
+                JSONObject wire;
+                if (lanMode && group) {
+                    if (e2eeGroupTextAvailable && mls != null) {
+                        String gid = MlsSessionManager.roomGroupId(pending.peer().code());
+                        mls.ensureEncryptedGroup(gid, pending.peer().code(), List.of(), session::request);
+                        JSONObject crypto = mls.protectTextEnvelope(gid, id, pending.text());
+                        wire = packet("chat", "room", pending.peer().code(), "content", "", "crypto", crypto, "message_id", id);
+                    } else {
+                        wire = packet("chat", "room", pending.peer().code(), "content", pending.text(), "message_id", id);
+                    }
+                } else if (group && e2eeGroupTextAvailable && mls != null) {
+                    String gid = MlsSessionManager.onlineGroupId(pending.peer().code());
+                    List<String> targets = new ArrayList<>();
+                    if (ownCode != null) targets.add(ownCode);
+                    mls.ensureEncryptedGroup(gid, pending.peer().code(), targets, session::request);
+                    JSONObject crypto = mls.protectTextEnvelope(gid, id, pending.text());
+                    wire = packet("group_send", "group_id", pending.peer().code(), "content", "", "crypto", crypto, "message_id", id);
+                } else if (!group && e2eeDmTextAvailable && mls != null && !isAiBot && ownCode != null) {
+                    String gid = MlsSessionManager.dmGroupId(ownCode, pending.peer().code());
+                    List<String> targets = isSelfHelper
+                            ? List.of(ownCode)
+                            : List.of(ownCode, pending.peer().code());
+                    mls.ensureEncryptedGroup(gid, "", targets, session::request);
+                    JSONObject crypto = mls.protectTextEnvelope(gid, id, pending.text());
+                    wire = packet("private_chat", "target_user_code", pending.peer().code(), "content", "", "crypto", crypto, "message_id", id);
+                } else {
+                    wire = packet(group ? "group_send" : "private_chat",
+                            group ? "group_id" : "target_user_code", pending.peer().code(),
+                            "content", pending.text(), "message_id", id);
+                }
+                session.send(wire);
             } catch (IOException | JSONException error) {
                 main.post(() -> {
                     if (connection != session || !pendingTexts.containsKey(id)) return;
@@ -2437,6 +2581,12 @@ public final class MainActivity extends Activity {
     private void requestHistory(Contact contact, String before) {
         String peer = key(contact.code());
         if (connection == null || pendingHistory.putIfAbsent(peer, before) != null) return;
+        if (lanMode && contact.group()) {
+            send("room_join", "room", contact.code());
+            send("history_request", "private", false, "room", contact.code(), "limit", HISTORY_PAGE,
+                    "before_message_id", before, "command_id", "history:" + peer);
+            return;
+        }
         send(contact.group() ? "group_history" : "history_request", "private", !contact.group(),
                 contact.group() ? "group_id" : "target_user_code", contact.code(), "limit", HISTORY_PAGE,
                 "before_message_id", before, "command_id", "history:" + peer);
@@ -3697,6 +3847,15 @@ public final class MainActivity extends Activity {
         });
         addSpaced(options, privacy, 8);
 
+        Switch autoReceive = new Switch(this);
+        autoReceive.setText("本账号常用设备免确认直收（文件传输助手自动下载）");
+        autoReceive.setTextSize(15);
+        autoReceive.setTextColor(INK);
+        autoReceive.setChecked(preferences().getBoolean(PREF_AUTO_RECEIVE_OWN_DEVICES, false));
+        autoReceive.setOnCheckedChangeListener((button, checked) ->
+                preferences().edit().putBoolean(PREF_AUTO_RECEIVE_OWN_DEVICES, checked).apply());
+        addSpaced(options, autoReceive, 8);
+
         TextView notificationTitle = label("通知", 13, MUTED);
         notificationTitle.setPadding(dp(4), 0, 0, 0);
         addSpaced(options, notificationTitle, 24);
@@ -4588,6 +4747,9 @@ public final class MainActivity extends Activity {
     private static final String PREF_SERVER = "server_endpoint";
     /** 隐私模式：禁止截屏、录屏，最近任务里不显示内容。默认关闭，以免挡住用户自己截图。 */
     private static final String PREF_PRIVACY = "privacy_mode";
+    private static final String PREF_AUTO_RECEIVE_OWN_DEVICES = "auto_receive_own_devices";
+    private static final String PREF_LAN_SERVER = "lan_server_endpoint";
+    private static final String PREF_LAN_DEVICE_SECRET = "lan_device_secret";
     private static final String PREF_UPDATE_SOURCE = "update_source";
     /** 主题切换重建 Activity 后，下一次进入主页时改回设置页。 */
     private static boolean reopenSettingsAfterRecreate;
@@ -4921,7 +5083,282 @@ public final class MainActivity extends Activity {
         missingImages.clear();
         thumbnails.evictAll();
         ownCode = null;
+        lanMode = false;
+        e2eeGroupTextAvailable = false;
+        e2eeDmTextAvailable = false;
+        closeMlsSession();
         connectionStatus = "";
+    }
+
+    private void closeMlsSession() {
+        MlsSessionManager existing = mlsSession;
+        mlsSession = null;
+        if (existing != null) existing.close();
+    }
+
+    private String deviceTag() {
+        String secret = getOrCreateDeviceSecret();
+        return secret.length() >= 8 ? secret.substring(0, 8) : secret;
+    }
+
+    private String getOrCreateDeviceSecret() {
+        String existing = preferences().getString(PREF_LAN_DEVICE_SECRET, null);
+        if (existing != null && !existing.isEmpty()) return existing;
+        String created = UUID.randomUUID().toString().replace("-", "");
+        preferences().edit().putString(PREF_LAN_DEVICE_SECRET, created).apply();
+        return created;
+    }
+
+    private void initMlsSessionAsync(ChatConnection session, String userCode, String deviceTag) {
+        socialRequests.execute(() -> {
+            try {
+                MlsSessionManager created = MlsSessionManager.open(MainActivity.this, userCode, deviceTag);
+                if (connection != session || isDestroyed()) {
+                    created.close();
+                    return;
+                }
+                closeMlsSession();
+                mlsSession = created;
+                session.send(created.buildPublishKeyPackagePacket());
+            } catch (java.security.GeneralSecurityException | IOException | JSONException error) {
+                main.post(() -> {
+                    if (!isDestroyed() && connection == session) {
+                        toast("初始化本地加密钥匙失败 · " + errorText(error));
+                    }
+                });
+            }
+        });
+    }
+
+    private void buildLanLoginForm(LinearLayout form, String error) {
+        TextView heading = title("加入局域网聊天室");
+        heading.setTextSize(22);
+        addSpaced(form, heading, 12);
+        addSpaced(form, label("可粘贴房主二维码的 lanchat://join 邀请链接，或手动填写局域网地址与 4 位入房码。", 13, MUTED), 4);
+
+        EditText hostInput = field("局域网房主地址，如 192.168.1.5:8888",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        hostInput.setSingleLine(true);
+        hostInput.setText(lanServerDraft.isEmpty() ? preferences().getString(PREF_LAN_SERVER, "") : lanServerDraft);
+        addSpaced(form, hostInput, 12);
+
+        TextView codeLabel = label("4 位入房码（可选）", 13, MUTED);
+        addSpaced(form, codeLabel, 10);
+        LinearLayout cellsRow = new LinearLayout(this);
+        EditText[] cells = new EditText[4];
+        for (int i = 0; i < 4; i++) {
+            final int idx = i;
+            EditText cell = field("", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+            cell.setGravity(Gravity.CENTER);
+            cell.setTextSize(20);
+            cell.setTypeface(boldFont);
+            cell.setSingleLine(true);
+            cell.setContentDescription("入房码第 " + (i + 1) + " 位");
+            cell.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(1)});
+            if (lanJoinCodeDraft.length() > i) cell.setText(String.valueOf(lanJoinCodeDraft.charAt(i)));
+            cell.addTextChangedListener(new TextWatcher() {
+                @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+                @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+                @Override public void afterTextChanged(Editable s) {
+                    if (s.length() == 1 && idx < 3) cells[idx + 1].requestFocus();
+                    else if (s.length() == 0 && idx > 0) cells[idx - 1].requestFocus();
+                }
+            });
+            LinearLayout.LayoutParams cellLp = new LinearLayout.LayoutParams(0, dp(52), 1);
+            if (i > 0) cellLp.setMarginStart(dp(8));
+            cellsRow.addView(cell, cellLp);
+            cells[i] = cell;
+        }
+        addSpaced(form, cellsRow, 6);
+
+        EditText userInput = field("用户名", InputType.TYPE_CLASS_TEXT);
+        userInput.setSingleLine(true);
+        userInput.setText(username);
+        addSpaced(form, userInput, 10);
+
+        EditText codeInput = field("用户代码（如 A001）", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        codeInput.setSingleLine(true);
+        codeInput.setText(lanUserCodeDraft);
+        addSpaced(form, codeInput, 8);
+
+        Button pasteUri = button("粘贴邀请链接 / 扫码结果", false, () -> {
+            ClipboardManager cm = getSystemService(ClipboardManager.class);
+            String clipText = "";
+            if (cm != null && cm.hasPrimaryClip() && cm.getPrimaryClip() != null && cm.getPrimaryClip().getItemCount() > 0) {
+                CharSequence cs = cm.getPrimaryClip().getItemAt(0).coerceToText(this);
+                if (cs != null) clipText = cs.toString().trim();
+            }
+            if (clipText.startsWith("lanchat://join?")) {
+                applyLanInviteUri(clipText, hostInput, cells);
+                return;
+            }
+            EditText uriField = field("lanchat://join?v=1&host=...&port=8888&code=...&fp=...",
+                    InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+            new AlertDialog.Builder(this)
+                    .setTitle("粘贴局域网邀请链接")
+                    .setView(uriField)
+                    .setNegativeButton("取消", null)
+                    .setPositiveButton("解析并填入", (d, w) -> applyLanInviteUri(uriField.getText().toString(), hostInput, cells))
+                    .show();
+        });
+        addSpaced(form, pasteUri, 10);
+
+        if (!error.isEmpty()) {
+            TextView status = label(error, 13, authenticating ? MUTED : DANGER);
+            status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+            addSpaced(form, status, 8);
+        }
+
+        Button connect = button(authenticating ? "连接中…" : "核对指纹并加入局域网", true, () -> {
+            String hostText = hostInput.getText().toString().trim();
+            String nameText = userInput.getText().toString().trim();
+            String codeText = codeInput.getText().toString().trim();
+            StringBuilder jc = new StringBuilder(4);
+            for (EditText cell : cells) jc.append(cell.getText().toString().trim());
+            String joinCode = jc.toString().toUpperCase(Locale.ROOT);
+            if (hostText.isEmpty() || nameText.isEmpty() || codeText.isEmpty()) {
+                toast("请填写局域网地址、用户名与用户代码");
+                return;
+            }
+            ChatConnection.Endpoint endpoint;
+            try {
+                endpoint = ChatConnection.Endpoint.parse(hostText);
+            } catch (IOException invalid) {
+                toast(invalid.getMessage());
+                return;
+            }
+            lanServerDraft = endpoint.display();
+            lanJoinCodeDraft = joinCode;
+            lanUserCodeDraft = codeText;
+            username = nameText;
+            preferences().edit().putString(PREF_LAN_SERVER, endpoint.display()).apply();
+            probeAndConnectLan(endpoint, nameText, codeText, joinCode, lanExpectedFpDraft);
+        });
+        connect.setEnabled(!authenticating);
+        addSpaced(form, connect, 12);
+    }
+
+    private void applyLanInviteUri(String raw, EditText hostInput, EditText[] cells) {
+        socialRequests.execute(() -> {
+            try {
+                LanModeSupport.JoinLink link = LanModeSupport.parseJoinLink(raw);
+                main.post(() -> {
+                    if (isDestroyed()) return;
+                    lanServerDraft = link.endpoint().display();
+                    lanJoinCodeDraft = link.code();
+                    lanExpectedFpDraft = link.fingerprint();
+                    hostInput.setText(lanServerDraft);
+                    for (int i = 0; i < 4; i++) {
+                        cells[i].setText(i < link.code().length() ? String.valueOf(link.code().charAt(i)) : "");
+                    }
+                    String suffix = link.name().isEmpty() ? "" : "（" + link.name() + "）";
+                    toast("已填入邀请链接" + suffix + " · 证书校验码 " + link.fingerprint());
+                });
+            } catch (IOException error) {
+                main.post(() -> {
+                    if (!isDestroyed()) toast("邀请链接无效 · " + errorText(error));
+                });
+            }
+        });
+    }
+
+    private void probeAndConnectLan(ChatConnection.Endpoint endpoint, String name, String code,
+                                    String joinCode, String expectedFp) {
+        authenticating = true;
+        showLogin("正在探测房主证书并校验指纹…");
+        socialRequests.execute(() -> {
+            try {
+                LanModeSupport.CertInfo info = LanModeSupport.probeHostCertificate(endpoint, MlsCryptoBridge.defaultBackend());
+                boolean alreadyPinned = LanModeSupport.verifyPinStatus(MainActivity.this, endpoint, info, expectedFp);
+                main.post(() -> {
+                    if (isDestroyed()) return;
+                    if (alreadyPinned) {
+                        connectLanWithPin(endpoint, info.sha256(), name, code, joinCode);
+                    } else {
+                        authenticating = false;
+                        showLogin("");
+                        new AlertDialog.Builder(MainActivity.this)
+                                .setTitle("核对房主证书指纹")
+                                .setMessage("首次连接 " + endpoint.display() + "，请与房主当面核对以下信息：\n\n4 位校验码："
+                                        + info.code() + "\nSHA-256：" + info.sha256())
+                                .setNegativeButton("取消", null)
+                                .setPositiveButton("指纹一致，信任并连接", (d, w) -> {
+                                    LanModeSupport.rememberPin(MainActivity.this, endpoint, info.sha256());
+                                    connectLanWithPin(endpoint, info.sha256(), name, code, joinCode);
+                                })
+                                .show();
+                    }
+                });
+            } catch (IOException error) {
+                main.post(() -> {
+                    if (isDestroyed()) return;
+                    authenticating = false;
+                    showLogin("局域网证书校验失败 · " + errorText(error));
+                });
+            }
+        });
+    }
+
+    private void connectLanWithPin(ChatConnection.Endpoint endpoint, String pinnedSha256,
+                                   String name, String code, String joinCode) {
+        main.removeCallbacks(reconnect);
+        authenticating = true;
+        int attempt = ++generation;
+        showLogin("正在连接局域网房主…");
+        String secret = getOrCreateDeviceSecret();
+        new Thread(() -> {
+            try (ChatConnection session = ChatConnection.openPinned(endpoint, pinnedSha256)) {
+                JSONObject identity = session.loginLan(name, code, joinCode, secret,
+                        () -> main.post(() -> {
+                            if (!isDestroyed() && generation == attempt) showLogin("已提交申请，正在等待房主批准…");
+                        }));
+                String userCode = identity.optString("user_code", code);
+                String accountName = identity.optString("username", name);
+                JSONArray capabilities = identity.optJSONArray("capabilities");
+                boolean supportsE2eeGroup = capabilities != null && supports(capabilities, "e2ee-group-text-v1");
+                boolean supportsE2eeDm = capabilities != null && supports(capabilities, "e2ee-dm-text-v1");
+                main.post(() -> {
+                    if (isDestroyed() || generation != attempt) {
+                        closeConnection(session);
+                        return;
+                    }
+                    connection = session;
+                    ownCode = userCode;
+                    username = accountName;
+                    lanMode = true;
+                    e2eeGroupTextAvailable = supportsE2eeGroup;
+                    e2eeDmTextAvailable = supportsE2eeDm;
+                    recoveryBackupAvailable = false;
+                    authenticating = false;
+                    connectionStatus = "";
+                    showHome(false);
+                    if (supportsE2eeGroup || supportsE2eeDm) {
+                        initMlsSessionAsync(session, userCode, "");
+                    }
+                    send("rooms_request", "rooms_offset", 0);
+                });
+                while (true) {
+                    JSONObject packet = session.receive();
+                    if (session.completeRequest(packet)) continue;
+                    main.post(() -> {
+                        if (connection != session) return;
+                        try {
+                            receive(packet);
+                        } catch (JSONException | IOException error) {
+                            disconnect();
+                            showConnectionStatus("局域网消息处理失败 · " + errorText(error));
+                        }
+                    });
+                }
+            } catch (IOException | JSONException error) {
+                main.post(() -> {
+                    if (isDestroyed() || generation != attempt) return;
+                    disconnect();
+                    authenticating = false;
+                    showLogin("局域网连接失败 · " + errorText(error));
+                });
+            }
+        }, "LAN Chat LAN reader").start();
     }
 
     @Override public void onBackPressed() {

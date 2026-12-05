@@ -107,6 +107,11 @@ final class ChatConnection implements Closeable {
         }
     }
 
+    static ChatConnection openPinned(Endpoint endpoint, String pinnedSha256) throws IOException {
+        SSLSocket tls = LanModeSupport.openPinnedTlsSocket(endpoint, pinnedSha256);
+        return new ChatConnection(tls);
+    }
+
     private ChatConnection(SSLSocket socket) throws IOException {
         this.socket = socket;
         input = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
@@ -115,6 +120,15 @@ final class ChatConnection implements Closeable {
 
     static final class AuthenticationException extends IOException {
         AuthenticationException(String message) { super(message); }
+    }
+
+    static final class StaleEpochException extends IOException {
+        final long currentEpoch;
+
+        StaleEpochException(String message, long currentEpoch) {
+            super(message);
+            this.currentEpoch = currentEpoch;
+        }
     }
 
     /** Classifies a non-{@code login_ok} reply using structured {@code error_code} first, falling back to legacy Chinese text. */
@@ -181,13 +195,47 @@ final class ChatConnection implements Closeable {
         if (code != null) request.put("user_code", code);
         request.put("capabilities", new JSONArray().put("online-group-management-v1")
                 .put("online-group-attachments-v1").put("online-bot-settings-v1").put("online-bot-key-sync-v1")
-                .put("online-bot-persona-sync-v1").put("recovery-backup-v1"));
+                .put("online-bot-persona-sync-v1").put("recovery-backup-v1")
+                .put("e2ee-group-text-v1").put("e2ee-dm-text-v1"));
         send(request);
         JSONObject response = receive();
         if (!response.getString("type").equals("login_ok")) {
             throw loginFailure(response);
         }
         // The foreground client requests its contact list every two minutes.
+        socket.setSoTimeout(150000);
+        return response;
+    }
+
+    JSONObject loginLan(String username, String userCode, String joinCode, String deviceSecret,
+                        Runnable onPendingApproval) throws JSONException, IOException {
+        JSONObject request = packet("login");
+        request.put("username", username);
+        request.put("user_code", userCode);
+        if (joinCode != null && !joinCode.trim().isEmpty()) {
+            request.put("join_code", joinCode.trim().toUpperCase(java.util.Locale.ROOT));
+        }
+        if (deviceSecret != null && !deviceSecret.isEmpty()) {
+            request.put("device_secret", deviceSecret);
+        }
+        request.put("capabilities", new JSONArray()
+                .put("room-password-v1")
+                .put("lan-history-pages-v1")
+                .put("lan-room-roles-v1")
+                .put("lan-directory-page-v1")
+                .put("lan-join-code-v1")
+                .put("e2ee-group-text-v1")
+                .put("e2ee-dm-text-v1"));
+        send(request);
+        JSONObject response = receive();
+        if ("login_pending".equals(response.optString("type"))) {
+            if (onPendingApproval != null) onPendingApproval.run();
+            socket.setSoTimeout(65000);
+            response = receive();
+        }
+        if (!"login_ok".equals(response.optString("type"))) {
+            throw loginFailure(response);
+        }
         socket.setSoTimeout(150000);
         return response;
     }
@@ -213,7 +261,14 @@ final class ChatConnection implements Closeable {
         CompletableFuture<JSONObject> result = requests.get(response.optString("command_id"));
         if (result == null) return false;
         if ("error".equals(response.getString("type"))) {
-            result.completeExceptionally(new IOException(response.getString("content")));
+            String errCode = response.optString("error_code", "");
+            if ("mls_epoch_stale".equals(errCode)) {
+                result.completeExceptionally(new StaleEpochException(
+                        response.optString("content", "MLS group epoch is stale"),
+                        response.optLong("epoch", 0L)));
+            } else {
+                result.completeExceptionally(new IOException(response.getString("content")));
+            }
         } else {
             result.complete(response);
         }
@@ -236,6 +291,7 @@ final class ChatConnection implements Closeable {
             Thread.currentThread().interrupt();
             throw new IOException("请求已中断", error);
         } catch (ExecutionException error) {
+            if (error.getCause() instanceof StaleEpochException stale) throw stale;
             throw new IOException(error.getCause().getMessage(), error.getCause());
         } catch (TimeoutException error) {
             throw new IOException("服务器没有确认这次请求", error);

@@ -97,6 +97,14 @@ public class RecoveryBackupTest {
         @Override public long epoch(long handle, String groupId) { return -1; }
         @Override public void free(long handle) {}
         @Override public String generateRecoveryCode() { return "ABCD-EFGH-JKMN-PQRS-TVWX-YZ23"; }
+        @Override public String addStaged(long handle, String groupId, byte[] keyPackage, String expectedMember) { return "{}"; }
+        @Override public String removeStaged(long handle, String groupId, String member) { return "{}"; }
+        @Override public long applyPendingCommit(long handle, String groupId) { return 0L; }
+        @Override public void discardPending(long handle, String groupId) {}
+        @Override public String members(long handle, String groupId) { return "[]"; }
+        @Override public void dropGroup(long handle, String groupId) {}
+        @Override public String parseJoinUri(String uri) { return "{}"; }
+        @Override public String certInfo(byte[] der) { return "{}"; }
     }
 
     /** In-memory transport mimicking server single-frame & chunked recovery_backup_{put,get,delete}. */

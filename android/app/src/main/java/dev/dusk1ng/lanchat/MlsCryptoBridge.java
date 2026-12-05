@@ -3,8 +3,8 @@ package dev.dusk1ng.lanchat;
 import java.io.IOException;
 
 /**
- * JNI bridge to the shared Rust {@code lan-chat-client-core} MLS & recovery backup engine
- * compiled into {@code liblanchat_transport.so}.
+ * JNI bridge to the shared Rust {@code lan-chat-client-core} MLS, LAN join URI, certificate
+ * fingerprint, and recovery backup engine compiled into {@code liblanchat_transport.so}.
  *
  * <p>Native loading is deferred inside {@link NativeHolder} so JVM/Robolectric unit tests can
  * supply a fake {@link Backend} without loading the Android ARM64 shared library.
@@ -27,6 +27,14 @@ final class MlsCryptoBridge {
         String generateRecoveryCode() throws IOException;
         String sealBackup(String userCode, String recoveryCode, byte[] plaintext) throws IOException;
         byte[] openBackup(String userCode, String recoveryCode, String blobJson) throws IOException;
+        String addStaged(long handle, String groupId, byte[] keyPackage, String expectedMember) throws IOException;
+        String removeStaged(long handle, String groupId, String member) throws IOException;
+        long applyPendingCommit(long handle, String groupId) throws IOException;
+        void discardPending(long handle, String groupId) throws IOException;
+        String members(long handle, String groupId) throws IOException;
+        void dropGroup(long handle, String groupId) throws IOException;
+        String parseJoinUri(String uri) throws IOException;
+        String certInfo(byte[] der) throws IOException;
     }
 
     private static final class NativeHolder {
@@ -114,6 +122,46 @@ final class MlsCryptoBridge {
             public byte[] openBackup(String userCode, String recoveryCode, String blobJson) throws IOException {
                 return nativeOpenBackup(userCode, recoveryCode, blobJson);
             }
+
+            @Override
+            public String addStaged(long handle, String groupId, byte[] keyPackage, String expectedMember) throws IOException {
+                return nativeAddStaged(handle, groupId, keyPackage, expectedMember);
+            }
+
+            @Override
+            public String removeStaged(long handle, String groupId, String member) throws IOException {
+                return nativeRemoveStaged(handle, groupId, member);
+            }
+
+            @Override
+            public long applyPendingCommit(long handle, String groupId) throws IOException {
+                return nativeApplyPendingCommit(handle, groupId);
+            }
+
+            @Override
+            public void discardPending(long handle, String groupId) throws IOException {
+                nativeDiscardPending(handle, groupId);
+            }
+
+            @Override
+            public String members(long handle, String groupId) throws IOException {
+                return nativeMembers(handle, groupId);
+            }
+
+            @Override
+            public void dropGroup(long handle, String groupId) throws IOException {
+                nativeDropGroup(handle, groupId);
+            }
+
+            @Override
+            public String parseJoinUri(String uri) throws IOException {
+                return nativeParseJoinUri(uri);
+            }
+
+            @Override
+            public String certInfo(byte[] der) throws IOException {
+                return nativeCertInfo(der);
+            }
         };
     }
 
@@ -139,4 +187,12 @@ final class MlsCryptoBridge {
     private static native String nativeGenerateRecoveryCode() throws IOException;
     private static native String nativeSealBackup(String userCode, String recoveryCode, byte[] plaintext) throws IOException;
     private static native byte[] nativeOpenBackup(String userCode, String recoveryCode, String blobJson) throws IOException;
+    private static native String nativeAddStaged(long handle, String groupId, byte[] keyPackage, String expectedMember) throws IOException;
+    private static native String nativeRemoveStaged(long handle, String groupId, String member) throws IOException;
+    private static native long nativeApplyPendingCommit(long handle, String groupId) throws IOException;
+    private static native void nativeDiscardPending(long handle, String groupId) throws IOException;
+    private static native String nativeMembers(long handle, String groupId) throws IOException;
+    private static native void nativeDropGroup(long handle, String groupId) throws IOException;
+    private static native String nativeParseJoinUri(String uri) throws IOException;
+    private static native String nativeCertInfo(byte[] der) throws IOException;
 }
