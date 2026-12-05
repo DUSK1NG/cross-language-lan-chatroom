@@ -913,6 +913,17 @@ public final class MainActivity extends Activity {
         if (connection == null) return;
         handleInternalNotificationRoute(NotificationRouteActivity.take());
     }
+    /**
+     * Parses the optional protocol {@code is_bot} boolean without triggering JLS §15.25 ternary
+     * unboxing of {@code null} when a pre-{@code bot-platform-v1} server omits {@code is_bot}.
+     */
+    static Boolean parseFormalBot(JSONObject object, boolean botPlatformAvailable) {
+        if (object != null && object.has("is_bot") && !object.isNull("is_bot")) {
+            return Boolean.valueOf(object.optBoolean("is_bot"));
+        }
+        return botPlatformAvailable ? Boolean.FALSE : null;
+    }
+
     private void receive(JSONObject packet) throws JSONException, IOException {
         switch (packet.getString("type")) {
             case "dm_contacts" -> {
@@ -922,8 +933,7 @@ public final class MainActivity extends Activity {
                     for (int i = 0; i < users.length(); i++) {
                         JSONObject user = users.getJSONObject(i);
                         String code = user.getString("user_code");
-                        Boolean formalBot = user.has("is_bot") ? user.optBoolean("is_bot")
-                                : (botPlatformAvailable ? Boolean.FALSE : null);
+                        Boolean formalBot = parseFormalBot(user, botPlatformAvailable);
                         Contact contact = new Contact(code, user.getString("username"), false, formalBot);
                         Contact prior = contacts.put(key(code), contact);
                         changed |= !contact.equals(prior);
@@ -934,8 +944,7 @@ public final class MainActivity extends Activity {
             }
             case "dm_lookup" -> {
                 String code = packet.getString("user_code");
-                Boolean formalBot = packet.has("is_bot") ? packet.optBoolean("is_bot")
-                        : (botPlatformAvailable ? Boolean.FALSE : null);
+                Boolean formalBot = parseFormalBot(packet, botPlatformAvailable);
                 Contact contact = new Contact(code, packet.getString("username"), false, formalBot);
                 contacts.put(key(code), contact);
                 openChat(contact);
@@ -946,8 +955,15 @@ public final class MainActivity extends Activity {
                 String peer = self ? packet.getString("target_user_code") : author;
                 ChatMessage row = message(packet);
                 if (self) confirmText(row.id());
-                Boolean formalBot = !self && packet.has("is_bot") ? packet.optBoolean("is_bot") : null;
-                contacts.putIfAbsent(key(peer), new Contact(peer, self ? peer : packet.getString("username"), false, formalBot));
+                Boolean formalBot = (!self && packet.has("is_bot") && !packet.isNull("is_bot"))
+                        ? Boolean.valueOf(packet.optBoolean("is_bot"))
+                        : null;
+                Contact existing = contacts.get(key(peer));
+                if (existing == null) {
+                    contacts.put(key(peer), new Contact(peer, self ? peer : packet.getString("username"), false, formalBot));
+                } else if (existing.formalBot() == null && formalBot != null) {
+                    contacts.put(key(peer), new Contact(existing.code(), existing.name(), existing.group(), formalBot));
+                }
                 rememberPeerNames();
                 boolean live = packet.getString("type").equals("private_chat");
                 boolean fresh = addMessage(peer, row, live);
