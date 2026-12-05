@@ -28,7 +28,7 @@ use ring::{
     aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey},
     rand::{SecureRandom, SystemRandom},
 };
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use tokio::sync::mpsc::Sender;
 use uuid::Uuid;
 
@@ -105,6 +105,7 @@ pub struct Online {
     bot_key: Option<BotKey>,
     bot_user_code: Option<String>,
     peers: HashMap<Uuid, Peer>,
+    accounts: HashMap<String, Vec<Uuid>>,
     limits: OnlineLimits,
     pub(crate) io: FileIoService,
 }
@@ -145,6 +146,7 @@ impl Online {
             bot_key,
             bot_user_code: None,
             peers: HashMap::new(),
+            accounts: HashMap::new(),
             limits,
             io,
         }
@@ -165,6 +167,11 @@ impl Online {
             .collect()
     }
 
+    #[cfg(test)]
+    fn account_sessions(&self, code: &str) -> &[Uuid] {
+        self.accounts.get(code).map_or(&[], Vec::as_slice)
+    }
+
     pub fn register(
         &mut self,
         id: Uuid,
@@ -173,15 +180,12 @@ impl Online {
         group_management: bool,
         group_attachments: bool,
     ) -> Result<()> {
-        let active_sessions = self
-            .peers
-            .values()
-            .filter(|peer| peer.identity.code == identity.code)
-            .count();
+        let active_sessions = self.accounts.get(&identity.code).map_or(0, Vec::len);
         ensure!(
             active_sessions < self.limits.max_sessions_per_account,
             Rejected("该账号同时在线设备数已达上限")
         );
+        let code = identity.code.clone();
         self.peers.insert(
             id,
             Peer {
@@ -193,20 +197,33 @@ impl Online {
                 group_attachments,
             },
         );
+        self.accounts.entry(code).or_default().push(id);
         if let Err(error) = self.send_backlog(id) {
-            self.peers.remove(&id);
+            self.remove(id);
             return Err(error);
         }
         Ok(())
     }
 
-    pub fn remove(&mut self, id: Uuid) {
-        if let Some(mut peer) = self.peers.remove(&id)
-            && let Some(upload) = peer.image.take()
-            && let Ok(root) = files::root(&self.store.0)
+    fn remove_image_partial(&self, upload: &transfer::ImageUpload) {
+        if let Ok(root) = files::root(&self.store.0)
             && let Ok(path) = files::image_path(&root, &upload.reference)
         {
             let _ = std::fs::remove_file(path.with_extension("partial"));
+        }
+    }
+
+    pub fn remove(&mut self, id: Uuid) {
+        if let Some(mut peer) = self.peers.remove(&id) {
+            if let Some(sessions) = self.accounts.get_mut(&peer.identity.code) {
+                sessions.retain(|session| *session != id);
+                if sessions.is_empty() {
+                    self.accounts.remove(&peer.identity.code);
+                }
+            }
+            if let Some(upload) = peer.image.take() {
+                self.remove_image_partial(&upload);
+            }
         }
     }
 
@@ -220,34 +237,36 @@ impl Online {
     }
 
     fn deliver_account(&mut self, code: &str, message: &Message) {
-        self.peers.retain(|id, peer| {
-            if peer.identity.code != code {
-                return true;
+        let Some(sessions) = self.accounts.get(code).cloned() else {
+            return;
+        };
+        let mut failed = Vec::new();
+        for id in sessions {
+            if let Some(peer) = self.peers.get(&id)
+                && let Err(error) = peer.sender.try_send(message.clone())
+            {
+                eprintln!("client {id}: {error}");
+                failed.push(id);
             }
-            match peer.sender.try_send(message.clone()) {
-                Ok(()) => true,
-                Err(error) => {
-                    eprintln!("client {id}: {error}");
-                    false
-                }
-            }
-        });
+        }
+        for id in failed {
+            self.remove(id);
+        }
     }
 
     /// Clears a connection's in-progress image upload after any failed write phase.
     ///
     /// `peer.image` is connection state, so a failure that leaves it set wedges the client:
     /// index zero is refused ("已有进行中的图片上传") and every later index fails the offset
-    /// check, with no way back short of reconnecting. Dropping the reservation lets the
-    /// client restart the same message from index zero. Disk leftovers are the upload's
-    /// staging/final file; they are unreferenced once the reservation is gone and are
-    /// reclaimed by `files::cleanup_orphans`.
+    /// check, with no way back short of reconnecting. Dropping the reservation and removing
+    /// its `.partial` staging file immediately lets the client restart from index zero without
+    /// waiting for the periodic orphan sweep.
     pub(super) fn fail_file_put(&mut self, id: Uuid, request: &Message) {
         if request.kind != "dm_image_chunk" {
             return;
         }
-        if let Some(peer) = self.peers.get_mut(&id) {
-            peer.image = None;
+        if let Some(upload) = self.peers.get_mut(&id).and_then(|peer| peer.image.take()) {
+            self.remove_image_partial(&upload);
         }
     }
 
@@ -585,9 +604,11 @@ impl Online {
             Rejected("撤回请求缺少消息编号")
         );
         let rejected = || Rejected("只能撤回自己发送且尚未撤回的消息");
-        let (kind, key, target) = self
+        let tx = self
             .store
             .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (kind, key, target) = tx
             .query_row(
                 "SELECT kind,conversation_key,COALESCE(target_code,'') FROM chat_messages
                  WHERE message_id=? AND sender_code=? AND recalled=0
@@ -603,12 +624,13 @@ impl Online {
             )
             .optional()?
             .ok_or_else(rejected)?;
-        let changed = self.store.0.execute(
+        let changed = tx.execute(
             "UPDATE chat_messages SET recalled=1
              WHERE kind=? AND conversation_key=? AND message_id=? AND sender_code=? AND recalled=0",
             params![kind, key, request.message_id, identity.code],
         )?;
         ensure!(changed != 0, rejected());
+        tx.commit()?;
         let audience = if kind == "online_group" {
             self.store.group_codes(&key)?
         } else {
@@ -1763,6 +1785,194 @@ mod tests {
         assert_eq!(counts, (0, 0, 0));
         drop(online);
         fs::remove_file(database)?;
+        Ok(())
+    }
+
+    #[test]
+    fn account_index_tracks_sessions_and_eviction_cleans_partial_files() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("lan-chat-online-index-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir)?;
+        let database = dir.join("online.db");
+        let store = Store::open(&database)?;
+        for (name, code) in [("Alice", "ALICE1"), ("Bobby", "BOBBY1")] {
+            Store::authenticate(
+                &database,
+                Message {
+                    kind: "account_register".into(),
+                    username: name.into(),
+                    user_code: code.into(),
+                    account_password: "password123".into(),
+                    ..Message::default()
+                },
+            )?;
+        }
+        store.0.execute(
+            "INSERT INTO online_friendships(first_code,second_code,requested_by,accepted) VALUES ('alice1','bobby1','alice1',1)",
+            [],
+        )?;
+        let mut online = Online::new(store, None, None);
+        let connect = |online: &mut Online, code: &str, name: &str| -> Result<(Uuid, tokio::sync::mpsc::Receiver<Message>)> {
+            let id = Uuid::new_v4();
+            let (sender, receiver) = tokio::sync::mpsc::channel(4);
+            online.register(
+                id,
+                Identity {
+                    code: code.into(),
+                    username: name.into(),
+                    display_code: code.to_ascii_uppercase(),
+                },
+                sender,
+                true,
+                true,
+            )?;
+            Ok((id, receiver))
+        };
+        let (alice1, rx1) = connect(&mut online, "alice1", "Alice")?;
+        let (alice2, mut rx2) = connect(&mut online, "alice1", "Alice")?;
+        let (bobby1, mut rx_bob) = connect(&mut online, "bobby1", "Bobby")?;
+        assert_eq!(online.account_sessions("alice1").len(), 2);
+        assert_eq!(online.account_sessions("bobby1").len(), 1);
+
+        let chunk = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            vec![0xAB; lan_chat_protocol::ONLINE_CHUNK_BYTES as usize],
+        );
+        let total = lan_chat_protocol::ONLINE_CHUNK_BYTES + 16;
+
+        // 1. Evicting a dead session during deliver_account removes its in-flight .partial file.
+        online.command(
+            alice1,
+            Message {
+                kind: "dm_image_chunk".into(),
+                message_id: Uuid::new_v4().to_string(),
+                target_user_code: "BOBBY1".into(),
+                image_size: total,
+                chunk_index: Some(0),
+                image_data: chunk.clone(),
+                ..Message::default()
+            },
+        );
+        let ref1 = online.peers[&alice1]
+            .image
+            .as_ref()
+            .expect("alice1 in-flight image")
+            .reference
+            .clone();
+        let partial1 = files::image_path(&files::root(&online.store.0)?, &ref1)?
+            .with_extension("partial");
+        assert!(partial1.exists(), "partial staging file must exist before eviction");
+        drop(rx1);
+        online.deliver_account(
+            "alice1",
+            &Message {
+                kind: "friends_changed".into(),
+                ..Message::default()
+            },
+        );
+        assert!(
+            !partial1.exists(),
+            "evicted session's .partial image file must be cleaned up immediately"
+        );
+        assert_eq!(online.account_sessions("alice1"), &[alice2]);
+        assert!(rx2.try_recv().is_ok());
+
+        // 2. A failed image write on alice2 cleans up its in-flight .partial file too.
+        let bad_msg = Uuid::new_v4().to_string();
+        online.command(
+            alice2,
+            Message {
+                kind: "dm_image_chunk".into(),
+                message_id: bad_msg.clone(),
+                target_user_code: "BOBBY1".into(),
+                image_size: total,
+                chunk_index: Some(0),
+                image_data: chunk.clone(),
+                ..Message::default()
+            },
+        );
+        let ref2 = online.peers[&alice2]
+            .image
+            .as_ref()
+            .expect("alice2 in-flight image")
+            .reference
+            .clone();
+        let partial2 = files::image_path(&files::root(&online.store.0)?, &ref2)?
+            .with_extension("partial");
+        assert!(partial2.exists());
+        online.command(
+            alice2,
+            Message {
+                kind: "dm_image_chunk".into(),
+                message_id: bad_msg,
+                target_user_code: "BOBBY1".into(),
+                image_size: total,
+                chunk_index: Some(1),
+                image_data: "not-valid-base64!!!".into(),
+                ..Message::default()
+            },
+        );
+        assert!(
+            !partial2.exists(),
+            "failed image upload must immediately remove its .partial staging file"
+        );
+        assert!(online.peers[&alice2].image.is_none());
+
+        // 3. Leaving a group cleans up any in-flight group image .partial file.
+        online.command(
+            alice2,
+            Message {
+                kind: "group_create".into(),
+                room: "清理群".into(),
+                users: vec!["BOBBY1".into()],
+                command_id: "gcreate".into(),
+                ..Message::default()
+            },
+        );
+        let group_id = loop {
+            let mut reply = rx2.try_recv()?;
+            if reply.kind == "group_create" {
+                break reply.groups.remove(0).id;
+            }
+        };
+        while rx_bob.try_recv().is_ok() {}
+        online.command(
+            bobby1,
+            Message {
+                kind: "dm_image_chunk".into(),
+                message_id: Uuid::new_v4().to_string(),
+                group_id: group_id.clone(),
+                image_size: total,
+                chunk_index: Some(0),
+                image_data: chunk,
+                ..Message::default()
+            },
+        );
+        let ref3 = online.peers[&bobby1]
+            .image
+            .as_ref()
+            .expect("bobby1 in-flight group image")
+            .reference
+            .clone();
+        let partial3 = files::image_path(&files::root(&online.store.0)?, &ref3)?
+            .with_extension("partial");
+        assert!(partial3.exists());
+        online.command(
+            bobby1,
+            Message {
+                kind: "group_leave".into(),
+                group_id,
+                command_id: "gleave".into(),
+                ..Message::default()
+            },
+        );
+        assert!(
+            !partial3.exists(),
+            "leaving a group must immediately remove its in-flight .partial image file"
+        );
+        assert!(online.peers[&bobby1].image.is_none());
+
+        drop(online);
+        fs::remove_dir_all(dir)?;
         Ok(())
     }
 }

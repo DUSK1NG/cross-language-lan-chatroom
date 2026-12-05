@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use lan_chat_protocol::ONLINE_CHUNK_BYTES;
 use ring::digest::{Context as Digest, SHA256};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
@@ -102,18 +102,16 @@ pub(crate) fn image_path(root: &Path, reference: &str) -> Result<PathBuf> {
 }
 
 pub(super) fn append(path: &Path, received: i64, bytes: &[u8]) -> Result<()> {
+    let offset = u64::try_from(received).context("暂存文件偏移量不能为负数")?;
     let mut output = OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
         .truncate(false)
         .open(path)?;
-    ensure!(
-        output.metadata()?.len() >= received as u64,
-        "暂存文件短于已确认大小"
-    );
-    output.set_len(received as u64)?;
-    output.seek(SeekFrom::Start(received as u64))?;
+    ensure!(output.metadata()?.len() >= offset, "暂存文件短于已确认大小");
+    output.set_len(offset)?;
+    output.seek(SeekFrom::Start(offset))?;
     output.write_all(bytes)?;
     output.sync_all()?;
     Ok(())
@@ -133,9 +131,11 @@ pub(super) fn finalize(path: &Path, size: i64) -> Result<String> {
 }
 
 pub(super) fn checksum(path: &Path, size: i64) -> Result<String> {
+    let expected =
+        u64::try_from(size).map_err(|_| anyhow!("在线附件大小与数据库记录不一致"))?;
     let mut file = File::open(path).with_context(|| format!("读取在线附件 {}", path.display()))?;
     ensure!(
-        size >= 0 && file.metadata()?.len() == size as u64,
+        file.metadata()?.len() == expected,
         "在线附件大小与数据库记录不一致"
     );
     let mut hash = Digest::new(&SHA256);
@@ -222,12 +222,15 @@ pub(crate) fn migrate_storage(database: &Path, dry_run: bool, prune: bool) -> Re
             while let Some(row) = rows.next()? {
                 let index: i64 = row.get(0)?;
                 let bytes: Vec<u8> = row.get(1)?;
+                let len = i64::try_from(bytes.len()).context("旧附件分块长度超出范围")?;
+                let expected_offset = index
+                    .checked_mul(ONLINE_CHUNK_BYTES)
+                    .context("旧附件分块偏移超出范围")?;
                 ensure!(
-                    index * ONLINE_CHUNK_BYTES == offset
-                        && bytes.len() as i64 == (size - offset).min(ONLINE_CHUNK_BYTES),
+                    expected_offset == offset && len == (size - offset).min(ONLINE_CHUNK_BYTES),
                     "旧附件 {id} 分块不连续"
                 );
-                offset += bytes.len() as i64;
+                offset = offset.checked_add(len).context("旧附件长度超出范围")?;
                 source.update(&bytes);
                 if let Some(output) = &mut output {
                     output.write_all(&bytes)?;
@@ -275,7 +278,8 @@ pub(crate) fn migrate_storage(database: &Path, dry_run: bool, prune: bool) -> Re
         if !path.try_exists()? {
             append(&path.with_extension("partial"), 0, &bytes)?;
         }
-        let hash = finalize(&path, bytes.len() as i64)?;
+        let len = i64::try_from(bytes.len()).context("旧图片大小超出范围")?;
+        let hash = finalize(&path, len)?;
         let expected: String = ring::digest::digest(&SHA256, &bytes)
             .as_ref()
             .iter()
@@ -285,7 +289,7 @@ pub(crate) fn migrate_storage(database: &Path, dry_run: bool, prune: bool) -> Re
             hash == expected && stored.as_ref().is_none_or(|stored| stored == &hash),
             "旧图片 {id} 文件校验失败"
         );
-        tx.execute("UPDATE chat_messages SET online_image_ref=?,online_image_size=?,online_image_sha256=? WHERE id=?", params![reference, bytes.len() as i64, hash, id])?;
+        tx.execute("UPDATE chat_messages SET online_image_ref=?,online_image_size=?,online_image_sha256=? WHERE id=?", params![reference, len, hash, id])?;
         if prune {
             tx.execute(
                 "UPDATE chat_messages SET online_image=NULL WHERE id=?",
@@ -355,4 +359,36 @@ pub(super) fn cleanup_orphans(
         }
     }
     Ok(removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn append_and_checksum_reject_negative_offsets_and_sizes() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("lan-chat-files-cast-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir)?;
+        let final_path = dir.join("file-test");
+        let staging = final_path.with_extension("partial");
+
+        let err = append(&staging, -1, b"abc").expect_err("negative received offset must fail");
+        assert!(
+            format!("{err:#}").contains("负数"),
+            "unexpected negative-offset error: {err:#}"
+        );
+
+        append(&staging, 0, b"hello")?;
+        append(&staging, 5, b" world")?;
+        let bad_size = checksum(&staging, -1).expect_err("negative expected size must fail");
+        assert!(format!("{bad_size:#}").contains("不一致"));
+
+        let digest = finalize(&final_path, 11)?;
+        assert_eq!(digest.len(), 64);
+        assert!(!staging.exists());
+        assert_eq!(fs::read(&final_path)?, b"hello world");
+
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 }

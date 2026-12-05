@@ -267,18 +267,23 @@ impl Online {
     }
 
     fn drop_group_image(&mut self, group: &str, user: &str) {
-        for peer in self
-            .peers
-            .values_mut()
-            .filter(|peer| peer.identity.code == user)
-        {
-            if peer
-                .image
-                .as_ref()
-                .is_some_and(|upload| upload.group_id == group)
+        let Some(sessions) = self.accounts.get(user).cloned() else {
+            return;
+        };
+        let mut dropped = Vec::new();
+        for id in sessions {
+            if let Some(peer) = self.peers.get_mut(&id)
+                && peer
+                    .image
+                    .as_ref()
+                    .is_some_and(|upload| upload.group_id == group)
+                && let Some(upload) = peer.image.take()
             {
-                peer.image = None;
+                dropped.push(upload);
             }
+        }
+        for upload in dropped {
+            self.remove_image_partial(&upload);
         }
     }
 
@@ -286,23 +291,29 @@ impl Online {
         let members = self.store.group_codes(&message.group_id)?;
         let mut legacy = message.clone();
         super::hide_group_attachment(&mut legacy);
-        self.peers.retain(|id, peer| {
-            if members.binary_search(&peer.identity.code).is_err() {
-                return true;
-            }
-            let payload = if peer.group_attachments {
-                message
-            } else {
-                &legacy
+        let mut failed = Vec::new();
+        for code in &members {
+            let Some(sessions) = self.accounts.get(code) else {
+                continue;
             };
-            match peer.sender.try_send(payload.clone()) {
-                Ok(()) => true,
-                Err(error) => {
+            for &id in sessions {
+                let Some(peer) = self.peers.get(&id) else {
+                    continue;
+                };
+                let payload = if peer.group_attachments {
+                    message
+                } else {
+                    &legacy
+                };
+                if let Err(error) = peer.sender.try_send(payload.clone()) {
                     eprintln!("client {id}: {error}");
-                    false
+                    failed.push(id);
                 }
             }
-        });
+        }
+        for id in failed {
+            self.remove(id);
+        }
         if let Some(push) = &self.push {
             for code in members.iter().filter(|code| code.as_str() != sender) {
                 push.notify_group(code, sender, &message.message_id, &message.group_id);

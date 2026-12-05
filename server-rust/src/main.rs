@@ -33,7 +33,7 @@ use online::{
     AuthConfig, AuthControl, DEFAULT_FILE_IO_CONCURRENCY, FileIoService, Online, OnlineLimits,
     auth::PreAuthPermit, is_invalid_credentials_error,
 };
-use store::{Rejected, Store};
+use store::{AuthPool, Rejected, Store};
 use tokio::{
     io::AsyncWrite,
     net::{TcpListener, TcpStream},
@@ -416,7 +416,8 @@ async fn main() -> Result<()> {
     );
     online.set_bot_user_code(bot_user_code);
     let online = Arc::new(Mutex::new(online));
-    let database = Arc::new(args.db);
+    let database = Arc::new(args.db.clone());
+    let auth_pool = Arc::new(AuthPool::new(args.db, args.max_auth_concurrency));
     let maintenance = online.clone();
     let maintenance_auth = auth.clone();
     let maintenance_db = database.clone();
@@ -524,10 +525,10 @@ async fn main() -> Result<()> {
         let online = online.clone();
         let auth = auth.clone();
         let slots = slots.clone();
-        let database = database.clone();
+        let auth_pool = auth_pool.clone();
         tokio::spawn(async move {
             if let Err(error) =
-                serve(socket, address, preauth, tls, online, auth, slots, database).await
+                serve(socket, address, preauth, tls, online, auth, slots, auth_pool).await
             {
                 // 客户端自己先断开（关 App、切换网络）不是故障，别刷服务端日志；
                 // 这只影响日志，serve 里已经按预认证失败计数和封禁。
@@ -628,7 +629,7 @@ async fn serve(
     online: Arc<Mutex<Online>>,
     auth: Arc<AuthControl>,
     slots: Arc<Semaphore>,
-    database: Arc<PathBuf>,
+    auth_pool: Arc<AuthPool>,
 ) -> Result<()> {
     let address = _address;
     let preauth = Some(preauth);
@@ -693,11 +694,10 @@ async fn serve(
         }
     };
 
-    let db_path = database.clone();
     let auth_request = request.clone();
     let auth_outcome = spawn_blocking(move || {
         let _permit = bcrypt_permit;
-        Store::authenticate(&db_path, auth_request)
+        auth_pool.authenticate(auth_request)
     })
     .await;
 
