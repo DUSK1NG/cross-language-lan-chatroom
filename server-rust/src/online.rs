@@ -1,7 +1,9 @@
 pub(crate) mod auth;
 pub(crate) mod files;
 mod io;
+mod mls;
 mod personas;
+mod recovery;
 mod social;
 pub(crate) mod storage;
 mod transfer;
@@ -43,6 +45,7 @@ struct Peer {
     sender: Sender<Message>,
     backlog_end: Option<i64>,
     image: Option<transfer::ImageUpload>,
+    recovery_upload: Option<recovery::RecoveryUpload>,
     group_management: bool,
     group_attachments: bool,
 }
@@ -193,6 +196,7 @@ impl Online {
                 sender,
                 backlog_end: None,
                 image: None,
+                recovery_upload: None,
                 group_management,
                 group_attachments,
             },
@@ -360,7 +364,24 @@ impl Online {
         let identity = peer.identity.clone();
         if let Err(error) = self.handle_command(id, &identity, &request) {
             self.fail_file_put(id, &request);
-            self.reply_error(id, &request, reason(&error, "在线命令处理失败"));
+            if let Some(stale) = error.downcast_ref::<crate::mls_store::StaleEpoch>() {
+                self.deliver(
+                    id,
+                    Message {
+                        kind: "error".into(),
+                        message_id: request.message_id.clone(),
+                        command_id: request.command_id.clone(),
+                        error_code: lan_chat_protocol::MLS_EPOCH_STALE.into(),
+                        group_id: request.group_id.clone(),
+                        room: request.room.clone(),
+                        epoch: stale.current,
+                        content: "MLS group epoch is stale; sync required".into(),
+                        ..Message::default()
+                    },
+                );
+            } else {
+                self.reply_error(id, &request, reason(&error, "在线命令处理失败"));
+            }
         }
     }
 
@@ -450,6 +471,20 @@ impl Online {
             | "group_leave" | "group_invite" | "group_kick" | "group_role" | "group_transfer"
             | "group_update" | "group_announce" | "group_dissolve" => {
                 self.group(id, identity, request)?;
+            }
+            "mls.key_package.publish"
+            | "mls.key_package.fetch"
+            | "mls.group.create"
+            | "mls.group.proposal"
+            | "mls.group.commit"
+            | "mls.group.welcome"
+            | "mls.group.welcome.accept"
+            | "mls.group.sync"
+            | "mls.group.rejoin_request" => {
+                self.mls(id, identity, request)?;
+            }
+            "recovery_backup_put" | "recovery_backup_get" | "recovery_backup_delete" => {
+                self.recovery_backup(id, identity, request)?;
             }
             "history_request" if request.private => {
                 let target = private_target(identity, request)?;
@@ -682,8 +717,9 @@ impl Online {
         let Some(peer) = self.peers.get(&id) else {
             return Ok(());
         };
-        let messages = self.store.backlog(&peer.identity.code)?;
-        let for_bot = self.bot_user_code.as_deref() == Some(peer.identity.code.as_str());
+        let code = peer.identity.code.clone();
+        let messages = self.store.backlog(&code)?;
+        let for_bot = self.bot_user_code.as_deref() == Some(code.as_str());
         let end = messages.last().map(|(end, _)| *end);
         self.peers
             .get_mut(&id)
@@ -706,6 +742,9 @@ impl Online {
                     ..Message::default()
                 },
             );
+        }
+        for welcome in crate::mls_store::pending_welcomes(&self.store, &code)? {
+            self.deliver(id, welcome);
         }
         Ok(())
     }

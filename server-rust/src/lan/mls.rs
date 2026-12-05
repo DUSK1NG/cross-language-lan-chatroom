@@ -1,53 +1,26 @@
 use anyhow::{Result, ensure};
-use base64::{Engine, engine::general_purpose::STANDARD};
-use lan_chat_protocol::{MAX_FRAME_BYTES, Message};
-use ring::digest::{SHA256, digest};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use lan_chat_protocol::Message;
 use uuid::Uuid;
 
-use super::{Hub, Peer, attachments::hex, validate_room_name};
-use crate::store::{Rejected, Store, now, user_code};
+use super::{Hub, Peer, validate_room_name};
+use crate::{
+    mls_store::{
+        Control, CreateOutcome, MAX_ID_BYTES, PROPOSAL_ACTION_MISSING, RejoinOutcome,
+        WELCOME_GROUP_MISSING, create_group, fetch_key_package, group, hash, publish_key_package,
+        rejoin_or_reset, sync_group,
+    },
+    store::{Rejected, Store, user_code},
+};
 
-const MEMBER_REQUIRED: Rejected = Rejected("MLS group member authorization required");
-const PENDING: Rejected = Rejected("MLS group has pending welcome");
-const EPOCH_ROLLBACK: Rejected = Rejected("MLS group epoch rollback");
-const PROPOSAL_MISSING: Rejected = Rejected("MLS group commit requires an accepted proposal");
-const PROPOSAL_CONFLICT: Rejected = Rejected("MLS group proposal conflict");
-const COMMIT_CONFLICT: Rejected = Rejected("MLS group commit conflict");
-const WELCOME_CONFLICT: Rejected = Rejected("MLS group welcome conflict");
+#[cfg(test)]
+use base64::{Engine, engine::general_purpose::STANDARD};
+#[cfg(test)]
+use crate::mls_store::{
+    GROUP_LIMIT, MAX_BYTES_PER_ROOM, MAX_GROUPS_PER_CREATOR, MEMBER_REQUIRED, STORAGE_FULL,
+    members, validate_package_identity,
+};
+
 const ROOM_DENIED: Rejected = Rejected("MLS control frame must be sent from its own room");
-const STORAGE_FULL: Rejected = Rejected("MLS control frame storage limit reached");
-const GROUP_LIMIT: Rejected = Rejected("MLS group limit reached");
-const PROPOSAL_ACTION_MISSING: Rejected = Rejected("MLS group proposal requires an action");
-const WELCOME_GROUP_MISSING: Rejected = Rejected("MLS group welcome requires an existing group");
-
-// The client opens one MLS group per attachment upload ("lan-chat-attachment/" + 64 hex
-// characters, proposal ids "<uuid>-m<n>"), so these ids stay under 100 bytes.
-const MAX_ID_BYTES: usize = 128;
-// A group is dropped 24 hours after its last frame once no welcome is waiting to be accepted.
-const RETENTION_HOURS: i64 = 24;
-// Payload bytes. An upload for 5 recipients stores about 40 KiB (estimated, not measured), so
-// 4 MiB per group creator covers roughly 100 such uploads per day, and 16 MiB per room takes at
-// least four users to fill. Without a cap, 64 KiB frames at the rate limit write about 0.5 MB/s.
-// The group count bounds the per-group id overhead that the byte count does not include.
-// shortcut: fixed constants, not CLI flags; add flags when a deployment needs other values.
-const MAX_BYTES_PER_CREATOR: i64 = 4 * 1024 * 1024;
-const MAX_BYTES_PER_ROOM: i64 = 16 * 1024 * 1024;
-const MAX_GROUPS_PER_CREATOR: i64 = 512;
-
-fn validate_package_identity(encoded: &str, author: &str) -> Result<()> {
-    let bytes = STANDARD.decode(encoded)?;
-    let message = mls_rs::MlsMessage::from_bytes(&[&[0, 1, 0, 5], bytes.as_slice()].concat())?;
-    let verifier = mls_rs::external_client::ExternalClient::builder()
-        .crypto_provider(mls_rs_crypto_rustcrypto::RustCryptoProvider::default())
-        .identity_provider(mls_rs::identity::basic::BasicIdentityProvider)
-        .build();
-    let package = verifier.validate_key_package(message, None)?;
-    ensure!(package.signing_identity().credential.as_basic().is_some_and(|credential|
-        credential.identifier().eq_ignore_ascii_case(author.as_bytes())),
-        Rejected("MLS key package identity mismatch"));
-    Ok(())
-}
 
 impl Hub {
     pub(super) fn mls(&mut self, id: Uuid, command: &Message) -> Result<()> {
@@ -60,13 +33,7 @@ impl Hub {
         };
         match command.kind.as_str() {
             "mls.key_package.publish" => {
-                opaque(&command.key_package, "Invalid MLS key package")?;
-                validate_package_identity(&command.key_package, &author)?;
-                self.store.0.execute(
-                    "INSERT INTO mls_key_packages (user_code,key_package,updated_at) VALUES (?,?,?)
-                     ON CONFLICT(user_code) DO UPDATE SET key_package=excluded.key_package,updated_at=excluded.updated_at",
-                    params![author, command.key_package, now()],
-                )?;
+                publish_key_package(&self.store, &author, &command.key_package)?;
                 response.user_code = peer.identity.display_code.clone();
                 response.content = "stored".into();
                 self.deliver(id, response);
@@ -83,16 +50,7 @@ impl Hub {
                     self.mls_access(peer, &target, room)?,
                     Rejected("MLS key package access denied")
                 );
-                response.key_package = self
-                    .store
-                    .0
-                    .query_row(
-                        "SELECT key_package FROM mls_key_packages WHERE user_code=?",
-                        [&target],
-                        |row| row.get(0),
-                    )
-                    .optional()?
-                    .ok_or(Rejected("MLS key package not found"))?;
+                response.key_package = fetch_key_package(&self.store, &target)?;
                 response.room = room.clone();
                 response.target_user_code = target;
                 self.deliver(id, response);
@@ -122,33 +80,118 @@ impl Hub {
             command.proposal_id.len() <= MAX_ID_BYTES,
             Rejected("Invalid MLS proposal ID")
         );
-        let epoch = i64::try_from(command.epoch).map_err(|_| Rejected("MLS epoch is too large"))?;
-        let control = Control {
-            command,
-            room: &room,
-            epoch,
-        };
+        let is_owner = peer.admin
+            || self
+                .rooms
+                .get(&room)
+                .is_some_and(|def| def.owner == author);
         response.room = room.clone();
         response.group_id = command.group_id.clone();
         response.epoch = command.epoch;
         response.proposal_id = command.proposal_id.clone();
 
         match command.kind.as_str() {
+            "mls.group.create" => match create_group(&mut self.store, &command.group_id, &room, &author)? {
+                CreateOutcome::Created { epoch, members } => {
+                    response.epoch = epoch;
+                    response.users = members;
+                    response.content = "created".into();
+                }
+                CreateOutcome::Exists { epoch, members } => {
+                    response.epoch = epoch;
+                    response.users = members;
+                    response.content = "exists".into();
+                }
+            },
+            "mls.group.sync" => {
+                let synced = sync_group(&self.store, &command.group_id, &room, &author, command.epoch)?;
+                if !synced.exists {
+                    response.epoch = 0;
+                    response.content = "not_found".into();
+                } else {
+                    if let Some(welcome) = synced.pending_welcome {
+                        self.deliver(id, welcome);
+                    }
+                    for (proposal_msg, commit_msg) in synced.epochs {
+                        if !proposal_msg.proposal.is_empty() {
+                            self.deliver(id, proposal_msg);
+                        }
+                        self.deliver(id, commit_msg);
+                    }
+                    response.epoch = synced.current_epoch;
+                    response.users = synced.members;
+                    response.content = "synced".into();
+                }
+            }
+            "mls.group.rejoin_request" => {
+                let reset_requested = command.action.eq_ignore_ascii_case("reset");
+                match rejoin_or_reset(
+                    &mut self.store,
+                    &command.group_id,
+                    &room,
+                    &author,
+                    reset_requested,
+                    is_owner,
+                )? {
+                    RejoinOutcome::Reset => {
+                        response.content = "reset".into();
+                        self.mls_broadcast(
+                            id,
+                            &room,
+                            None,
+                            Message {
+                                kind: "mls.group.rejoin_request".into(),
+                                command_id: String::new(),
+                                group_id: command.group_id.clone(),
+                                room: room.clone(),
+                                action: "reset".into(),
+                                target_user_code: author.clone(),
+                                ..Message::default()
+                            },
+                        );
+                    }
+                    RejoinOutcome::NotifyMembers(active_members) => {
+                        self.mls_broadcast(
+                            id,
+                            &room,
+                            Some(active_members),
+                            Message {
+                                kind: "mls.group.rejoin_request".into(),
+                                command_id: String::new(),
+                                group_id: command.group_id.clone(),
+                                room: room.clone(),
+                                target_user_code: author.clone(),
+                                ..Message::default()
+                            },
+                        );
+                        response.content = "requested".into();
+                    }
+                }
+            }
             "mls.group.proposal" => {
+                let epoch =
+                    i64::try_from(command.epoch).map_err(|_| Rejected("MLS epoch is too large"))?;
+                let control = Control {
+                    command,
+                    scope: &room,
+                    epoch,
+                };
                 let action = command.action.trim().to_ascii_lowercase();
                 ensure!(!action.is_empty(), PROPOSAL_ACTION_MISSING);
                 ensure!(
-                    matches!(action.as_str(), "add" | "remove"),
+                    matches!(action.as_str(), "add" | "remove" | "update"),
                     Rejected("Invalid MLS group proposal")
                 );
-                let target = user_code(&command.target_user_code)?;
+                let target = if action == "update" && command.target_user_code.is_empty() {
+                    author.clone()
+                } else {
+                    user_code(&command.target_user_code)?
+                };
                 ensure!(
                     action != "add" || self.mls_access(peer, &target, &room)?,
                     Rejected("MLS group proposal access denied")
                 );
-                if let Some(members) =
-                    control.propose(&mut self.store, &author, &action, &target)?
-                {
+                if let Some(members) = control.propose(&mut self.store, &author, &action, &target)? {
                     self.mls_broadcast(
                         id,
                         &room,
@@ -167,6 +210,13 @@ impl Hub {
                 }
             }
             "mls.group.commit" => {
+                let epoch =
+                    i64::try_from(command.epoch).map_err(|_| Rejected("MLS epoch is too large"))?;
+                let control = Control {
+                    command,
+                    scope: &room,
+                    epoch,
+                };
                 let strict = !command.proposal_id.is_empty();
                 if let Some(members) = control.commit(&mut self.store, &author)? {
                     self.mls_broadcast(
@@ -185,6 +235,13 @@ impl Hub {
                 }
             }
             "mls.group.welcome" => {
+                let epoch =
+                    i64::try_from(command.epoch).map_err(|_| Rejected("MLS epoch is too large"))?;
+                let control = Control {
+                    command,
+                    scope: &room,
+                    epoch,
+                };
                 let target = user_code(&command.target_user_code)?;
                 ensure!(
                     group(&self.store.0, &command.group_id)?.is_some(),
@@ -217,6 +274,13 @@ impl Hub {
                 response.content = if inserted { "stored" } else { "duplicate" }.into();
             }
             "mls.group.welcome.accept" => {
+                let epoch =
+                    i64::try_from(command.epoch).map_err(|_| Rejected("MLS epoch is too large"))?;
+                let control = Control {
+                    command,
+                    scope: &room,
+                    epoch,
+                };
                 ensure!(
                     user_code(&command.target_user_code)? == author,
                     Rejected("MLS welcome accept identity denied")
@@ -282,406 +346,10 @@ impl Hub {
     }
 }
 
-struct Control<'a> {
-    command: &'a Message,
-    room: &'a str,
-    epoch: i64,
-}
-
-impl Control<'_> {
-    fn propose(
-        &self,
-        store: &mut Store,
-        author: &str,
-        action: &str,
-        target: &str,
-    ) -> Result<Option<Vec<String>>> {
-        let cmd = self.command;
-        ensure!(
-            !cmd.proposal_id.is_empty(),
-            Rejected("Invalid MLS proposal ID")
-        );
-        opaque(&cmd.proposal, "Invalid MLS group proposal")?;
-        let digest = hash(&cmd.proposal);
-        let tx = store
-            .0
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current = open_group(&tx, &cmd.group_id, self.room, PROPOSAL_CONFLICT)?;
-        let mut members = members(&tx, &cmd.group_id)?;
-        if action == "add" && members.is_empty() && current < 0 {
-            purge_expired(&tx, &cmd.group_id)?;
-            let groups: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM mls_group_members WHERE user_code=? AND joined_epoch=0",
-                [author],
-                |row| row.get(0),
-            )?;
-            ensure!(groups < MAX_GROUPS_PER_CREATOR, GROUP_LIMIT);
-            tx.execute(
-                "INSERT INTO mls_group_members (group_id,user_code,active,joined_epoch) VALUES (?,?,1,0)
-                 ON CONFLICT(group_id,user_code) DO UPDATE SET active=1,removed_epoch=NULL",
-                params![cmd.group_id, author],
-            )?;
-            members.push(author.into());
-        }
-        ensure!(
-            members.iter().any(|member| member == author),
-            MEMBER_REQUIRED
-        );
-        let existing: Option<(String, String, String)> = tx.query_row(
-            "SELECT proposal_data,action,target_code FROM mls_group_proposals WHERE group_id=? AND epoch=? AND proposal_id=?",
-            params![cmd.group_id, self.epoch, cmd.proposal_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        ).optional()?;
-        if let Some((data, old_action, old_target)) = existing {
-            ensure!(
-                data == cmd.proposal && old_action == action && old_target == target,
-                PROPOSAL_CONFLICT
-            );
-            return Ok(None);
-        }
-        let same_payload: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM mls_group_proposals WHERE group_id=? AND epoch=? AND proposal_digest=?)",
-            params![cmd.group_id, self.epoch, digest], |row| row.get(0),
-        )?;
-        if same_payload {
-            return Ok(None);
-        }
-        ensure!(self.epoch >= current, EPOCH_ROLLBACK);
-        ensure!(!pending(&tx, &cmd.group_id)?, PENDING);
-        let target_active = members.iter().any(|member| member == target);
-        ensure!(action != "add" || !target_active, PROPOSAL_CONFLICT);
-        ensure!(action != "remove" || target_active, MEMBER_REQUIRED);
-        reserve(&tx, &cmd.group_id, self.room, cmd.proposal.len())?;
-        tx.execute(
-            "INSERT INTO mls_group_proposals
-             (group_id,epoch,proposal_id,proposal_data,proposal_digest,action,target_code,member_snapshot,created_at)
-             VALUES (?,?,?,?,?,?,?,?,?)",
-            params![cmd.group_id, self.epoch, cmd.proposal_id, cmd.proposal, digest,
-                action, target, serde_json::to_string(&members)?, now()],
-        )?;
-        tx.commit()?;
-        Ok(Some(members))
-    }
-
-    fn commit(&self, store: &mut Store, author: &str) -> Result<Option<Vec<String>>> {
-        let cmd = self.command;
-        opaque(&cmd.commit, "Invalid MLS group commit")?;
-        let strict = !cmd.proposal_id.is_empty();
-        let tx = store
-            .0
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (room, current) = group(&tx, &cmd.group_id)?.ok_or(PROPOSAL_MISSING)?;
-        ensure!(
-            room == self.room || (!strict && room.is_empty()),
-            COMMIT_CONFLICT
-        );
-
-        let active = members(&tx, &cmd.group_id)?;
-        ensure!(
-            if strict {
-                active.iter().any(|member| member == author)
-            } else {
-                active.is_empty()
-            },
-            MEMBER_REQUIRED
-        );
-        let existing: Option<(String, String)> = tx
-            .query_row(
-                "SELECT commit_data,proposal_id FROM mls_group_epochs WHERE group_id=? AND epoch=?",
-                params![cmd.group_id, self.epoch],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        if let Some((data, proposal_id)) = existing {
-            ensure!(
-                data == cmd.commit && proposal_id == cmd.proposal_id,
-                COMMIT_CONFLICT
-            );
-            return Ok(None);
-        }
-        ensure!(!pending(&tx, &cmd.group_id)?, PENDING);
-        ensure!(self.epoch >= current, EPOCH_ROLLBACK);
-        ensure!(
-            !strict || current < 0 || current.checked_add(1) == Some(self.epoch),
-            COMMIT_CONFLICT
-        );
-        let (action, target, snapshot): (String, String, String) = tx.query_row(
-            "SELECT action,target_code,member_snapshot FROM mls_group_proposals
-             WHERE group_id=?1 AND epoch=?2 AND (?3='' OR proposal_id=?3) ORDER BY proposal_id LIMIT 1",
-            params![cmd.group_id, self.epoch, cmd.proposal_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        ).optional()?.ok_or(PROPOSAL_MISSING)?;
-        let members: Vec<String> = serde_json::from_str(&snapshot)?;
-        ensure!(
-            !strict || members.iter().all(|member| user_code(member).is_ok()),
-            PROPOSAL_CONFLICT
-        );
-        reserve(&tx, &cmd.group_id, self.room, cmd.commit.len())?;
-        tx.execute(
-            "INSERT INTO mls_group_epochs (group_id,epoch,proposal_id,commit_data,created_at) VALUES (?,?,?,?,?)",
-            params![cmd.group_id, self.epoch, cmd.proposal_id, cmd.commit, now()],
-        )?;
-        tx.execute(
-            "UPDATE mls_groups SET current_epoch=?,room=? WHERE group_id=?",
-            params![self.epoch, self.room, cmd.group_id],
-        )?;
-        if strict && action == "remove" {
-            tx.execute(
-                "UPDATE mls_group_members SET active=0,removed_epoch=? WHERE group_id=? AND user_code=? AND active=1",
-                params![self.epoch, cmd.group_id, target],
-            )?;
-        }
-        tx.commit()?;
-        Ok(Some(members))
-    }
-
-    fn welcome(&self, store: &mut Store, author: &str, target: &str, digest: &str) -> Result<bool> {
-        let cmd = self.command;
-        opaque(&cmd.welcome, "Invalid MLS group welcome")?;
-        let tx = store
-            .0
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current = open_group(&tx, &cmd.group_id, self.room, WELCOME_CONFLICT)?;
-        ensure!(current == self.epoch, WELCOME_CONFLICT);
-        ensure!(
-            members(&tx, &cmd.group_id)?
-                .iter()
-                .any(|member| member == author),
-            MEMBER_REQUIRED
-        );
-        let committed = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM mls_group_epochs e
-             JOIN mls_group_proposals p ON e.group_id=p.group_id AND e.epoch=p.epoch AND e.proposal_id=p.proposal_id
-             WHERE e.group_id=? AND e.epoch=? AND e.proposal_id=? AND p.action='add' AND p.target_code=?)",
-            params![cmd.group_id, self.epoch, cmd.proposal_id, target],
-            |row| row.get::<_, bool>(0),
-        )?;
-        ensure!(
-            committed,
-            Rejected("MLS group welcome requires a matching add commit")
-        );
-        let proposal = cmd.proposal_id.as_str();
-        let existing: Option<(String, String, String)> = tx.query_row(
-            "SELECT welcome,proposal_id,welcome_digest FROM mls_group_welcomes WHERE group_id=? AND epoch=? AND target_code=?",
-            params![cmd.group_id, self.epoch, target],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        ).optional()?;
-        if let Some((body, id, sha)) = existing {
-            ensure!(
-                body == cmd.welcome && id == proposal && sha == digest,
-                WELCOME_CONFLICT
-            );
-            return Ok(false);
-        }
-        reserve(&tx, &cmd.group_id, self.room, cmd.welcome.len())?;
-        tx.execute(
-            "INSERT INTO mls_group_welcomes (group_id,epoch,target_code,welcome,proposal_id,welcome_digest,accepted,created_at)
-             VALUES (?,?,?,?,?,?,?,?)",
-            params![cmd.group_id, self.epoch, target, cmd.welcome, proposal, digest, false, now()],
-        )?;
-        tx.commit()?;
-        Ok(true)
-    }
-
-    fn accept(&self, store: &mut Store, target: &str) -> Result<bool> {
-        let cmd = self.command;
-        ensure!(
-            !cmd.proposal_id.is_empty() && cmd.welcome_digest.len() == 64,
-            WELCOME_CONFLICT
-        );
-        let tx = store
-            .0
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let welcome = params![
-            cmd.group_id,
-            self.epoch,
-            target,
-            cmd.proposal_id,
-            cmd.welcome_digest
-        ];
-        let accepted: bool = tx.query_row(
-            "SELECT accepted FROM mls_group_welcomes WHERE group_id=? AND epoch=? AND target_code=? AND proposal_id=? AND welcome_digest=?",
-            welcome, |row| row.get(0),
-        ).optional()?.ok_or(WELCOME_CONFLICT)?;
-        if accepted {
-            return Ok(false);
-        }
-        ensure!(
-            group(&tx, &cmd.group_id)? == Some((self.room.into(), self.epoch)),
-            WELCOME_CONFLICT
-        );
-        tx.execute("UPDATE mls_group_welcomes SET accepted=1 WHERE group_id=? AND epoch=? AND target_code=?",
-            params![cmd.group_id, self.epoch, target])?;
-        tx.execute(
-            "INSERT INTO mls_group_members (group_id,user_code,active,joined_epoch,removed_epoch) VALUES (?,?,1,?,NULL)
-             ON CONFLICT(group_id,user_code) DO UPDATE SET active=1,removed_epoch=NULL",
-            params![cmd.group_id, target, self.epoch],
-        )?;
-        tx.commit()?;
-        Ok(true)
-    }
-}
-
 impl Store {
     pub(super) fn pending_lan_welcomes(&self, target: &str) -> Result<Vec<Message>> {
-        let mut statement = self.0.prepare(
-            "SELECT w.group_id,g.room,w.epoch,w.target_code,w.proposal_id,w.welcome,w.welcome_digest,g.current_epoch
-             FROM mls_group_welcomes w LEFT JOIN mls_groups g ON g.group_id=w.group_id
-             WHERE w.target_code=? AND w.accepted=0 ORDER BY w.group_id,w.epoch",
-        )?;
-        let mut rows = statement.query([target])?;
-        let mut messages = Vec::new();
-        while let Some(row) = rows.next()? {
-            let group_id: String = row.get(0)?;
-            let epoch: i64 = row.get(2)?;
-            let current: Option<i64> = row.get(7)?;
-            ensure!(
-                current == Some(epoch),
-                "MLS pending welcome is stale: group={group_id}"
-            );
-            let epoch = epoch as u64;
-            messages.push(Message {
-                kind: "mls.group.welcome".into(),
-                group_id,
-                epoch,
-                room: row.get(1)?,
-                target_user_code: row.get(3)?,
-                proposal_id: row.get(4)?,
-                welcome: row.get(5)?,
-                welcome_digest: row.get(6)?,
-                ..Message::default()
-            });
-        }
-        Ok(messages)
+        crate::mls_store::pending_welcomes(self, target)
     }
-}
-
-fn group(db: &Connection, id: &str) -> Result<Option<(String, i64)>> {
-    Ok(db
-        .query_row(
-            "SELECT room,current_epoch FROM mls_groups WHERE group_id=?",
-            [id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?)
-}
-
-fn open_group(db: &Connection, id: &str, room: &str, conflict: Rejected) -> Result<i64> {
-    if let Some((old_room, current)) = group(db, id)? {
-        ensure!(old_room == room || old_room.is_empty(), conflict);
-        if old_room.is_empty() {
-            db.execute(
-                "UPDATE mls_groups SET room=? WHERE group_id=?",
-                params![room, id],
-            )?;
-        }
-        return Ok(current);
-    }
-    db.execute(
-        "INSERT INTO mls_groups (group_id,room,current_epoch) VALUES (?,?,-1)",
-        params![id, room],
-    )?;
-    Ok(-1)
-}
-
-fn members(db: &Connection, id: &str) -> Result<Vec<String>> {
-    let mut statement = db.prepare(
-        "SELECT user_code FROM mls_group_members WHERE group_id=? AND active=1 ORDER BY user_code",
-    )?;
-    Ok(statement
-        .query_map([id], |row| row.get(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?)
-}
-
-fn pending(db: &Connection, id: &str) -> Result<bool> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM mls_group_welcomes w
-         JOIN mls_group_proposals p ON p.group_id=w.group_id AND p.epoch=w.epoch AND p.proposal_id=w.proposal_id
-         WHERE w.group_id=? AND w.accepted=0 AND p.action='add')",
-        [id], |row| row.get(0),
-    )?)
-}
-
-fn hash(text: &str) -> String {
-    hex(digest(&SHA256, text.as_bytes()).as_ref())
-}
-
-/// Payload bytes of every stored proposal, commit and welcome, for the groups `scope` selects.
-fn stored_bytes(db: &Connection, scope: &str, key: &str) -> Result<i64> {
-    Ok(db.query_row(
-        &format!(
-            "WITH frames(group_id,n) AS (
-                SELECT group_id,length(proposal_data) FROM mls_group_proposals
-                UNION ALL SELECT group_id,length(commit_data) FROM mls_group_epochs
-                UNION ALL SELECT group_id,length(welcome) FROM mls_group_welcomes)
-             SELECT COALESCE(SUM(n),0) FROM frames WHERE group_id IN ({scope})"
-        ),
-        [key],
-        |row| row.get(0),
-    )?)
-}
-
-/// Fails when storing `bytes` more would exceed the room cap or the cap of the group's creator.
-/// The creator is the member that opened the group (joined_epoch 0): frames from other members
-/// count against the creator, so one member cannot use up the room through someone else's group.
-fn reserve(db: &Connection, group_id: &str, room: &str, bytes: usize) -> Result<()> {
-    let bytes = bytes as i64;
-    ensure!(
-        stored_bytes(db, "SELECT group_id FROM mls_groups WHERE room=?", room)? + bytes
-            <= MAX_BYTES_PER_ROOM,
-        STORAGE_FULL
-    );
-    let creator: Option<String> = db
-        .query_row(
-            "SELECT user_code FROM mls_group_members WHERE group_id=? AND joined_epoch=0",
-            [group_id],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if let Some(creator) = creator {
-        ensure!(
-            stored_bytes(
-                db,
-                "SELECT group_id FROM mls_group_members WHERE user_code=? AND joined_epoch=0",
-                &creator
-            )? + bytes
-                <= MAX_BYTES_PER_CREATOR,
-            STORAGE_FULL
-        );
-    }
-    Ok(())
-}
-
-/// Deletes groups whose last frame is older than the retention time and that have no welcome
-/// waiting to be accepted. `keep` is the group being created in the same transaction.
-fn purge_expired(db: &Connection, keep: &str) -> Result<()> {
-    let cutoff = (chrono::Utc::now() - chrono::Duration::hours(RETENTION_HOURS))
-        .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
-    let expired = "SELECT group_id FROM mls_groups g WHERE g.group_id<>?1
-        AND NOT EXISTS (SELECT 1 FROM mls_group_welcomes WHERE group_id=g.group_id AND (accepted=0 OR created_at>?2))
-        AND NOT EXISTS (SELECT 1 FROM mls_group_proposals WHERE group_id=g.group_id AND created_at>?2)
-        AND NOT EXISTS (SELECT 1 FROM mls_group_epochs WHERE group_id=g.group_id AND created_at>?2)";
-    for table in [
-        "mls_group_epochs",
-        "mls_group_proposals",
-        "mls_group_welcomes",
-        "mls_group_members",
-        "mls_groups",
-    ] {
-        db.execute(
-            &format!("DELETE FROM {table} WHERE group_id IN ({expired})"),
-            params![keep, cutoff],
-        )?;
-    }
-    Ok(())
-}
-
-fn opaque(value: &str, reason: &'static str) -> Result<()> {
-    ensure!(
-        !value.is_empty() && value.len() <= MAX_FRAME_BYTES && STANDARD.decode(value).is_ok(),
-        Rejected(reason)
-    );
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1051,6 +719,173 @@ mod scope_tests {
             ..message
         };
         f.hub.mls(f.bob, &message).unwrap();
+    }
+
+    #[test]
+    fn persistent_room_group_survives_purge_linearizes_commits_and_syncs_epochs() {
+        let mut f = fixture();
+        let room_group = "lan-chat-room/alpha-persistent";
+
+        // Alice creates epoch 0; Bob racing to create gets "exists".
+        f.hub
+            .mls(
+                f.alice,
+                &Message {
+                    kind: "mls.group.create".into(),
+                    command_id: "c1".into(),
+                    room: "alpha".into(),
+                    group_id: room_group.into(),
+                    ..Message::default()
+                },
+            )
+            .unwrap();
+        let c1 = f._inbox[0].try_recv().unwrap();
+        assert_eq!(c1.content, "created");
+        assert_eq!(c1.epoch, 0);
+
+        f.hub
+            .mls(
+                f.bob,
+                &Message {
+                    kind: "mls.group.create".into(),
+                    command_id: "c2".into(),
+                    room: "alpha".into(),
+                    group_id: room_group.into(),
+                    ..Message::default()
+                },
+            )
+            .unwrap();
+        let c2 = f._inbox[1].try_recv().unwrap();
+        assert_eq!(c2.content, "exists");
+        assert_eq!(c2.epoch, 0);
+
+        // Add Bob at epoch 1, then Alice updates self at epoch 2.
+        f.hub
+            .mls(f.alice, &add_bob("alpha", room_group, "AAAA"))
+            .unwrap();
+        f.hub
+            .mls(
+                f.alice,
+                &Message {
+                    commit: "BBBB".into(),
+                    ..frame("mls.group.commit", "alpha", room_group)
+                },
+            )
+            .unwrap();
+        let welcome = Message {
+            target_user_code: "bob".into(),
+            welcome: "CCCC".into(),
+            welcome_digest: hash("CCCC"),
+            ..frame("mls.group.welcome", "alpha", room_group)
+        };
+        f.hub.mls(f.alice, &welcome).unwrap();
+        f.hub
+            .mls(
+                f.bob,
+                &Message {
+                    target_user_code: "bob".into(),
+                    welcome_digest: hash("CCCC"),
+                    ..frame("mls.group.welcome.accept", "alpha", room_group)
+                },
+            )
+            .unwrap();
+
+        // Update action at epoch 2.
+        f.hub
+            .mls(
+                f.alice,
+                &Message {
+                    kind: "mls.group.proposal".into(),
+                    room: "alpha".into(),
+                    group_id: room_group.into(),
+                    epoch: 2,
+                    proposal_id: "p2".into(),
+                    action: "update".into(),
+                    target_user_code: "alice".into(),
+                    proposal: "DDDD".into(),
+                    ..Message::default()
+                },
+            )
+            .unwrap();
+        f.hub
+            .mls(
+                f.alice,
+                &Message {
+                    kind: "mls.group.commit".into(),
+                    room: "alpha".into(),
+                    group_id: room_group.into(),
+                    epoch: 2,
+                    proposal_id: "p2".into(),
+                    commit: "EEEE".into(),
+                    ..Message::default()
+                },
+            )
+            .unwrap();
+
+        // Stale commit at epoch 2 is rejected with StaleEpoch(2).
+        let stale_err = f
+            .hub
+            .mls(
+                f.bob,
+                &Message {
+                    kind: "mls.group.commit".into(),
+                    room: "alpha".into(),
+                    group_id: room_group.into(),
+                    epoch: 2,
+                    proposal_id: "p2-stale".into(),
+                    commit: "FFFF".into(),
+                    ..Message::default()
+                },
+            )
+            .expect_err("stale commit must be rejected");
+        let stale = stale_err
+            .downcast_ref::<crate::mls_store::StaleEpoch>()
+            .expect("must downcast to StaleEpoch");
+        assert_eq!(stale.current, 2);
+
+        // Drain inbox before sync.
+        while f._inbox[1].try_recv().is_ok() {}
+        // Bob syncs from epoch 1 -> receives epoch 2 proposal + commit + sync ack.
+        f.hub
+            .mls(
+                f.bob,
+                &Message {
+                    kind: "mls.group.sync".into(),
+                    command_id: "s1".into(),
+                    room: "alpha".into(),
+                    group_id: room_group.into(),
+                    epoch: 1,
+                    ..Message::default()
+                },
+            )
+            .unwrap();
+        let mut received = Vec::new();
+        while let Ok(msg) = f._inbox[1].try_recv() {
+            received.push(msg);
+        }
+        assert!(received.iter().any(|m| m.kind == "mls.group.proposal" && m.epoch == 2));
+        assert!(received.iter().any(|m| m.kind == "mls.group.commit" && m.epoch == 2));
+        assert!(received.iter().any(|m| m.kind == "mls.group.sync" && m.epoch == 2));
+
+        // Age timestamps to year 2000 and trigger purge_expired -> persistent room group MUST survive!
+        for table in [
+            "mls_group_proposals",
+            "mls_group_epochs",
+            "mls_group_welcomes",
+        ] {
+            f.hub
+                .store
+                .0
+                .execute(
+                    &format!("UPDATE {table} SET created_at='2000-01-01T00:00:00Z'"),
+                    [],
+                )
+                .unwrap();
+        }
+        f.hub
+            .mls(f.alice, &add_bob("alpha", "lan-chat-attachment/temp", "AAAA"))
+            .unwrap();
+        assert!(group(&f.hub.store.0, room_group).unwrap().is_some());
     }
 }
 

@@ -2,6 +2,7 @@ mod admission;
 mod archive;
 mod health;
 mod lan;
+mod mls_store;
 mod online;
 mod push;
 mod store;
@@ -26,8 +27,8 @@ use lan_chat_protocol::{
     ONLINE_GROUPS, ONLINE_IMAGES, ONLINE_MESSAGE_EDIT, ONLINE_SOCIAL, read_message, write_message,
 };
 use lan_chat_protocol::{
-    ONLINE_BOT_KEY_SYNC, ONLINE_BOT_PERSONA_SYNC, ONLINE_BOT_SETTINGS, ONLINE_GROUP_ATTACHMENTS,
-    ONLINE_GROUP_MANAGEMENT, ONLINE_HISTORY_PAGES,
+    E2EE_GROUP_TEXT, ONLINE_BOT_KEY_SYNC, ONLINE_BOT_PERSONA_SYNC, ONLINE_BOT_SETTINGS,
+    ONLINE_GROUP_ATTACHMENTS, ONLINE_GROUP_MANAGEMENT, ONLINE_HISTORY_PAGES, RECOVERY_BACKUP,
 };
 use online::{
     AuthConfig, AuthControl, DEFAULT_FILE_IO_CONCURRENCY, FileIoService, Online, OnlineLimits,
@@ -782,6 +783,14 @@ async fn serve(
         .capabilities
         .iter()
         .any(|value| value == ONLINE_BOT_PERSONA_SYNC);
+    let e2ee_group_text = request
+        .capabilities
+        .iter()
+        .any(|value| value == E2EE_GROUP_TEXT);
+    let recovery_backup = request
+        .capabilities
+        .iter()
+        .any(|value| value == RECOVERY_BACKUP);
 
     let id = Uuid::new_v4();
     let (tx, mut outgoing) = mpsc::channel(256);
@@ -862,6 +871,12 @@ async fn serve(
     if bot_persona_sync && bot_sync_supported {
         capabilities.push(ONLINE_BOT_PERSONA_SYNC.into());
     }
+    if e2ee_group_text {
+        capabilities.push(E2EE_GROUP_TEXT.into());
+    }
+    if recovery_backup {
+        capabilities.push(RECOVERY_BACKUP.into());
+    }
 
     let session_result: Result<()> = async {
         send(
@@ -906,8 +921,27 @@ async fn serve(
                     continue;
                 }
                 let allowed = match request.kind.as_str() {
-                    "dm_image_chunk" | "dm_image_get" | "dm_file_chunk" | "dm_file_get" => {
+                    "dm_image_chunk"
+                    | "dm_image_get"
+                    | "dm_file_chunk"
+                    | "dm_file_get"
+                    | "recovery_backup_put"
+                    | "recovery_backup_get" => {
                         let delay = transfers.delay(MAX_FRAME_BYTES as f64);
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        true
+                    }
+                    "mls.key_package.fetch"
+                    | "mls.group.create"
+                    | "mls.group.proposal"
+                    | "mls.group.commit"
+                    | "mls.group.welcome"
+                    | "mls.group.welcome.accept"
+                    | "mls.group.sync"
+                    | "mls.group.rejoin_request" => {
+                        let delay = normal.delay(1.0);
                         if !delay.is_zero() {
                             tokio::time::sleep(delay).await;
                         }

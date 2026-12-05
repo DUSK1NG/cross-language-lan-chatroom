@@ -11,8 +11,9 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use lan_chat_protocol::{
-    HEARTBEAT, LAN_DIRECTORY_PAGE, LAN_HISTORY_PAGES, LAN_JOIN_CODE, LAN_ROOM_ROLES,
-    MAX_COMMAND_ID_BYTES, MAX_FRAME_BYTES, Message, ROOM_PASSWORD, read_lan_command, read_message,
+    E2EE_GROUP_TEXT, HEARTBEAT, LAN_DIRECTORY_PAGE, LAN_HISTORY_PAGES, LAN_JOIN_CODE,
+    LAN_ROOM_ROLES, MAX_COMMAND_ID_BYTES, MAX_FRAME_BYTES, Message, ROOM_PASSWORD,
+    read_lan_command, read_message,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -368,6 +369,7 @@ pub(super) async fn serve(
             LAN_ROOM_ROLES,
             LAN_DIRECTORY_PAGE,
             LAN_JOIN_CODE,
+            E2EE_GROUP_TEXT,
         ]
         .into_iter()
         .filter(|supported| {
@@ -625,10 +627,13 @@ pub(super) async fn serve(
                     | "attachment.resume"
                     | "attachment.commit"
                     | "mls.key_package.fetch"
+                    | "mls.group.create"
                     | "mls.group.proposal"
                     | "mls.group.commit"
                     | "mls.group.welcome"
-                    | "mls.group.welcome.accept",
+                    | "mls.group.welcome.accept"
+                    | "mls.group.sync"
+                    | "mls.group.rejoin_request",
                     _,
                 )
                 | ("chat", true) => {
@@ -651,7 +656,11 @@ pub(super) async fn serve(
                     Err(Rejected("Rate limit exceeded; please slow down").into())
                 };
                 if let Err(error) = result {
-                    hub.error(id, &request, reason(&error, "局域网命令处理失败"));
+                    if let Some(stale) = error.downcast_ref::<crate::mls_store::StaleEpoch>() {
+                        hub.error_stale_epoch(id, &request, stale.current);
+                    } else {
+                        hub.error(id, &request, reason(&error, "局域网命令处理失败"));
+                    }
                 }
             })
             .await?;

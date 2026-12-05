@@ -1018,7 +1018,14 @@ impl Store {
         }
         // The idempotent resend above is answered even when the budget is full; only a new
         // row is charged, using the logical size of everything it will store.
+        let crypto_bytes = spec
+            .message
+            .crypto
+            .as_ref()
+            .and_then(|value| serde_json::to_string(value).ok())
+            .map_or(0, |s| s.len() as i64);
         let incoming = (spec.message.content.len() as i64)
+            .saturating_add(crypto_bytes)
             .saturating_add(spec.image.map_or(0, |image| image.size))
             .saturating_add(spec.file_size);
         if spec.kind == "private" {
