@@ -1,4 +1,12 @@
-use std::{fmt, path::Path, sync::OnceLock, time::Duration};
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+    sync::{
+        Mutex, OnceLock, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use anyhow::{Context, Result, ensure};
 use chrono::{SecondsFormat, Utc};
@@ -264,6 +272,141 @@ pub fn vacuum(path: &Path) -> Result<(i64, i64, i64, i64)> {
 
 pub struct Store(pub Connection);
 
+/// 认证用轻量 SQLite 连接池：查询后立即归还连接再做 bcrypt 计算，避免每次登录重开连接也避免锁住库连接。
+pub struct AuthPool {
+    path: PathBuf,
+    capacity: usize,
+    idle: Mutex<Vec<Connection>>,
+    opened: AtomicUsize,
+}
+
+struct PooledConn<'a> {
+    pool: &'a AuthPool,
+    conn: Option<Connection>,
+}
+
+impl std::ops::Deref for PooledConn<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Self::Target {
+        self.conn.as_ref().expect("pooled connection present")
+    }
+}
+
+impl Drop for PooledConn<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            let mut idle = self.pool.idle.lock().unwrap_or_else(PoisonError::into_inner);
+            if idle.len() < self.pool.capacity {
+                idle.push(conn);
+            }
+        }
+    }
+}
+
+impl AuthPool {
+    pub fn new(path: PathBuf, capacity: usize) -> Self {
+        Self {
+            path,
+            capacity: capacity.max(1),
+            idle: Mutex::new(Vec::new()),
+            opened: AtomicUsize::new(0),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn opened_connections(&self) -> usize {
+        self.opened.load(Ordering::Relaxed)
+    }
+
+    fn checkout(&self) -> Result<PooledConn<'_>> {
+        if let Some(conn) = self
+            .idle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop()
+        {
+            return Ok(PooledConn {
+                pool: self,
+                conn: Some(conn),
+            });
+        }
+        let conn = Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        self.opened.fetch_add(1, Ordering::Relaxed);
+        Ok(PooledConn {
+            pool: self,
+            conn: Some(conn),
+        })
+    }
+
+    pub fn authenticate(&self, request: Message) -> Result<Identity> {
+        let validated = crate::online::validate_credentials(&request)?;
+        if request.kind == "account_register" {
+            let (display_code, code) = validated.user_code.context("缺少用户代码")?;
+            {
+                let db = self.checkout()?;
+                let conflict: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM accounts WHERE normalized_username=?1 OR normalized_code=?2)",
+                    params![validated.normalized_username, code],
+                    |row| row.get(0),
+                )?;
+                ensure!(!conflict, Rejected("用户名或用户代码已被使用"));
+            }
+            let hash = bcrypt::hash_with_result(request.account_password, 10)?
+                .format_for_version(bcrypt::Version::TwoA);
+            let changed = {
+                let db = self.checkout()?;
+                db.execute(
+                    "INSERT INTO accounts (username,normalized_username,user_code,normalized_code,password_hash,created_at)
+                     VALUES (?,?,?,?,?,?) ON CONFLICT DO NOTHING",
+                    params![
+                        validated.username,
+                        validated.normalized_username,
+                        display_code,
+                        code,
+                        hash,
+                        now()
+                    ],
+                )?
+            };
+            ensure!(changed != 0, Rejected("用户名或用户代码已被使用"));
+            return Ok(Identity {
+                username: validated.username,
+                display_code,
+                code,
+            });
+        }
+        let found: Option<(String, String, String)> = {
+            let db = self.checkout()?;
+            db.query_row(
+                "SELECT username,user_code,password_hash FROM accounts WHERE normalized_username=? AND password_hash<>''",
+                [validated.normalized_username],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?
+        };
+        match found {
+            Some((username, display, hash)) => {
+                ensure!(
+                    bcrypt::verify(request.account_password, &hash)?,
+                    Rejected(crate::online::INVALID_CREDENTIALS_MSG)
+                );
+                Ok(Identity {
+                    username,
+                    code: user_code(&display)?,
+                    display_code: display,
+                })
+            }
+            None => {
+                // Equalize verification timing with existing accounts to prevent username enumeration.
+                let _ = bcrypt::verify(request.account_password, dummy_bcrypt_hash()?);
+                Err(Rejected(crate::online::INVALID_CREDENTIALS_MSG).into())
+            }
+        }
+    }
+}
+
 fn dummy_bcrypt_hash() -> Result<&'static str> {
     static HASH: OnceLock<String> = OnceLock::new();
     if let Some(hash) = HASH.get() {
@@ -315,6 +458,7 @@ impl Store {
             .unwrap_or(true);
         let mut db = Connection::open(path)?;
         db.busy_timeout(Duration::from_secs(5))?;
+        db.pragma_update(None, "foreign_keys", "ON")?;
         // WAL 让读写分离、提交只追加 WAL，避免每次写都 fsync 整库；新库用
         // INCREMENTAL auto_vacuum，删行后可用 incremental_vacuum 归还磁盘页。
         if fresh && let Err(error) = db.pragma_update(None, "auto_vacuum", "INCREMENTAL") {
@@ -454,64 +598,9 @@ impl Store {
         Ok(Self(db))
     }
 
+    #[cfg(test)]
     pub fn authenticate(path: &Path, request: Message) -> Result<Identity> {
-        let validated = crate::online::validate_credentials(&request)?;
-        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        db.busy_timeout(Duration::from_secs(5))?;
-        if request.kind == "account_register" {
-            let (display_code, code) = validated.user_code.context("缺少用户代码")?;
-            let conflict: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM accounts WHERE normalized_username=?1 OR normalized_code=?2)",
-                params![validated.normalized_username, code],
-                |row| row.get(0),
-            )?;
-            ensure!(!conflict, Rejected("用户名或用户代码已被使用"));
-            let hash = bcrypt::hash_with_result(request.account_password, 10)?
-                .format_for_version(bcrypt::Version::TwoA);
-            let changed = db.execute(
-                "INSERT INTO accounts (username,normalized_username,user_code,normalized_code,password_hash,created_at)
-                 VALUES (?,?,?,?,?,?) ON CONFLICT DO NOTHING",
-                params![
-                    validated.username,
-                    validated.normalized_username,
-                    display_code,
-                    code,
-                    hash,
-                    now()
-                ],
-            )?;
-            ensure!(changed != 0, Rejected("用户名或用户代码已被使用"));
-            return Ok(Identity {
-                username: validated.username,
-                display_code,
-                code,
-            });
-        }
-        let found: Option<(String, String, String)> = db
-            .query_row(
-                "SELECT username,user_code,password_hash FROM accounts WHERE normalized_username=? AND password_hash<>''",
-                [validated.normalized_username],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?;
-        match found {
-            Some((username, display, hash)) => {
-                ensure!(
-                    bcrypt::verify(request.account_password, &hash)?,
-                    Rejected(crate::online::INVALID_CREDENTIALS_MSG)
-                );
-                Ok(Identity {
-                    username,
-                    code: user_code(&display)?,
-                    display_code: display,
-                })
-            }
-            None => {
-                // Equalize verification timing with existing accounts to prevent username enumeration.
-                let _ = bcrypt::verify(request.account_password, dummy_bcrypt_hash()?);
-                Err(Rejected(crate::online::INVALID_CREDENTIALS_MSG).into())
-            }
-        }
+        AuthPool::new(path.to_path_buf(), 1).authenticate(request)
     }
 
     pub fn account(&self, code: &str) -> Result<OnlineUser> {
@@ -568,35 +657,52 @@ impl Store {
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
-        // A message ID names one message per conversation. The unique key only stops the same
-        // sender from reusing it, so another sender's row has to be refused here, in the same
-        // transaction as the insert. Rows that already collide are left alone; they only block
-        // further senders from reusing the ID.
-        // shortcut: scans the conversation's active rows (at most ACTIVE_HISTORY_LIMIT), add an
-        // index on (conversation_key, message_id) if send latency in huge rooms matters.
-        let taken: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM chat_messages
-             WHERE kind=?1 AND conversation_key=?2 AND message_id=?3 AND sender_code<>?4)",
-            params![kind, key, message.message_id, author],
-            |row| row.get(0),
-        )?;
-        ensure!(
-            !taken,
-            Rejected("Message ID is already used by another sender")
-        );
-        let changed = db.execute(
-            "INSERT INTO chat_messages
-                (message_id,kind,conversation_key,room,sender_username,sender_code,target_code,content,
-                 delivery_state,created_at,online_image,crypto_json)
-             VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
-             ON CONFLICT(sender_code,conversation_key,message_id) DO NOTHING",
-            params![message.message_id, kind, key, message.room, message.username, author, target,
-                message.content, message.delivery_state, message.created_at, image, crypto],
-        )?;
-        if changed != 0 {
-            Self::prune_conversation(db, kind, key)?;
+        // Use a savepoint so the collision check, insert and active-window prune are always atomic,
+        // whether the caller already opened an outer transaction or handed us a bare Connection.
+        db.execute_batch("SAVEPOINT persist_chat")?;
+        let outcome = (|| -> Result<bool> {
+            // A message ID names one message per conversation. The unique key only stops the same
+            // sender from reusing it, so another sender's row has to be refused here, in the same
+            // transaction as the insert. Rows that already collide are left alone; they only block
+            // further senders from reusing the ID.
+            // shortcut: scans the conversation's active rows (at most ACTIVE_HISTORY_LIMIT), add an
+            // index on (conversation_key, message_id) if send latency in huge rooms matters.
+            let taken: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM chat_messages
+                 WHERE kind=?1 AND conversation_key=?2 AND message_id=?3 AND sender_code<>?4)",
+                params![kind, key, message.message_id, author],
+                |row| row.get(0),
+            )?;
+            ensure!(
+                !taken,
+                Rejected("Message ID is already used by another sender")
+            );
+            let changed = db.execute(
+                "INSERT INTO chat_messages
+                    (message_id,kind,conversation_key,room,sender_username,sender_code,target_code,content,
+                     delivery_state,created_at,online_image,crypto_json)
+                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                 ON CONFLICT(sender_code,conversation_key,message_id) DO NOTHING",
+                params![message.message_id, kind, key, message.room, message.username, author, target,
+                    message.content, message.delivery_state, message.created_at, image, crypto],
+            )?;
+            if changed != 0 {
+                Self::prune_conversation(db, kind, key)?;
+            }
+            Ok(changed != 0)
+        })();
+        match outcome {
+            Ok(changed) => {
+                db.execute_batch("RELEASE SAVEPOINT persist_chat")?;
+                Ok(changed)
+            }
+            Err(error) => {
+                let _ = db.execute_batch(
+                    "ROLLBACK TO SAVEPOINT persist_chat; RELEASE SAVEPOINT persist_chat",
+                );
+                Err(error)
+            }
         }
-        Ok(changed != 0)
     }
 
     pub fn history(
@@ -984,6 +1090,72 @@ mod tests {
         assert_eq!(pending_left, 1);
 
         drop(store);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn foreign_keys_pragma_is_enabled_and_enforced() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("lan-chat-store-fk-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("chat.db");
+        let store = Store::open_mode(&path, "lan")?;
+        let fk: i64 = store
+            .0
+            .pragma_query_value(None, "foreign_keys", |row| row.get(0))?;
+        assert_eq!(fk, 1, "PRAGMA foreign_keys must be enabled on open");
+        store.0.execute_batch(
+            "CREATE TABLE fk_parent (id TEXT PRIMARY KEY);
+             CREATE TABLE fk_child (id TEXT PRIMARY KEY, parent_id TEXT NOT NULL REFERENCES fk_parent(id));",
+        )?;
+        assert!(
+            store
+                .0
+                .execute(
+                    "INSERT INTO fk_child (id, parent_id) VALUES ('c1', 'missing-parent')",
+                    [],
+                )
+                .is_err(),
+            "foreign key constraint must reject orphan child row"
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn auth_pool_reuses_connections_across_authentications() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("lan-chat-auth-pool-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("online.db");
+        let _store = Store::open(&path)?;
+
+        let pool = AuthPool::new(path.clone(), 2);
+        let reg = Message {
+            kind: "account_register".into(),
+            username: "PoolUser".into(),
+            user_code: "POOL01".into(),
+            account_password: "password123".into(),
+            ..Message::default()
+        };
+        assert_eq!(pool.authenticate(reg)?.code, "pool01");
+        for _ in 0..3 {
+            let login = Message {
+                kind: "account_login".into(),
+                username: "pooluser".into(),
+                account_password: "password123".into(),
+                ..Message::default()
+            };
+            assert_eq!(pool.authenticate(login)?.code, "pool01");
+        }
+        assert_eq!(
+            pool.opened_connections(),
+            1,
+            "serial authentications should reuse a single pooled SQLite connection"
+        );
+
+        drop(pool);
+        drop(_store);
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }

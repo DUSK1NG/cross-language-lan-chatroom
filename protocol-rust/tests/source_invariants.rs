@@ -49,6 +49,10 @@ fn sources_mentioning(needles: &[&str]) -> Vec<String> {
     for directory in SOURCE_DIRECTORIES {
         rust_sources(&root.join(directory), &mut sources);
     }
+    assert!(
+        !sources.is_empty(),
+        "workspace Rust source list must not be empty"
+    );
     let mut hits = Vec::new();
     for path in sources {
         if path.ends_with(file!()) {
@@ -93,6 +97,7 @@ fn no_rust_source_switches_certificate_checks_off() {
             "danger_accept_invalid_certs",
             "danger_accept_invalid_hostnames",
             "danger_use_self_signed_certificate",
+            "dangerous(",
         ]),
         Vec::<String>::new()
     );
