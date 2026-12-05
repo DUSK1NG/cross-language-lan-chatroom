@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::{Edition, discovery::Discovered, session::Session};
+use crate::{Edition, discovery::Discovered, session::Session, transfers::is_bot_peer};
+
+pub const FILE_HELPER_TITLE: &str = "我的设备 · 文件传输助手";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -297,6 +299,11 @@ impl State {
                 .session
                 .as_ref()
                 .is_some_and(|session| session.has(lan_chat_protocol::E2EE_GROUP_TEXT));
+        let e2ee_dm_text = connected
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.has(lan_chat_protocol::E2EE_DM_TEXT));
         let recovery_backup = connected
             && self
                 .session
@@ -308,9 +315,29 @@ impl State {
             "ownerCode":room.owner_code,"private":room.private,"canManage":room.can_manage,"passwordRequired":room.password_required,
             "mls": e2ee_group_text
         })).collect::<Vec<_>>();
-        let direct = self.direct.values().map(|item| json!({
-            "displayName":item.title, "userCode":item.user_code, "unreadCount":self.unread.get(&item.key()).copied().unwrap_or(0),
-        })).collect::<Vec<_>>();
+        let mut direct = Vec::new();
+        let own_code = self.identity.user_code.as_str();
+        if connected && !own_code.is_empty() {
+            let self_key = format!("dm:{}", own_code.to_ascii_lowercase());
+            direct.push(json!({
+                "displayName": FILE_HELPER_TITLE,
+                "userCode": own_code,
+                "unreadCount": self.unread.get(&self_key).copied().unwrap_or(0),
+                "selfDevice": true,
+                "mls": e2ee_dm_text,
+            }));
+        }
+        for item in self.direct.values() {
+            if !own_code.is_empty() && item.user_code.eq_ignore_ascii_case(own_code) {
+                continue;
+            }
+            direct.push(json!({
+                "displayName": item.title,
+                "userCode": item.user_code,
+                "unreadCount": self.unread.get(&item.key()).copied().unwrap_or(0),
+                "mls": e2ee_dm_text && !is_bot_peer(&item.user_code, &item.title),
+            }));
+        }
         let members = self.members.iter().map(|member| json!({
             "displayName":member.username,"userCode":member.user_code,"online":true,"admin":member.is_admin
         })).collect::<Vec<_>>();
@@ -361,6 +388,15 @@ impl State {
             let mut active_val = json!(active);
             if e2ee_group_text && matches!(active.kind, "room" | "group") {
                 active_val["mls"] = json!(true);
+            } else if active.kind == "dm" {
+                let is_self = !own_code.is_empty() && active.user_code.eq_ignore_ascii_case(own_code);
+                if is_self {
+                    active_val["selfDevice"] = json!(true);
+                    active_val["title"] = json!(FILE_HELPER_TITLE);
+                }
+                if e2ee_dm_text && (is_self || !is_bot_peer(&active.user_code, &active.title)) {
+                    active_val["mls"] = json!(true);
+                }
             }
             navigation["activeConversation"] = active_val;
         }
@@ -397,6 +433,7 @@ impl State {
         // Added outside the macro call: json! hits its recursion limit with one more key.
         snapshot["joinCode"] = join_code.unwrap_or(Value::Null);
         snapshot["e2eeGroupText"] = json!(e2ee_group_text);
+        snapshot["e2eeDmText"] = json!(e2ee_dm_text);
         snapshot["recoveryBackup"] = json!(recovery_backup);
         snapshot
     }
@@ -416,7 +453,18 @@ impl State {
                 &message.room
             }),
             "private_chat" | "offline_message" | "dm_edited" => {
-                let side = if self
+                let is_self = !self.identity.user_code.is_empty()
+                    && self
+                        .identity
+                        .user_code
+                        .eq_ignore_ascii_case(&message.user_code)
+                    && self
+                        .identity
+                        .user_code
+                        .eq_ignore_ascii_case(&message.target_user_code);
+                let side = if is_self {
+                    Conversation::dm(&self.identity.user_code, FILE_HELPER_TITLE)
+                } else if self
                     .identity
                     .user_code
                     .eq_ignore_ascii_case(&message.user_code)

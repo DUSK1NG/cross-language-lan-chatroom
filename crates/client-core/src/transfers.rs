@@ -40,6 +40,40 @@ pub(crate) fn online_mls_group_id(group_id: &str) -> String {
     format!("lan-chat-group/{group_id}")
 }
 
+pub(crate) fn dm_mls_group_id(first: &str, second: &str) -> String {
+    let a = first.trim().to_ascii_lowercase();
+    let b = second.trim().to_ascii_lowercase();
+    if a <= b {
+        format!("lan-chat-dm/{a}:{b}")
+    } else {
+        format!("lan-chat-dm/{b}:{a}")
+    }
+}
+
+pub(crate) fn account_of_identity(id: &str) -> &str {
+    id.split_once('#').map_or(id, |(account, _)| account)
+}
+
+pub(crate) fn is_bot_peer(code: &str, title: &str) -> bool {
+    let code_lower = code.trim().to_ascii_lowercase();
+    if code_lower.starts_with("bot") {
+        return true;
+    }
+    let title_lower = title.to_ascii_lowercase();
+    title.contains("机器人")
+        || title_lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| matches!(word, "ai" | "bot"))
+}
+
+fn actor_field(self_id: &str) -> String {
+    if self_id.contains('#') {
+        self_id.to_owned()
+    } else {
+        String::new()
+    }
+}
+
 pub struct Cryptography {
     pub mls: Mls,
     pub(crate) identity: String,
@@ -277,8 +311,8 @@ impl Cryptography {
             epoch,
             ciphertext: opaque(sealed)?,
         };
-        let identity = self.identity.clone();
-        self.cache_plaintext(&identity, message_id, plaintext);
+        let account = account_of_identity(&self.identity).to_owned();
+        self.cache_plaintext(&account, message_id, plaintext);
         let _ = self.persist();
         Ok(serde_json::to_value(envelope)?)
     }
@@ -415,11 +449,17 @@ impl Client {
         let id = &message.group_id;
         match message.kind.as_str() {
             "mls.group.welcome" if !message.welcome.is_empty() => {
+                if !message.target_user_code.eq_ignore_ascii_case(&crypto.identity) {
+                    // Online broadcasts welcomes across all sessions of an account; ignore welcomes addressed to sibling devices.
+                    if account_of_identity(&message.target_user_code)
+                        .eq_ignore_ascii_case(account_of_identity(&crypto.identity))
+                    {
+                        return Ok(());
+                    }
+                    anyhow::bail!("MLS 邀请的目标、版本或校验值无效");
+                }
                 ensure!(
-                    message
-                        .target_user_code
-                        .eq_ignore_ascii_case(&crypto.identity)
-                        && message.epoch > 0
+                    message.epoch > 0
                         && message.welcome_digest == checksum(message.welcome.as_bytes()),
                     "MLS 邀请的目标、版本或校验值无效"
                 );
@@ -448,6 +488,7 @@ impl Client {
                 network.send(Message {
                     kind: "mls.group.welcome.accept".into(),
                     protocol_version: MLS.into(),
+                    user_code: actor_field(&crypto.identity),
                     group_id: id.clone(),
                     room: message.room.clone(),
                     target_user_code: crypto.identity.clone(),
@@ -460,6 +501,7 @@ impl Client {
                     network.send(Message {
                         kind: "mls.key_package.publish".into(),
                         protocol_version: MLS.into(),
+                        user_code: actor_field(&crypto.identity),
                         key_package: opaque(crypto.mls.key_package()?)?,
                         ..Message::default()
                     })?;
@@ -483,6 +525,7 @@ impl Client {
                     // Missed intermediate epochs: request sync catch-up asynchronously.
                     let _ = network.send(Message {
                         kind: "mls.group.sync".into(),
+                        user_code: actor_field(&crypto.identity),
                         group_id: id.clone(),
                         room: message.room.clone(),
                         epoch: local_epoch,
@@ -545,26 +588,31 @@ impl Client {
         Self::commit_add_member(network, scope, group_id, target).await
     }
 
-    async fn commit_add_member(
+    async fn commit_add_leaf(
         network: &Network,
         scope: &str,
         group_id: &str,
-        member: &str,
+        member_leaf: &str,
+        package_b64: Option<&str>,
     ) -> Result<()> {
         for _ in 0..3 {
-            let pkg_reply = network
-                .request(Message {
-                    kind: "mls.key_package.fetch".into(),
-                    protocol_version: MLS.into(),
-                    room: scope.to_owned(),
-                    group_id: group_id.to_owned(),
-                    target_user_code: member.to_owned(),
-                    ..Message::default()
-                })
-                .await?;
-            let package_bytes = STANDARD.decode(&pkg_reply.key_package)?;
+            let package_bytes = if let Some(b64) = package_b64 {
+                STANDARD.decode(b64)?
+            } else {
+                let pkg_reply = network
+                    .request(Message {
+                        kind: "mls.key_package.fetch".into(),
+                        protocol_version: MLS.into(),
+                        room: scope.to_owned(),
+                        group_id: group_id.to_owned(),
+                        target_user_code: member_leaf.to_owned(),
+                        ..Message::default()
+                    })
+                    .await?;
+                STANDARD.decode(&pkg_reply.key_package)?
+            };
             let proposal_id = format!("add-{}", Uuid::new_v4());
-            let staged = {
+            let (staged, self_id) = {
                 let mut guard = network.crypto.lock().expect("MLS state");
                 let crypto = guard.as_mut().context("加密组件未就绪")?;
                 if crypto
@@ -572,14 +620,18 @@ impl Client {
                     .members(group_id)
                     .unwrap_or_default()
                     .iter()
-                    .any(|m| m.eq_ignore_ascii_case(member))
+                    .any(|m| m.eq_ignore_ascii_case(member_leaf))
                 {
                     return Ok(());
                 }
-                crypto.mls.add_staged(group_id, &package_bytes, member)?
+                (
+                    crypto.mls.add_staged(group_id, &package_bytes, member_leaf)?,
+                    crypto.identity.clone(),
+                )
             };
             let base = Message {
                 protocol_version: MLS.into(),
+                user_code: actor_field(&self_id),
                 room: scope.to_owned(),
                 group_id: group_id.to_owned(),
                 epoch: staged.epoch,
@@ -590,7 +642,7 @@ impl Client {
                 .request(Message {
                     kind: "mls.group.proposal".into(),
                     action: "add".into(),
-                    target_user_code: member.to_owned(),
+                    target_user_code: member_leaf.to_owned(),
                     proposal: opaque(staged.proposal)?,
                     ..base.clone()
                 })
@@ -628,7 +680,7 @@ impl Client {
             network
                 .request(Message {
                     kind: "mls.group.welcome".into(),
-                    target_user_code: member.to_owned(),
+                    target_user_code: member_leaf.to_owned(),
                     welcome_digest: checksum(welcome.as_bytes()),
                     welcome,
                     ..base
@@ -639,6 +691,63 @@ impl Client {
         anyhow::bail!("并发成员变更重试次数已用尽，请稍后再试")
     }
 
+    async fn commit_add_member(
+        network: &Network,
+        scope: &str,
+        group_id: &str,
+        member: &str,
+    ) -> Result<()> {
+        if member.contains('#') {
+            return Box::pin(Self::commit_add_leaf(network, scope, group_id, member, None)).await;
+        }
+        let pkg_reply = network
+            .request(Message {
+                kind: "mls.key_package.fetch".into(),
+                protocol_version: MLS.into(),
+                room: scope.to_owned(),
+                group_id: group_id.to_owned(),
+                target_user_code: member.to_owned(),
+                ..Message::default()
+            })
+            .await?;
+        let self_id = {
+            let guard = network.crypto.lock().expect("MLS state");
+            guard
+                .as_ref()
+                .map(|c| c.identity.clone())
+                .unwrap_or_default()
+        };
+        if !pkg_reply.users.is_empty() {
+            for entry in &pkg_reply.users {
+                if let Some((leaf, kp_b64)) = entry.split_once(' ') {
+                    if leaf.eq_ignore_ascii_case(&self_id) {
+                        continue;
+                    }
+                    let _ = Box::pin(Self::commit_add_leaf(
+                        network,
+                        scope,
+                        group_id,
+                        leaf,
+                        Some(kp_b64),
+                    ))
+                    .await;
+                }
+            }
+            return Ok(());
+        }
+        if member.eq_ignore_ascii_case(&self_id) {
+            return Ok(());
+        }
+        Box::pin(Self::commit_add_leaf(
+            network,
+            scope,
+            group_id,
+            member,
+            Some(&pkg_reply.key_package),
+        ))
+        .await
+    }
+
     async fn commit_remove_member(
         network: &Network,
         scope: &str,
@@ -647,7 +756,7 @@ impl Client {
     ) -> Result<()> {
         for _ in 0..3 {
             let proposal_id = format!("rm-{}", Uuid::new_v4());
-            let staged = {
+            let (staged, self_id) = {
                 let mut guard = network.crypto.lock().expect("MLS state");
                 let crypto = guard.as_mut().context("加密组件未就绪")?;
                 if !crypto
@@ -659,10 +768,14 @@ impl Client {
                 {
                     return Ok(());
                 }
-                crypto.mls.remove_staged(group_id, member)?
+                (
+                    crypto.mls.remove_staged(group_id, member)?,
+                    crypto.identity.clone(),
+                )
             };
             let base = Message {
                 protocol_version: MLS.into(),
+                user_code: actor_field(&self_id),
                 room: scope.to_owned(),
                 group_id: group_id.to_owned(),
                 epoch: staged.epoch,
@@ -713,18 +826,22 @@ impl Client {
     }
 
     async fn rollback_and_sync(network: &Network, scope: &str, group_id: &str) -> Result<()> {
-        let local_epoch = {
+        let (local_epoch, self_id) = {
             let mut guard = network.crypto.lock().expect("MLS state");
             if let Some(crypto) = guard.as_mut() {
                 let _ = crypto.mls.discard_pending(group_id);
-                crypto.mls.epoch(group_id).unwrap_or(0)
+                (
+                    crypto.mls.epoch(group_id).unwrap_or(0),
+                    crypto.identity.clone(),
+                )
             } else {
-                0
+                (0, String::new())
             }
         };
         let _ = network
             .request(Message {
                 kind: "mls.group.sync".into(),
+                user_code: actor_field(&self_id),
                 group_id: group_id.to_owned(),
                 room: scope.to_owned(),
                 epoch: local_epoch,
@@ -753,6 +870,7 @@ impl Client {
         let sync_reply = network
             .request(Message {
                 kind: "mls.group.sync".into(),
+                user_code: actor_field(&self_id),
                 group_id: group_id.to_owned(),
                 room: scope.to_owned(),
                 epoch: local_epoch,
@@ -763,6 +881,7 @@ impl Client {
             let create_reply = network
                 .request(Message {
                     kind: "mls.group.create".into(),
+                    user_code: actor_field(&self_id),
                     group_id: group_id.to_owned(),
                     room: scope.to_owned(),
                     ..Message::default()
@@ -781,6 +900,7 @@ impl Client {
                 let _ = network
                     .request(Message {
                         kind: "mls.group.rejoin_request".into(),
+                        user_code: actor_field(&self_id),
                         group_id: group_id.to_owned(),
                         room: scope.to_owned(),
                         ..Message::default()
@@ -800,6 +920,7 @@ impl Client {
                 let _ = network
                     .request(Message {
                         kind: "mls.group.rejoin_request".into(),
+                        user_code: actor_field(&self_id),
                         group_id: group_id.to_owned(),
                         room: scope.to_owned(),
                         action: if sole_self { "reset".into() } else { String::new() },
@@ -810,6 +931,7 @@ impl Client {
                     let create_reply = network
                         .request(Message {
                             kind: "mls.group.create".into(),
+                            user_code: actor_field(&self_id),
                             group_id: group_id.to_owned(),
                             room: scope.to_owned(),
                             ..Message::default()
@@ -828,7 +950,7 @@ impl Client {
             }
         }
 
-        // Reconcile membership: remove departed/kicked members first (rotates key), then add new ones.
+        // Reconcile membership: remove departed/kicked accounts first (rotates key), then add missing device leaves.
         let current_roster = {
             let guard = network.crypto.lock().expect("MLS state");
             guard
@@ -836,13 +958,14 @@ impl Client {
                 .and_then(|c| c.mls.members(group_id).ok())
                 .unwrap_or_default()
         };
-        let desired_lower: std::collections::HashSet<String> = target_members
+        let desired_accounts: std::collections::HashSet<String> = target_members
             .iter()
-            .map(|m| m.to_ascii_lowercase())
+            .map(|m| account_of_identity(m).to_ascii_lowercase())
             .collect();
         for existing in &current_roster {
             let lower = existing.to_ascii_lowercase();
-            if lower != self_id && !desired_lower.is_empty() && !desired_lower.contains(&lower) {
+            let acct = account_of_identity(&lower);
+            if lower != self_id && !desired_accounts.is_empty() && !desired_accounts.contains(acct) {
                 let _ = Box::pin(Self::commit_remove_member(network, scope, group_id, &lower)).await;
             }
         }
@@ -856,11 +979,17 @@ impl Client {
                 .map(|m| m.to_ascii_lowercase())
                 .collect()
         };
+        let include_self_siblings = self_id.contains('#');
         for member in target_members {
             let lower = member.to_ascii_lowercase();
-            if lower != self_id && !refreshed_roster.contains(&lower) {
-                let _ = Box::pin(Self::commit_add_member(network, scope, group_id, &lower)).await;
+            let is_self_acct = lower == account_of_identity(&self_id);
+            if is_self_acct && !include_self_siblings {
+                continue;
             }
+            if !include_self_siblings && refreshed_roster.contains(&lower) {
+                continue;
+            }
+            let _ = Box::pin(Self::commit_add_member(network, scope, group_id, &lower)).await;
         }
         Ok(())
     }

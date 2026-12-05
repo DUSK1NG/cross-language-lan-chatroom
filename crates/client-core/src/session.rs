@@ -13,7 +13,7 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use lan_chat_protocol::{
-    E2EE_GROUP_TEXT, HEARTBEAT, HEARTBEAT_INTERVAL_SECS, HEARTBEAT_TIMEOUT_SECS,
+    E2EE_DM_TEXT, E2EE_GROUP_TEXT, HEARTBEAT, HEARTBEAT_INTERVAL_SECS, HEARTBEAT_TIMEOUT_SECS,
     LAN_DIRECTORY_PAGE, LAN_HISTORY_PAGES, LAN_JOIN_CODE, LAN_ROOM_ROLES, LocalHostCredentials,
     MAX_FRAME_BYTES, MLS_EPOCH_STALE, Message, ONLINE_ACCOUNTS, ONLINE_BOT_KEY_SYNC,
     ONLINE_BOT_PERSONA_SYNC, ONLINE_BOT_SETTINGS, ONLINE_GROUP_ATTACHMENTS,
@@ -457,6 +457,7 @@ impl Client {
                     ONLINE_BOT_KEY_SYNC.into(),
                     ONLINE_BOT_PERSONA_SYNC.into(),
                     E2EE_GROUP_TEXT.into(),
+                    E2EE_DM_TEXT.into(),
                     RECOVERY_BACKUP.into(),
                 ],
                 ..Message::default()
@@ -477,6 +478,7 @@ impl Client {
                     LAN_DIRECTORY_PAGE.into(),
                     LAN_JOIN_CODE.into(),
                     E2EE_GROUP_TEXT.into(),
+                    E2EE_DM_TEXT.into(),
                 ],
                 ..Message::default()
             }
@@ -581,14 +583,21 @@ impl Client {
             );
         }
 
-        let e2ee_enabled = self.edition == Edition::Lan
-            || self
-                .state
-                .lock()
-                .expect("client state")
+        let (e2ee_enabled, online_dm_multidevice) = {
+            let state = self.state.lock().expect("client state");
+            let has_group = state
                 .session
                 .as_ref()
                 .is_some_and(|session| session.has(E2EE_GROUP_TEXT));
+            let has_dm = state
+                .session
+                .as_ref()
+                .is_some_and(|session| session.has(E2EE_DM_TEXT));
+            (
+                self.edition == Edition::Lan || has_group || has_dm,
+                self.edition == Edition::Online && has_dm,
+            )
+        };
         if e2ee_enabled {
             let identity_code = self
                 .state
@@ -597,14 +606,20 @@ impl Client {
                 .identity
                 .user_code
                 .clone();
-            let (package, was_reset) = {
+            let mls_identity = if online_dm_multidevice {
+                let dev_tag = &crate::checksum(self.device_secret.as_bytes())[..8];
+                format!("{}#pc-{dev_tag}", identity_code.trim().to_ascii_lowercase())
+            } else {
+                identity_code.trim().to_ascii_lowercase()
+            };
+            let (package, was_reset, leaf_id) = {
                 let mut guard = network.crypto.lock().expect("MLS state");
                 let mut was_reset = false;
                 if guard.is_none() {
                     let (loaded, reset) = Cryptography::load_or_init(
                         &self.dir,
                         self.edition,
-                        &identity_code,
+                        &mls_identity,
                         &self.device_secret,
                     )?;
                     was_reset = reset;
@@ -613,7 +628,7 @@ impl Client {
                 let crypto = guard.as_mut().expect("MLS state initialized");
                 let package = crypto.mls.key_package()?;
                 let _ = crypto.persist();
-                (package, was_reset)
+                (package, was_reset, crypto.identity.clone())
             };
             if was_reset {
                 self.ui.emit(
@@ -624,6 +639,11 @@ impl Client {
             network.send(Message {
                 kind: "mls.key_package.publish".into(),
                 protocol_version: "mls-v1".into(),
+                user_code: if leaf_id.contains('#') {
+                    leaf_id
+                } else {
+                    String::new()
+                },
                 key_package: STANDARD.encode(package),
                 ..Message::default()
             })?;

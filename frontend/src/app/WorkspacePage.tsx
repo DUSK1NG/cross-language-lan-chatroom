@@ -111,6 +111,21 @@ export function WorkspacePage({ bridge, state, onSettings, onReconnect, theme = 
   const handleToggleMute = useCallback((conversationKey: string) => {
     toggleConversationMuted(conversationKey);
   }, []);
+  const autoDownloadedIds = useRef(new Set<string>());
+  useEffect(() => {
+    if (!settings.autoReceiveOwnDevices) return;
+    const ownCode = state.identity.userCode.toLowerCase();
+    const isSelfChat = state.navigation.activeConversation?.kind === 'dm'
+      && state.navigation.activeConversation.selfDevice === true;
+    for (const msg of state.activeMessages) {
+      const att = msg.attachment;
+      if (!att || att.status !== 'available') continue;
+      if (!isSelfChat && msg.userCode.toLowerCase() !== ownCode) continue;
+      if (autoDownloadedIds.current.has(att.attachmentId)) continue;
+      autoDownloadedIds.current.add(att.attachmentId);
+      bridge.dispatch(createCommand('attachment.download', { attachmentId: att.attachmentId, chunkIndex: 0 }));
+    }
+  }, [settings.autoReceiveOwnDevices, state.activeMessages, state.identity.userCode, state.navigation.activeConversation, bridge]);
   const [approvalsOpen, setApprovalsOpen] = useState(false);
   const [qrOpen, setQrOpen] = useState(false);
   const [profile, setProfile] = useState<MemberSummary | null>(null);

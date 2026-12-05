@@ -3,7 +3,7 @@ export type ConnectionPhase = 'idle' | 'connecting' | 'connected' | 'reconnectin
 export type ConversationRef =
   | { kind: 'room'; id: string; title: string; mls?: boolean }
   | { kind: 'group'; id: string; title: string; mls?: boolean }
-  | { kind: 'dm'; id: string; title: string; userCode: string; mls?: boolean };
+  | { kind: 'dm'; id: string; title: string; userCode: string; mls?: boolean; selfDevice?: boolean };
 
 export type GroupSummary = {
   id: string;
@@ -45,6 +45,7 @@ export type DirectMessageSummary = {
   userCode: string;
   unreadCount: number;
   mls?: boolean;
+  selfDevice?: boolean;
 };
 
 export type MessageAttachment = {
@@ -165,6 +166,7 @@ export type BridgeState = {
   groupAttachments?: boolean;
   groupHasMore?: boolean;
   e2eeGroupText?: boolean;
+  e2eeDmText?: boolean;
   recoveryBackup?: boolean;
   connection: {
     phase: ConnectionPhase;

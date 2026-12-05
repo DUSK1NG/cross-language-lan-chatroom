@@ -616,13 +616,30 @@ impl Mls {
     }
 }
 
+fn identity_matches(actual: &[u8], expected: &str) -> bool {
+    if expected.is_empty() {
+        return false;
+    }
+    if actual.eq_ignore_ascii_case(expected.as_bytes()) {
+        return true;
+    }
+    if !expected.contains('#')
+        && actual.len() > expected.len() + 1
+        && actual[expected.len()] == b'#'
+        && actual[..expected.len()].eq_ignore_ascii_case(expected.as_bytes())
+    {
+        return true;
+    }
+    false
+}
+
 fn check_identity(identity: &SigningIdentity, expected: &str) -> Result<()> {
     let credential = identity
         .credential
         .as_basic()
         .context("MLS 身份不是 BasicCredential")?;
     ensure!(
-        !expected.is_empty() && credential.identifier().eq_ignore_ascii_case(expected.as_bytes()),
+        identity_matches(credential.identifier(), expected),
         "MLS 身份与认证用户不匹配"
     );
     Ok(())
@@ -809,6 +826,44 @@ mod tests {
         let k_bob_2 = bob.export_file_key("room-files", "att-001")?;
         assert_eq!(k_alice_2, k_bob_2);
         assert_ne!(k_alice_1, k_alice_2);
+        Ok(())
+    }
+
+    #[test]
+    fn multi_device_dm_group_encrypts_across_devices_and_rejects_impersonator() -> Result<()> {
+        let mut alice_pc = Mls::new("a001#pc1")?;
+        let mut alice_phone = Mls::new("a001#phone1")?;
+        let mut bob_pc = Mls::new("b002#pc2")?;
+
+        let dm_gid = "lan-chat-dm/a001:b002";
+        alice_pc.create(dm_gid)?;
+
+        // Add Alice's phone leaf and Bob's PC leaf to the same 2-person multi-device DM group.
+        let add_phone = alice_pc.add(dm_gid, &alice_phone.key_package()?, "a001#phone1")?;
+        alice_phone.join(dm_gid, &add_phone.welcome)?;
+
+        let add_bob = alice_pc.add(dm_gid, &bob_pc.key_package()?, "b002#pc2")?;
+        alice_phone.handle_proposal(dm_gid, &add_bob.proposal)?;
+        alice_phone.handle_commit(dm_gid, &add_bob.commit)?;
+        bob_pc.join(dm_gid, &add_bob.welcome)?;
+
+        // Alice PC sends a DM; both Alice's phone and Bob's PC decrypt verifying bare account "A001".
+        let ct = alice_pc.protect(dm_gid, "跨设备私聊加密消息".as_bytes())?;
+        assert_eq!(
+            alice_phone.unprotect(dm_gid, &ct, "A001")?,
+            "跨设备私聊加密消息".as_bytes()
+        );
+        assert_eq!(
+            bob_pc.unprotect(dm_gid, &ct, "A001")?,
+            "跨设备私聊加密消息".as_bytes()
+        );
+        // Wrong account or prefix collision must be strictly rejected (each MLS ciphertext uses its own ratchet generation).
+        let ct_wrong_acct = bob_pc.protect(dm_gid, b"wrong account check")?;
+        assert!(alice_pc.unprotect(dm_gid, &ct_wrong_acct, "A001").is_err());
+        let ct_prefix = bob_pc.protect(dm_gid, b"prefix collision check")?;
+        assert!(alice_pc.unprotect(dm_gid, &ct_prefix, "b00").is_err());
+        let ct_valid = bob_pc.protect(dm_gid, b"from bob")?;
+        assert_eq!(alice_pc.unprotect(dm_gid, &ct_valid, "B002")?, b"from bob");
         Ok(())
     }
 }
