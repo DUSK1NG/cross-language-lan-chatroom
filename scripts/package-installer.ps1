@@ -1,12 +1,12 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('lan', 'online')]
-    [string]$Edition = 'lan',
+    [ValidateSet('unified', 'lan', 'online')]
+    [string]$Edition = 'unified',
     [string]$PackageDirectory = '',
     [string]$OutputDirectory = '',
     [string]$InnoCompiler = '',
     [ValidatePattern('^\d+\.\d+\.\d+(\.\d+)?$')]
-    [string]$Version = '2.0.0',
+    [string]$Version = '2.0.1',
     [switch]$SmokeTest,
     [switch]$ValidateOnly
 )
@@ -17,7 +17,7 @@ $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
 $ReleaseRoot = [System.IO.Path]::GetFullPath((Join-Path $Root 'release'))
 if ([string]::IsNullOrWhiteSpace($PackageDirectory)) {
-    $PackageDirectory = Join-Path $ReleaseRoot $(if ($Edition -eq 'lan') { 'LANChat-Desktop-Windows-x64' } else { 'LANChat-Online-Windows-x64' })
+    $PackageDirectory = Join-Path $ReleaseRoot 'LetsChat-Windows-x64'
 }
 if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
     $OutputDirectory = $ReleaseRoot
@@ -33,7 +33,7 @@ foreach ($path in @($PackageDirectory, $OutputDirectory)) {
 }
 
 function Write-Step([string]$Message) {
-    Write-Host "[LAN Chat installer] $Message" -ForegroundColor Cyan
+    Write-Host "[LetsChat installer] $Message" -ForegroundColor Cyan
 }
 
 function Require-File([string]$Path, [string]$Description) {
@@ -110,10 +110,11 @@ if ([string]::IsNullOrWhiteSpace($iscc)) {
 
 New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
 Write-Step 'Compile per-user installer'
-& $iscc ("/DSourceDir={0}" -f $PackageDirectory) ("/DOutputDir={0}" -f $OutputDirectory) ("/DAppVersion={0}" -f $Version) "/DEdition=$Edition" $definition
+$installerEdition = if ($Edition -eq 'lan') { 'lan' } else { 'online' }
+& $iscc ("/DSourceDir={0}" -f $PackageDirectory) ("/DOutputDir={0}" -f $OutputDirectory) ("/DAppVersion={0}" -f $Version) "/DEdition=$installerEdition" $definition
 if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed with exit code $LASTEXITCODE." }
 
-$installer = Join-Path $OutputDirectory $(if ($Edition -eq 'online') { 'LANChat-Online-Setup-x64.exe' } else { 'LANChat-Setup-x64.exe' })
+$installer = Join-Path $OutputDirectory 'LetsChat-Setup-x64.exe'
 Require-File $installer 'Compiled installer'
 if ((Get-Item -LiteralPath $installer).VersionInfo.ProductVersion.Trim() -ne $Version) {
     throw "Installed package version differs from $Version."

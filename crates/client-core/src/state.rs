@@ -177,7 +177,12 @@ pub struct Row {
 }
 
 pub struct State {
+    pub edition: Edition,
+    pub is_local_host: bool,
+    pub host_port_busy: bool,
     pub saved: ConnectionForm,
+    pub saved_online: ConnectionForm,
+    pub saved_lan: ConnectionForm,
     pub session: Option<Session>,
     pub generation: Option<Uuid>,
     pub phase: &'static str,
@@ -219,8 +224,20 @@ pub struct State {
 
 impl State {
     pub fn new(edition: Edition, saved: ConnectionForm) -> Self {
+        let mut saved_online = ConnectionForm::default();
+        saved_online.server_ip.clear();
+        let mut saved_lan = ConnectionForm::default();
+        match edition {
+            Edition::Online => saved_online = saved.clone(),
+            Edition::Lan => saved_lan = saved.clone(),
+        }
         Self {
+            edition,
+            is_local_host: false,
+            host_port_busy: false,
             saved,
+            saved_online,
+            saved_lan,
             session: None,
             generation: None,
             phase: "idle",
@@ -260,6 +277,16 @@ impl State {
     /// 指定信任证书目录；发现得到的房主证书就写在这里。
     pub fn with_trusted_dir(mut self, dir: std::path::PathBuf) -> Self {
         self.discovered = self.discovered.with_trusted_dir(dir);
+        self
+    }
+
+    pub fn with_saved_forms(mut self, online: ConnectionForm, lan: ConnectionForm) -> Self {
+        self.saved = match self.edition {
+            Edition::Online => online.clone(),
+            Edition::Lan => lan.clone(),
+        };
+        self.saved_online = online;
+        self.saved_lan = lan;
         self
     }
 
@@ -484,6 +511,23 @@ impl State {
             .map(Discovered::summary)
             .collect::<Vec<_>>();
         let effects = self.performance != "Power Saving";
+        let host_ready = host_available && !self.host_port_busy;
+        let host_reason = if !host_available {
+            "未找到本地房主引擎 lan-chat-server.exe，仅禁用创建本地聊天室，可正常加入局域网或登录在线账号"
+        } else if self.host_port_busy {
+            "本地 8888 端口已被占用，仅禁用创建本地聊天室，可正常加入局域网或登录在线账号"
+        } else {
+            ""
+        };
+        let session_role = if !connected {
+            ""
+        } else if edition == Edition::Online {
+            "online"
+        } else if self.is_local_host {
+            "lan-host"
+        } else {
+            "lan-member"
+        };
         let mut snapshot = json!({
             "schemaVersion": 1, "edition":edition.as_str(),"connection":conn,
             "onlineFiles":connected && self.session.as_ref().is_some_and(|session| session.has(lan_chat_protocol::ONLINE_FILES)),
@@ -501,7 +545,8 @@ impl State {
             "permissions":{"activeRoomCanManage": self.active.as_ref().is_some_and(|active| active.kind=="room"
                 && self.rooms.iter().any(|room| room.name == active.id && room.can_manage))},
             "connectionApprovals":approvals,"savedConnection":self.saved,
-            "hostDefaults":{"available":host_available},"lanDiscovery":{"scanning":self.scan.is_some(),"hosts":discovered},
+            "hostDefaults":{"available":host_ready,"serverMissing":!host_available,"portBusy":self.host_port_busy,"reason":host_reason},
+            "lanDiscovery":{"scanning":self.scan.is_some(),"hosts":discovered},
             "diagnostics":{"enabled":self.logging},
             "performance":{"mode":self.performance,"effectiveMode":self.performance,"effectsEnabled":effects,
                 "animationsEnabled":effects,"gradientsEnabled":effects,"animationDurationScale":1,"observedFrameCount":0,
@@ -513,6 +558,12 @@ impl State {
         snapshot["e2eeDmText"] = json!(e2ee_dm_text);
         snapshot["recoveryBackup"] = json!(recovery_backup);
         snapshot["botPlatform"] = json!(bot_platform);
+        snapshot["dualMode"] = json!(true);
+        snapshot["sessionRole"] = json!(session_role);
+        snapshot["savedConnections"] = json!({
+            "online": self.saved_online,
+            "lan": self.saved_lan,
+        });
         snapshot
     }
 

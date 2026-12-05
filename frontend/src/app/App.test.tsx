@@ -1,5 +1,5 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const tauri = vi.hoisted(() => ({
   isTauri: vi.fn(() => false),
@@ -26,11 +26,15 @@ const disconnectedState: BridgeState = {
 };
 
 describe('App', () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
   afterEach(cleanup);
 
   it('registers an online account with the selected server and user code', () => {
     const bridge = createFakeBridge({ ...disconnectedState, edition: 'online' });
     render(<App bridge={bridge} />);
+    fireEvent.click(screen.getByRole('button', { name: 'online-mode' }));
     expect(screen.queryByRole('button', { name: 'local-host-mode' })).not.toBeInTheDocument();
     expect(screen.getByLabelText('密码')).toHaveAttribute('autocomplete', 'current-password');
     fireEvent.click(screen.getByRole('button', { name: '注册账号' }));
@@ -51,6 +55,7 @@ describe('App', () => {
       savedConnection: { ...disconnectedState.savedConnection, serverIp: 'chat.example.com' }
     };
     render(<App bridge={createFakeBridge(state)} />);
+    fireEvent.click(screen.getByRole('button', { name: 'online-mode' }));
 
     expect(screen.queryByLabelText('服务器地址')).not.toBeInTheDocument();
     expect(screen.getByText('chat.example.com:8888')).toBeInTheDocument();
@@ -60,6 +65,7 @@ describe('App', () => {
 
   it('explains why a short online password cannot be submitted', () => {
     render(<App bridge={createFakeBridge({ ...disconnectedState, edition: 'online' })} />);
+    fireEvent.click(screen.getByRole('button', { name: 'online-mode' }));
 
     fireEvent.change(screen.getByLabelText('密码'), { target: { value: 'short' } });
 
@@ -90,6 +96,7 @@ describe('App', () => {
       };
       const bridge = createFakeBridge({ ...disconnectedState, lanDiscovery: { scanning: false, hosts: [host] } });
       render(<App bridge={bridge} />);
+      fireEvent.click(screen.getByRole('button', { name: 'lan-mode' }));
       fireEvent.click(screen.getByRole('button', { name: 'guest-mode' }));
       fireEvent.click(screen.getByRole('button', { name: 'select-lan-host-Alice PC' }));
 
@@ -122,11 +129,11 @@ describe('App', () => {
     expect(within(screen.getByRole('region', { name: '聊天' })).queryByText(message)).not.toBeInTheDocument();
   });
 
-  it('shows two primary LAN cards upfront and folds remote and tunnel modes under 更多连接方式', () => {
+  it('shows two primary dual-mode cards upfront and folds remote and tunnel modes under 更多连接方式', () => {
     render(<App bridge={createFakeBridge(disconnectedState)} />);
 
-    expect(screen.getByRole('button', { name: 'local-host-mode' })).toBeEnabled();
-    expect(screen.getByRole('button', { name: 'guest-mode' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'online-mode' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'lan-mode' })).toBeEnabled();
     expect(screen.queryByRole('button', { name: 'remote-mode' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'tunnel-mode' })).not.toBeInTheDocument();
 
@@ -138,24 +145,76 @@ describe('App', () => {
     expect(screen.getByRole('button', { name: 'tunnel-mode' })).toBeEnabled();
   });
 
-  it('disables local hosting when a member package has no bundled server', () => {
+  it('remembers last chosen mode, supports switching anytime, and shows mode pill in workspace', async () => {
+    const bridge = createFakeBridge(disconnectedState);
+    const { unmount } = render(<App bridge={bridge} />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'online-mode' }));
+    expect(localStorage.getItem('letschat.lastMode')).toBe('online');
+    expect(bridge.commands.at(-1)).toMatchObject({ type: 'session.setMode', payload: { mode: 'online' } });
+    unmount();
+
+    // Next open remembers online mode and allows switching back to LAN or mode hub.
+    const bridge2 = createFakeBridge({ ...disconnectedState, edition: 'online' });
+    render(<App bridge={bridge2} />);
+    expect(screen.getByRole('heading', { name: '登录' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '切换到局域网聊天' }));
+    expect(screen.getByRole('heading', { name: '局域网聊天' })).toBeInTheDocument();
+
+    // Connected workspace shows mode pill and allows switching modes.
+    act(() => {
+      bridge2.publish({
+        ...disconnectedState,
+        edition: 'lan',
+        sessionRole: 'lan-host',
+        identity: { displayName: 'Alice', userCode: 'A001', admin: true },
+        connection: { phase: 'connected', statusText: '已连接', retryable: false },
+        navigation: { page: 'workspace', activeConversation: { kind: 'room', id: 'lobby', title: 'lobby' } }
+      });
+    });
+    const pill = await screen.findByTestId('mode-pill');
+    expect(pill).toHaveTextContent('局域网 · 房主');
+    fireEvent.keyDown(pill, { key: 'Enter' });
+    fireEvent.click(await screen.findByRole('menuitem', { name: '切换到在线模式' }));
+    expect(bridge2.commands.at(-1)).toMatchObject({ type: 'session.setMode', payload: { mode: 'online' } });
+  });
+
+  it('disables only local hosting when host binary is missing or port is busy and shows step progress when hosting', () => {
     const bridge = createFakeBridge({
       ...disconnectedState,
       hostDefaults: {
-        ...disconnectedState.hostDefaults,
         available: false,
-        unavailableReason: '成员端不包含本地服务端'
-      } as unknown as BridgeState['hostDefaults']
+        serverMissing: true,
+        reason: '未找到本地房主引擎 lan-chat-server.exe，仅禁用创建本地聊天室'
+      }
     });
     render(<App bridge={bridge} />);
+    fireEvent.click(screen.getByRole('button', { name: 'lan-mode' }));
 
     expect(screen.getByRole('button', { name: 'local-host-mode' })).toBeDisabled();
-    expect(screen.getByText('成员端不包含本地服务端')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'guest-mode' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: '切换到在线账号登录' })).toBeEnabled();
+    expect(screen.getAllByText(/未找到本地房主引擎/).length).toBeGreaterThan(0);
+    cleanup();
+    localStorage.clear();
+
+    const hostBridge = createFakeBridge({
+      ...disconnectedState,
+      connection: { phase: 'connecting', statusText: '正在校验证书…', retryable: false }
+    });
+    render(<App bridge={hostBridge} />);
+    fireEvent.click(screen.getByRole('button', { name: 'lan-mode' }));
+    fireEvent.click(screen.getByRole('button', { name: 'local-host-mode' }));
+    const stepper = screen.getByRole('list', { name: '本地服务启动步骤' });
+    expect(stepper).toHaveTextContent('启动本地服务');
+    expect(stepper).toHaveTextContent('校验证书');
+    expect(stepper).toHaveTextContent('进入大厅');
   });
 
   it('opens the guest form with a guest identity and dispatches a remote connection', () => {
     const bridge = createFakeBridge(disconnectedState);
     render(<App bridge={bridge} />);
+    fireEvent.click(screen.getByRole('button', { name: 'lan-mode' }));
     fireEvent.click(screen.getByRole('button', { name: 'guest-mode' }));
 
     expect(screen.getByDisplayValue('Bob')).toBeInTheDocument();
@@ -205,6 +264,7 @@ describe('App', () => {
     try {
       const bridge = createFakeBridge(disconnectedState);
       render(<App bridge={bridge} />);
+      fireEvent.click(screen.getByRole('button', { name: 'lan-mode' }));
       fireEvent.click(screen.getByRole('button', { name: 'guest-mode' }));
 
       expect(bridge.commands.filter((command) => command.type === 'session.discoverLanHosts')).toHaveLength(1);
@@ -219,6 +279,7 @@ describe('App', () => {
 
   it('identifies virtual-LAN discovery in the guest flow', () => {
     render(<App bridge={createFakeBridge(disconnectedState)} />);
+    fireEvent.click(screen.getByRole('button', { name: 'lan-mode' }));
     fireEvent.click(screen.getByRole('button', { name: 'guest-mode' }));
 
     expect(screen.getByText('自动发现同一局域网或虚拟局域网内的房主')).toBeInTheDocument();
@@ -236,6 +297,7 @@ describe('App', () => {
       }
     });
     render(<App bridge={bridge} />);
+    fireEvent.click(screen.getByRole('button', { name: 'lan-mode' }));
     fireEvent.click(screen.getByRole('button', { name: 'guest-mode' }));
     fireEvent.click(screen.getByRole('button', { name: 'select-lan-host-Alice PC' }));
     fireEvent.click(screen.getByRole('checkbox'));
@@ -251,6 +313,7 @@ describe('App', () => {
   it('requires a password and submits only the three host credentials', () => {
     const bridge = createFakeBridge(disconnectedState);
     render(<App bridge={bridge} />);
+    fireEvent.click(screen.getByRole('button', { name: 'lan-mode' }));
     fireEvent.click(screen.getByRole('button', { name: 'local-host-mode' }));
 
     const password = screen.getByLabelText('密码');

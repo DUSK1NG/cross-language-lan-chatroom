@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('lan', 'online')]
-    [string]$Edition = 'lan',
+    [ValidateSet('unified', 'lan', 'online')]
+    [string]$Edition = 'unified',
     [string]$BuildDirectory = '',
     [string]$ReleaseDirectory = '',
     [switch]$SkipBuild,
@@ -12,8 +12,8 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $releaseRoot = [IO.Path]::GetFullPath((Join-Path $root 'release'))
-if (!$BuildDirectory) { $BuildDirectory = Join-Path $root $(if ($Edition -eq 'lan') { 'out\desktop' } else { 'out\desktop-online' }) }
-if (!$ReleaseDirectory) { $ReleaseDirectory = Join-Path $releaseRoot $(if ($Edition -eq 'lan') { 'LANChat-Desktop-Windows-x64' } else { 'LANChat-Online-Windows-x64' }) }
+if (!$BuildDirectory) { $BuildDirectory = Join-Path $root 'out\desktop' }
+if (!$ReleaseDirectory) { $ReleaseDirectory = Join-Path $releaseRoot 'LetsChat-Windows-x64' }
 $ReleaseDirectory = [IO.Path]::GetFullPath($ReleaseDirectory)
 $releasePrefix = $releaseRoot.TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
 if (!$ReleaseDirectory.StartsWith($releasePrefix, [StringComparison]::OrdinalIgnoreCase)) {
@@ -21,11 +21,8 @@ if (!$ReleaseDirectory.StartsWith($releasePrefix, [StringComparison]::OrdinalIgn
 }
 if (!$SkipBuild) { & (Join-Path $PSScriptRoot 'build-desktop.ps1') -Edition $Edition -OutputDirectory $BuildDirectory }
 
-$files = @('LANChat.exe', 'LANChat.ico')
+$files = @('LANChat.exe', 'LANChat.ico', 'lan-chat-server.exe')
 New-Item -ItemType Directory -Path $ReleaseDirectory -Force | Out-Null
-if ($Edition -eq 'lan') {
-    $files += 'lan-chat-server.exe'
-}
 foreach ($file in $files) {
     Copy-Item -LiteralPath (Join-Path $BuildDirectory $file) -Destination (Join-Path $ReleaseDirectory $file) -Force
 }

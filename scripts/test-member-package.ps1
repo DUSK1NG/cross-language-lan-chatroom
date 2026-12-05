@@ -2,8 +2,8 @@
 param(
     [Parameter(Mandatory)]
     [string]$PackageDirectory,
-    [ValidateSet('lan', 'online')]
-    [string]$Edition = 'lan',
+    [ValidateSet('unified', 'lan', 'online')]
+    [string]$Edition = 'unified',
     [switch]$Smoke
 )
 
@@ -22,10 +22,7 @@ function Require-File([string]$RelativePath) {
     }
 }
 
-$expectedFiles = @('LANChat.exe', 'LANChat.ico', 'README.md')
-if ($Edition -eq 'lan') {
-    $expectedFiles += 'lan-chat-server.exe'
-}
+$expectedFiles = @('LANChat.exe', 'LANChat.ico', 'README.md', 'lan-chat-server.exe')
 foreach ($file in $expectedFiles) { Require-File $file }
 $unexpected = @(Get-ChildItem -LiteralPath $PackageDirectory -File -Force -Recurse |
     Where-Object { $_.FullName.Substring($PackageDirectory.TrimEnd('\').Length + 1) -notin $expectedFiles })
@@ -39,7 +36,7 @@ if ($Smoke) {
     $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $fixture 'webview'
     $env:LOCALAPPDATA = Join-Path $fixture 'local'
     $stderr = Join-Path $fixture 'startup.txt'
-    $title = if ($Edition -eq 'lan') { 'LAN Chat' } else { 'LetsChat' }
+    $title = 'LetsChat'
     $launch = $null
     try {
         New-Item -ItemType Directory -Path $env:WEBVIEW2_USER_DATA_FOLDER, $env:LOCALAPPDATA | Out-Null
@@ -48,10 +45,8 @@ if ($Smoke) {
         }
         $launch = Start-Process -FilePath (Join-Path $runtime 'LANChat.exe') -WorkingDirectory $runtime -WindowStyle Hidden -RedirectStandardError $stderr -PassThru
         [void]$launch.Handle
-        # A cold Windows runner can take a while before WebView2 has a window. The LAN edition also
-        # generates its TLS certificate on first start, so it gets a longer budget. The assertion is
-        # unchanged, so a genuine startup hang still fails.
-        $startupSeconds = if ($Edition -eq 'lan') { 60 } else { 30 }
+        # A cold Windows runner can take a while before WebView2 has a window.
+        $startupSeconds = 60
         $deadline = [DateTime]::UtcNow.AddSeconds($startupSeconds)
         do {
             $launch.Refresh()

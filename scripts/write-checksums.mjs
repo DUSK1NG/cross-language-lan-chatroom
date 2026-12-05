@@ -8,21 +8,18 @@ import { readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { androidManifestName } from './updater-manifest.mjs';
+import { ANDROID_APK, DESKTOP_INSTALLER, DESKTOP_ZIP, androidManifestName } from './updater-manifest.mjs';
 
 /** Checksummed in this order, matching `buildSums` in verify-release-assets.mjs. */
 export function checksumNames(tag) {
   const suffix = /-rc\.[1-9]\d*$/.test(tag ?? '') ? '-rc' : '';
   return [
-    'LANChat-Android-arm64.apk',
+    ANDROID_APK,
     // The Online key signs the APK for the in-app updater; the manifest announces it.
-    'LANChat-Android-arm64.apk.sig',
-    'LANChat-Desktop-Windows-x64.zip',
-    'LANChat-Online-Setup-x64.exe',
-    'LANChat-Online-Setup-x64.exe.sig',
-    'LANChat-Online-Windows-x64.zip',
-    'LANChat-Setup-x64.exe',
-    'LANChat-Setup-x64.exe.sig',
+    `${ANDROID_APK}.sig`,
+    DESKTOP_INSTALLER,
+    `${DESKTOP_INSTALLER}.sig`,
+    DESKTOP_ZIP,
     'lan-chat-backup-linux-x86_64',
     'lan-chat-server-linux-x86_64',
     androidManifestName(tag),

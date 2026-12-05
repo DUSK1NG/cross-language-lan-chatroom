@@ -50,17 +50,13 @@ jobs:
           node --input-type=module -e "import {checkVersions} from './scripts/check-version.mjs'; if (checkVersions() !== process.argv[1]) throw Error('Tag and workspace version differ')" "$version"
           echo "value=$version" >> "$GITHUB_OUTPUT"
 
-  # Builds the unsigned desktop packages. It compiles third-party code (cargo, pnpm), so it has no
-  # Environment and no secret: nothing it runs can reach a signing key. `sign-desktop` signs the
-  # artifact this job hands over.
+  # Builds the single unified unsigned LetsChat desktop package (Online + LAN + embedded host).
+  # It compiles third-party code (cargo, pnpm), so it has no Environment and no secret: nothing it
+  # runs can reach a signing key. `sign-desktop` signs the artifact this job hands over.
   desktop:
     needs: validate
     runs-on: windows-latest
-    strategy:
-      matrix:
-        edition: [lan, online]
     env:
-      EDITION: ${{ matrix.edition }}
       RELEASE_VERSION: ${{ needs.validate.outputs.version }}
       CARGO_TARGET_DIR: ${{ github.workspace }}/out/rust
       LANCHAT_UPDATER_PUBLIC_KEY: ${{ vars.LANCHAT_UPDATER_PUBLIC_KEY }}
@@ -83,20 +79,19 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($env:LANCHAT_UPDATER_PUBLIC_KEY) -or [string]::IsNullOrWhiteSpace($env:LANCHAT_ONLINE_UPDATER_PUBLIC_KEY)) { throw 'Desktop update public keys are missing' }
           if ($env:LANCHAT_UPDATER_PUBLIC_KEY.Trim() -eq $env:LANCHAT_ONLINE_UPDATER_PUBLIC_KEY.Trim()) { throw 'Desktop editions require distinct update signing keys' }
           if ($env:RELEASE_TAG -cmatch '-rc\.') {
-            "LANCHAT_UPDATER_ENDPOINT=https://github.com/DUSK1NG/LetsChat/releases/download/$env:RELEASE_TAG/latest-$env:EDITION-rc.json" >> $env:GITHUB_ENV
+            "LANCHAT_UPDATER_ENDPOINT=https://github.com/DUSK1NG/LetsChat/releases/download/$env:RELEASE_TAG/latest-online-rc.json" >> $env:GITHUB_ENV
           }
       - run: pnpm --dir frontend install --frozen-lockfile
-      - run: ./scripts/package-unified-release.ps1 -Edition $env:EDITION
+      - run: ./scripts/package-unified-release.ps1
       - name: Check LAN TLS
-        if: matrix.edition == 'lan'
         run: node scripts/p10-tls-acceptance.mjs out/desktop/lan-chat-server.exe
-      - run: ./scripts/package-installer.ps1 -Edition $env:EDITION -Version $env:RELEASE_VERSION
+      - run: ./scripts/package-installer.ps1 -Version $env:RELEASE_VERSION
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: desktop-build-${{ matrix.edition }}
+          name: desktop-build
           path: |
-            release/*.zip
-            release/*.exe
+            release/LetsChat-Windows-x64.zip
+            release/LetsChat-Setup-x64.exe
           if-no-files-found: error
 
   # Signs what `desktop` built. It never compiles the application: it installs the pinned signer,
@@ -134,7 +129,7 @@ jobs:
           node-version: 22
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: desktop-build-${{ matrix.edition }}
+          name: desktop-build
           path: release
       # The Android updater is signed with the Online key, so only that leg receives the APK.
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -165,14 +160,18 @@ jobs:
             [System.IO.File]::WriteAllText($keyFile, $env:TAURI_SIGNING_PRIVATE_KEY)
             $env:RELEASE_LAN_PRIVATE_KEY_PATH = $keyFile
             $env:RELEASE_ONLINE_PRIVATE_KEY_PATH = $keyFile
-            $installer = if ($env:EDITION -eq 'online') { 'LANChat-Online-Setup-x64.exe' } else { 'LANChat-Setup-x64.exe' }
-            $zip = if ($env:EDITION -eq 'online') { 'LANChat-Online-Windows-x64.zip' } else { 'LANChat-Desktop-Windows-x64.zip' }
-            # Both the installer and the portable zip are signed, so a user downloading either form
-            # gets a verifiable asset.
+            $installer = 'LetsChat-Setup-x64.exe'
+            $zip = 'LetsChat-Windows-x64.zip'
+            # Sign the unified installer under this edition's key so its manifest carries a valid
+            # signature. The Online leg owns the canonical detached `.sig` files for installer, zip,
+            # and APK; the LAN leg embeds its signature into `latest-lan[-rc].json` and drops the
+            # duplicate binary + `.sig` before upload so artifact merging never collides.
             node tools/release-signing/sign.mjs --file "release/$installer" --version $env:RELEASE_VERSION --edition $env:EDITION
             if ($LASTEXITCODE) { throw "Signing $installer failed ($LASTEXITCODE)" }
-            node tools/release-signing/sign.mjs --file "release/$zip" --version $env:RELEASE_VERSION --edition $env:EDITION
-            if ($LASTEXITCODE) { throw "Signing $zip failed ($LASTEXITCODE)" }
+            if ($env:EDITION -eq 'online') {
+              node tools/release-signing/sign.mjs --file "release/$zip" --version $env:RELEASE_VERSION --edition $env:EDITION
+              if ($LASTEXITCODE) { throw "Signing $zip failed ($LASTEXITCODE)" }
+            }
             if (Test-Path "release/lan-chat-server-linux-x86_64") {
               node tools/release-signing/sign.mjs --file "release/lan-chat-server-linux-x86_64" --version $env:RELEASE_VERSION --edition $env:EDITION
               if ($LASTEXITCODE) { throw "Signing the Linux server failed ($LASTEXITCODE)" }
@@ -187,7 +186,7 @@ jobs:
             # The phone updater verifies the APK against the Online key, so the Online leg signs it
             # and writes latest-android[-rc].json from that signature.
             if ($env:EDITION -eq 'online') {
-              node tools/release-signing/sign.mjs --file "release/LANChat-Android-arm64.apk" --version $env:RELEASE_VERSION --edition online
+              node tools/release-signing/sign.mjs --file "release/LetsChat-Android-arm64.apk" --version $env:RELEASE_VERSION --edition online
               if ($LASTEXITCODE) { throw "Signing the Android package failed ($LASTEXITCODE)" }
               node scripts/make-android-manifest.mjs $env:RELEASE_TAG release "docs/release-notes/v$env:RELEASE_VERSION.md"
               if ($LASTEXITCODE) { throw "Creating the Android manifest failed ($LASTEXITCODE)" }
@@ -200,6 +199,9 @@ jobs:
             if (-not (Test-Path $statement)) { throw "Release statement is missing: $statement" }
             node tools/release-signing/sign.mjs --file $statement --version $env:RELEASE_VERSION --edition $env:EDITION
             if ($LASTEXITCODE) { throw "Signing the release statement failed ($LASTEXITCODE)" }
+            if ($env:EDITION -eq 'lan') {
+              Remove-Item -LiteralPath "release/$installer", "release/$installer.sig", "release/$zip" -Force -ErrorAction SilentlyContinue
+            }
           } finally {
             Remove-Item -LiteralPath $keyFile -Force -ErrorAction SilentlyContinue
           }
@@ -207,11 +209,14 @@ jobs:
         with:
           name: desktop-${{ matrix.edition }}
           path: |
-            release/*.zip
-            release/*.exe
-            release/*.sig
+            release/LetsChat-Windows-x64.zip
+            release/LetsChat-Windows-x64.zip.sig
+            release/LetsChat-Setup-x64.exe
+            release/LetsChat-Setup-x64.exe.sig
+            release/LetsChat-Android-arm64.apk.sig
             release/latest-*.json
             release/release-*.json
+            release/release-*.json.sig
           if-no-files-found: error
 
   android:
@@ -263,11 +268,11 @@ jobs:
             "$apk" "$LANCHAT_ANDROID_CERT_SHA256" \
             "$ANDROID_HOME/build-tools/37.0.0/apksigner"
           mkdir -p release
-          cp "$apk" release/LANChat-Android-arm64.apk
+          cp "$apk" release/LetsChat-Android-arm64.apk
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: android-release
-          path: release/LANChat-Android-arm64.apk
+          path: release/LetsChat-Android-arm64.apk
           if-no-files-found: error
 
   linux-server:

@@ -20,7 +20,13 @@ import {
   verifyReleaseAssets
 } from '../verify-release-assets.mjs';
 import { checksumNames, createSums } from '../write-checksums.mjs';
-import { ANDROID_APK, androidManifestName, buildAndroidManifest } from '../updater-manifest.mjs';
+import {
+  ANDROID_APK,
+  DESKTOP_INSTALLER,
+  DESKTOP_ZIP,
+  androidManifestName,
+  buildAndroidManifest
+} from '../updater-manifest.mjs';
 import {
   DEFAULT_STATEMENT_DAYS,
   INSTALLERS,
@@ -41,8 +47,8 @@ const version = '1.4.1';
 const tag = `v${version}`;
 const EDITIONS = ['lan', 'online'];
 const ZIPS = {
-  lan: 'LANChat-Desktop-Windows-x64.zip',
-  online: 'LANChat-Online-Windows-x64.zip'
+  lan: DESKTOP_ZIP,
+  online: DESKTOP_ZIP
 };
 
 function tempLabel() {
@@ -74,9 +80,8 @@ function sign(directory, file, privateKey) {
 }
 
 /** Writes the updater manifest an edition's build job would publish, from the signed installer. */
-function writeManifest(directory, edition, keys) {
+function writeManifest(directory, edition, signature) {
   const installer = INSTALLERS[edition];
-  const signature = readFileSync(join(directory, `${installer}.sig`), 'utf8').trim();
   const size = readFileSync(join(directory, installer)).length;
   const manifest = {
     version,
@@ -164,14 +169,21 @@ function makeReleaseFixture({ skipZipSignature = false } = {}) {
     online: keypair(keyDirectory, 'online')
   };
 
-  for (const edition of EDITIONS) {
-    writeFileSync(join(directory, INSTALLERS[edition]), `${edition} installer bytes`);
-    writeFileSync(join(directory, ZIPS[edition]), `${edition} zip bytes`);
-    sign(directory, INSTALLERS[edition], keys[edition].privateKey);
-    if (!(edition === 'lan' && skipZipSignature)) {
-      sign(directory, ZIPS[edition], keys[edition].privateKey);
-    }
+  // Unified desktop installer + portable zip: LAN leg signs the installer into `latest-lan.json`,
+  // then Online leg writes the canonical detached `.sig` files for both installer and zip.
+  writeFileSync(join(directory, DESKTOP_INSTALLER), 'unified installer bytes');
+  writeFileSync(join(directory, DESKTOP_ZIP), 'unified zip bytes');
+
+  sign(directory, DESKTOP_INSTALLER, keys.lan.privateKey);
+  const lanInstallerSignature = readFileSync(join(directory, `${DESKTOP_INSTALLER}.sig`), 'utf8').trim();
+  rmSync(join(directory, `${DESKTOP_INSTALLER}.sig`));
+
+  sign(directory, DESKTOP_INSTALLER, keys.online.privateKey);
+  const onlineInstallerSignature = readFileSync(join(directory, `${DESKTOP_INSTALLER}.sig`), 'utf8').trim();
+  if (!skipZipSignature) {
+    sign(directory, DESKTOP_ZIP, keys.online.privateKey);
   }
+
   // Hashed-but-not-minisign'd assets that ride along in every release.
   writeFileSync(join(directory, ANDROID_APK), 'apk bytes');
   writeFileSync(join(directory, 'lan-chat-server-linux-x86_64'), 'server bytes');
@@ -180,10 +192,12 @@ function makeReleaseFixture({ skipZipSignature = false } = {}) {
   sign(directory, ANDROID_APK, keys.online.privateKey);
   const androidManifest = writeAndroidManifest(directory, keys);
 
-  const manifests = {};
+  const manifests = {
+    lan: writeManifest(directory, 'lan', lanInstallerSignature),
+    online: writeManifest(directory, 'online', onlineInstallerSignature)
+  };
   const statements = {};
   for (const edition of EDITIONS) {
-    manifests[edition] = writeManifest(directory, edition, keys);
     statements[edition] = writeStatement(directory, edition, keys);
   }
 
@@ -268,13 +282,13 @@ describe('verify-release-assets', { skip: ready ? false : 'run `cargo build -p l
 
   it('rejects an unsigned zip', () => {
     const fixture = makeReleaseFixture({ skipZipSignature: true });
-    assert.throws(verify(fixture), /资产未签名|签名/);
+    assert.throws(verify(fixture, { edition: 'online' }), /资产未签名|签名/);
   });
 
   it('rejects a tampered asset', () => {
     const fixture = makeReleaseFixture();
-    writeFileSync(join(fixture.directory, ZIPS.lan), 'tampered');
-    assert.throws(verify(fixture), /签名/);
+    writeFileSync(join(fixture.directory, ZIPS.online), 'tampered');
+    assert.throws(verify(fixture, { edition: 'online' }), /签名/);
   });
 
   it('rejects a signature from the other edition key', () => {
@@ -289,14 +303,14 @@ describe('verify-release-assets', { skip: ready ? false : 'run `cargo build -p l
     // Sign the same bytes under a different name, then plant that signature next to the real
     // asset: the crypto checks out but the trusted comment names the wrong file.
     const fixture = makeReleaseFixture();
-    const renamed = 'LANChat-Desktop-renamed.zip';
-    copyFileSync(join(fixture.directory, ZIPS.lan), join(fixture.directory, renamed));
-    sign(fixture.directory, renamed, fixture.keys.lan.privateKey);
+    const renamed = 'LetsChat-Windows-renamed.zip';
+    copyFileSync(join(fixture.directory, ZIPS.online), join(fixture.directory, renamed));
+    sign(fixture.directory, renamed, fixture.keys.online.privateKey);
     copyFileSync(
       join(fixture.directory, `${renamed}.sig`),
-      join(fixture.directory, `${ZIPS.lan}.sig`)
+      join(fixture.directory, `${ZIPS.online}.sig`)
     );
-    assert.throws(verify(fixture), /签名/);
+    assert.throws(verify(fixture, { edition: 'online' }), /签名/);
   });
 
   it('rejects a stale sums file', () => {
@@ -367,7 +381,7 @@ describe('verify-release-assets', { skip: ready ? false : 'run `cargo build -p l
     };
     writeFileSync(join(fixture.directory, 'latest-lan.json'), `${JSON.stringify(manifest)}\n`);
     resealSums(fixture.directory, fixture.keys);
-    assert.throws(verify(fixture), /manifest 中的签名/);
+    assert.throws(verify(fixture), /签名|manifest 中的签名/);
   });
 
   it('rejects a release statement that disagrees with the installer', () => {
@@ -442,7 +456,7 @@ describe('checksum manifest', () => {
   });
 
   it('covers the APK signature and the Android manifest', () => {
-    assert.ok(checksumNames('v1.4.1').includes('LANChat-Android-arm64.apk.sig'));
+    assert.ok(checksumNames('v1.4.1').includes('LetsChat-Android-arm64.apk.sig'));
     assert.ok(checksumNames('v1.4.1').includes('latest-android.json'));
     assert.ok(checksumNames('v1.4.1-rc.1').includes('latest-android-rc.json'));
     assert.ok(!checksumNames('v1.4.1-rc.1').includes('latest-android.json'));
@@ -467,8 +481,7 @@ describe('checksum manifest', () => {
         'SHA256SUMS',
         'SHA256SUMS.lan.sig',
         'SHA256SUMS.online.sig',
-        'LANChat-Desktop-Windows-x64.zip.sig',
-        'LANChat-Online-Windows-x64.zip.sig'
+        'LetsChat-Windows-x64.zip.sig'
       ];
       assert.doesNotThrow(() => assertNoUnexpectedAssets(new Set(published), tag));
       assert.throws(

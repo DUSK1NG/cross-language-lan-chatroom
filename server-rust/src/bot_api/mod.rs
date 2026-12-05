@@ -2293,4 +2293,232 @@ mod tests {
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", path.display()));
     }
+
+    #[tokio::test]
+    async fn concurrent_patch_stop_ws_disconnect_and_rate_limit_never_deadlock() {
+        let path = std::env::temp_dir().join(format!("lanchat-botconc-{}.db", Uuid::new_v4()));
+        let store = Store::open(&path).unwrap();
+        let alice = register(&path, "Alice", "a001");
+        let mut online_inner = Online::new(store, None, None);
+        let (tx_a, _rx_a) = mpsc::channel(256);
+        let id_a = Uuid::new_v4();
+        online_inner.register(id_a, alice, tx_a, true, true).unwrap();
+
+        let bot1 = online_inner
+            .store
+            .create_account_bot(
+                "a001",
+                AccountBotCreateRequest {
+                    bot_type: "dsh".into(),
+                    display_name: "并发压力机器人1".into(),
+                    permissions: BotPermissions {
+                        basic_chat: true,
+                        rich_media: true,
+                        room_actions: false,
+                    },
+                    ..AccountBotCreateRequest::default()
+                },
+            )
+            .unwrap();
+        let bot2 = online_inner
+            .store
+            .create_account_bot(
+                "a001",
+                AccountBotCreateRequest {
+                    bot_type: "dsh".into(),
+                    display_name: "并发压力机器人2".into(),
+                    permissions: BotPermissions {
+                        basic_chat: true,
+                        rich_media: false,
+                        room_actions: false,
+                    },
+                    ..AccountBotCreateRequest::default()
+                },
+            )
+            .unwrap();
+        let token1 = bot1.bot_token.clone();
+        let token2 = bot2.bot_token.clone();
+
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+        online_inner.set_bot_event_sink(Some(ev_tx));
+        let online = Arc::new(Mutex::new(online_inner));
+
+        let api_state = BotApiState::new(
+            Arc::clone(&online),
+            BotApiConfig {
+                rate_limit_per_window: 12,
+                rate_window: Duration::from_secs(60),
+                stream_idle_timeout: Duration::from_millis(40),
+                media_ttl_secs: 120,
+            },
+        )
+        .unwrap();
+        api_state.spawn_background(ev_rx);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_state = Arc::clone(&api_state);
+        let server_task = tokio::spawn(async move {
+            let _ = serve(listener, None, srv_state).await;
+        });
+
+        let swarm_result = timeout(Duration::from_secs(10), async {
+            let mut stream_ids = Vec::new();
+            for round in 0..4 {
+                let (st, _, body) = http_call(
+                    addr,
+                    "POST",
+                    "/bot/v1/messages",
+                    &token1,
+                    Some(&json!({"content": format!("stream-{round}"), "streaming": true}).to_string()),
+                )
+                .await;
+                if st == 200
+                    && let Some(id) = serde_json::from_slice::<Value>(&body)
+                        .ok()
+                        .and_then(|v| v["message_id"].as_str().map(str::to_owned))
+                {
+                    stream_ids.push(id);
+                }
+            }
+            assert!(!stream_ids.is_empty(), "at least one streaming message should be created");
+
+            // Concurrently hammer PATCH, /stop, abrupt WS connect+drop, stale watchdog, and rate-limited /me.
+            let patch_and_stop = {
+                let token1 = token1.clone();
+                let ids = stream_ids.clone();
+                tokio::spawn(async move {
+                    let mut handles = Vec::new();
+                    for (idx, msg_id) in ids.into_iter().enumerate() {
+                        for chunk in 0..3 {
+                            let tok = token1.clone();
+                            let id = msg_id.clone();
+                            handles.push(tokio::spawn(async move {
+                                let (code, _, _) = http_call(
+                                    addr,
+                                    "PATCH",
+                                    &format!("/bot/v1/messages/{id}"),
+                                    &tok,
+                                    Some(
+                                        &json!({
+                                            "content": format!(" chunk-{idx}-{chunk}"),
+                                            "append": true,
+                                            "done": chunk == 2
+                                        })
+                                        .to_string(),
+                                    ),
+                                )
+                                .await;
+                                assert!(matches!(code, 200 | 409 | 429), "unexpected PATCH status: {code}");
+                            }));
+                        }
+                        let tok = token1.clone();
+                        let id = msg_id.clone();
+                        handles.push(tokio::spawn(async move {
+                            let (code, _, _) = http_call(
+                                addr,
+                                "POST",
+                                &format!("/bot/v1/messages/{id}/stop"),
+                                &tok,
+                                None,
+                            )
+                            .await;
+                            assert!(matches!(code, 200 | 409 | 429), "unexpected stop status: {code}");
+                        }));
+                    }
+                    for h in handles {
+                        h.await.unwrap();
+                    }
+                })
+            };
+
+            let ws_churn = {
+                let token1 = token1.clone();
+                tokio::spawn(async move {
+                    for _ in 0..4 {
+                        if let Ok(mut ws_stream) = TcpStream::connect(addr).await {
+                            let upgrade = format!(
+                                "GET /bot/v1/ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nAuthorization: Bearer {token1}\r\n\r\n"
+                            );
+                            let _ = ws_stream.write_all(upgrade.as_bytes()).await;
+                            let mut buf = [0u8; 256];
+                            let _ = timeout(Duration::from_millis(200), ws_stream.read(&mut buf)).await;
+                            // Abrupt drop forces finalize_bot_streams to race with PATCH/stop.
+                            drop(ws_stream);
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+            };
+
+            let rate_limit_storm = {
+                let token2 = token2.clone();
+                tokio::spawn(async move {
+                    let mut ok_count = 0usize;
+                    let mut limited_count = 0usize;
+                    let mut handles = Vec::new();
+                    for _ in 0..20 {
+                        let tok = token2.clone();
+                        handles.push(tokio::spawn(async move {
+                            let (code, _, _) = http_call(addr, "GET", "/bot/v1/me", &tok, None).await;
+                            code
+                        }));
+                    }
+                    for h in handles {
+                        match h.await.unwrap() {
+                            200 => ok_count += 1,
+                            429 => limited_count += 1,
+                            other => panic!("unexpected /bot/v1/me status: {other}"),
+                        }
+                    }
+                    (ok_count, limited_count)
+                })
+            };
+
+            let watchdog_storm = {
+                let st = Arc::clone(&api_state);
+                tokio::spawn(async move {
+                    for _ in 0..10 {
+                        st.finalize_stale_streams();
+                        tokio::time::sleep(Duration::from_millis(8)).await;
+                    }
+                })
+            };
+
+            patch_and_stop.await.unwrap();
+            ws_churn.await.unwrap();
+            let (ok_count, limited_count) = rate_limit_storm.await.unwrap();
+            watchdog_storm.await.unwrap();
+            assert!(ok_count >= 1, "rate-limited bot should observe initial 200 responses");
+            assert!(limited_count >= 1, "rate-limited bot should trigger 429 cleanly under burst");
+
+            // Finalize any remaining streams and verify every created stream reached a terminal state.
+            api_state.finalize_bot_streams(&bot1.bot.bot_id);
+            for msg_id in &stream_ids {
+                let state_after: String = online
+                    .lock()
+                    .unwrap()
+                    .store
+                    .0
+                    .query_row(
+                        "SELECT stream_state FROM chat_messages WHERE message_id=?1",
+                        [msg_id],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert!(
+                    state_after == "done" || state_after == "interrupted",
+                    "stream {msg_id} stuck in non-terminal state: {state_after}"
+                );
+            }
+        })
+        .await;
+
+        server_task.abort();
+        swarm_result.expect("bot_api concurrent PATCH/stop/WS-disconnect/rate-limit stress test deadlocked");
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
 }

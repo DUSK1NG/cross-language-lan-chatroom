@@ -20,7 +20,7 @@ describe('motion gate', () => {
     expect(scaled(0.2)).toBe(0);
   });
 
-  it('honors OS prefers-reduced-motion: reduce by disabling motion and zeroing durations', () => {
+  it('honors OS prefers-reduced-motion: reduce when data-effects is unset', () => {
     const original = window.matchMedia.bind(window);
     vi.spyOn(window, 'matchMedia').mockImplementation((query) => ({
       ...original(query),
@@ -29,6 +29,18 @@ describe('motion gate', () => {
     expect(prefersReducedMotion()).toBe(true);
     expect(effectsDisabled()).toBe(true);
     expect(scaled(0.2)).toBe(0);
+  });
+
+  it('allows explicit data-effects=on to override OS prefers-reduced-motion: reduce', () => {
+    const original = window.matchMedia.bind(window);
+    vi.spyOn(window, 'matchMedia').mockImplementation((query) => ({
+      ...original(query),
+      matches: query === '(prefers-reduced-motion: reduce)'
+    }));
+    document.documentElement.dataset.effects = 'on';
+    expect(prefersReducedMotion()).toBe(true);
+    expect(effectsDisabled()).toBe(false);
+    expect(scaled(0.2)).toBe(0.2);
   });
 
   it('applies the native duration scale within safe bounds and mirrors it to CSS', () => {

@@ -9,10 +9,20 @@ export function prefersReducedMotion(): boolean {
     && window.matchMedia(REDUCED_MOTION_QUERY).matches;
 }
 
-/** Motion gate shared by CSS and Framer Motion for the performance profile and OS preference. */
+/**
+ * Motion gate shared by CSS, WAAPI, and Framer Motion.
+ * Once `App` resolves the user's motion preference (`system` / `on` / `off`) and writes
+ * `html[data-effects="on"|"off"]`, that explicit attribute wins so choosing "始终开启" is never
+ * silently killed by Windows' `prefers-reduced-motion: reduce`. When the attribute is unset (e.g.
+ * standalone tests), falls back to the OS preference.
+ */
 export function effectsDisabled(): boolean {
-  return (typeof document !== 'undefined' && document.documentElement.dataset.effects === 'off')
-    || prefersReducedMotion();
+  if (typeof document !== 'undefined') {
+    const mode = document.documentElement.dataset.effects;
+    if (mode === 'off') return true;
+    if (mode === 'on') return false;
+  }
+  return prefersReducedMotion();
 }
 
 /** Spec easing and durations, in seconds for Framer Motion. */
@@ -54,5 +64,5 @@ export function useEffectsDisabled(): boolean {
     observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-effects'] });
     return () => observer.disconnect();
   }, [reduced]);
-  return off || reduced;
+  return off;
 }

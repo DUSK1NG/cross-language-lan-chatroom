@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { AlertTriangle, CheckCircle2, Settings, Upload } from 'lucide-react';
+import { AlertTriangle, ArrowLeftRight, CheckCircle2, Globe, Settings, Upload, Wifi } from 'lucide-react';
 
 import { createCommand } from '../bridge/chatBridge';
 import type { BridgeState, ChatBridgeClient, ConnectionApprovalRequest, MemberSummary, MessageItem } from '../bridge/types';
@@ -22,6 +22,7 @@ import { toggleConversationMuted, useAppSettings } from '../state/appSettings';
 import { Avatar } from '../components/ui/avatar';
 import { Button } from '../components/ui/button';
 import { IconButton } from '../components/ui/icon-button';
+import { DropdownMenu, type MenuItem } from '../components/ui/menu';
 import type { CommandFeedbackProps } from '../components/CommandFeedback';
 import { useHotkeys } from '../hooks/useHotkeys';
 import { compactQuery, narrowQuery, useMediaQuery } from '../hooks/useMediaQuery';
@@ -33,6 +34,7 @@ type WorkspacePageProps = {
   state: BridgeState;
   onSettings?: () => void;
   onReconnect?: () => void;
+  onSwitchMode?: (target: 'online' | 'lan' | 'mode') => void;
   theme?: 'dark' | 'light';
   /** Drafts owned by the shell, so leaving this page does not throw the text away. */
   drafts?: Record<string, string>;
@@ -41,6 +43,7 @@ type WorkspacePageProps = {
 
 type OutboxItem = {
   id: string;
+  pendingCommandId?: string;
   conversationKey: string;
   kind: 'room' | 'group' | 'dm';
   target: string;
@@ -49,6 +52,8 @@ type OutboxItem = {
   time: string;
   createdAt: string;
 };
+
+const FLUSH_TIMEOUT_MS = 15_000;
 
 function currentClockTime() {
   const now = new Date();
@@ -71,13 +76,16 @@ function onResult(bridge: ChatBridgeClient, id: string, handle: (ok: boolean, me
  * Three-column workspace (spec §2): conversation list (260–420px, resizable) · chat ·
  * optional 340px info panel. <900px the panel overlays; <700px list and chat alternate.
  */
-export function WorkspacePage({ bridge, state, onSettings, onReconnect, theme = 'dark', drafts: shellDrafts, onDraftChange }: WorkspacePageProps) {
+export function WorkspacePage({ bridge, state, onSettings, onReconnect, onSwitchMode, theme = 'dark', drafts: shellDrafts, onDraftChange }: WorkspacePageProps) {
   const narrow = useMediaQuery(narrowQuery);
   const compact = useMediaQuery(compactQuery);
   const [sidebarWidth, setSidebarWidth] = useSidebarWidth();
   const [phoneView, setPhoneView] = useState<'list' | 'chat'>('list');
   const online = state.edition === 'online';
   const [filter, setFilter] = useState<ConversationFilter>(online ? 'all' : 'rooms');
+  useEffect(() => {
+    setFilter(online ? 'all' : 'rooms');
+  }, [online]);
   const [groupTools, setGroupTools] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -90,6 +98,8 @@ export function WorkspacePage({ bridge, state, onSettings, onReconnect, theme = 
   const [outbox, setOutbox] = useState<OutboxItem[]>([]);
   const outboxSeq = useRef(0);
   const flushingIds = useRef(new Set<string>());
+  const flushTimers = useRef(new Map<string, number>());
+  const flushDeferredIds = useRef(new Set<string>());
   const [dragging, setDragging] = useState(false);
   const sendAnchor = useRef<HTMLFormElement>(null);
 
@@ -133,7 +143,11 @@ export function WorkspacePage({ bridge, state, onSettings, onReconnect, theme = 
   const [adminPending, setAdminPending] = useState(false);
   const [adminFeedback, setAdminFeedback] = useState(idle);
   const subscriptions = useRef(new Set<() => void>());
-  useEffect(() => () => { subscriptions.current.forEach((unsubscribe) => unsubscribe()); }, []);
+  useEffect(() => () => {
+    subscriptions.current.forEach((unsubscribe) => unsubscribe());
+    flushTimers.current.forEach((timer) => window.clearTimeout(timer));
+    flushTimers.current.clear();
+  }, []);
   const track = (unsubscribe: () => void) => {
     subscriptions.current.add(unsubscribe);
     return () => { subscriptions.current.delete(unsubscribe); unsubscribe(); };
@@ -337,10 +351,40 @@ export function WorkspacePage({ bridge, state, onSettings, onReconnect, theme = 
     setOutbox((current) => current.filter((item) => item.id !== commandId));
   }, []);
 
-  // Automatically flush offline queued messages in FIFO order once connected.
+  // Clear per-connection-cycle deferred retry flags whenever connection leaves connected.
+  useEffect(() => {
+    if (state.connection.phase !== 'connected') {
+      flushDeferredIds.current.clear();
+    }
+  }, [state.connection.phase]);
+
+  // Prune any outbox item once the server push with matching messageId has already arrived.
+  useEffect(() => {
+    if (outbox.length === 0 || state.activeMessages.length === 0) return;
+    const arrivedIds = new Set(state.activeMessages.map((msg) => msg.messageId));
+    const matched = outbox.filter((item) => item.conversationKey === key
+      && (arrivedIds.has(item.id) || (item.pendingCommandId ? arrivedIds.has(item.pendingCommandId) : false)));
+    if (matched.length === 0) return;
+    const matchedIds = new Set(matched.map((item) => item.id));
+    for (const id of matchedIds) {
+      flushingIds.current.delete(id);
+      flushDeferredIds.current.delete(id);
+      const timer = flushTimers.current.get(id);
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+        flushTimers.current.delete(id);
+      }
+    }
+    setOutbox((current) => current.filter((item) => !matchedIds.has(item.id)));
+  }, [key, outbox, state.activeMessages]);
+
+  // Automatically flush offline queued messages in FIFO order once connected,
+  // with a 15s timeout recovery so mid-flush disconnects never wedge flushingIds.
   useEffect(() => {
     if (state.connection.phase !== 'connected') return;
-    const waiting = outbox.filter((item) => item.deliveryState === 'waiting' && !flushingIds.current.has(item.id));
+    const waiting = outbox.filter((item) => item.deliveryState === 'waiting'
+      && !flushingIds.current.has(item.id)
+      && !flushDeferredIds.current.has(item.id));
     if (waiting.length === 0) return;
     for (const item of waiting) {
       flushingIds.current.add(item.id);
@@ -349,14 +393,33 @@ export function WorkspacePage({ bridge, state, onSettings, onReconnect, theme = 
         : item.kind === 'group'
           ? createCommand('chat.sendGroup', { groupId: item.target, content: item.content })
           : createCommand('chat.sendPrivate', { targetUserCode: item.target, content: item.content });
-      setOutbox((current) => current.map((entry) => (entry.id === item.id ? { ...entry, deliveryState: 'queued' } : entry)));
+      setOutbox((current) => current.map((entry) => (entry.id === item.id
+        ? { ...entry, pendingCommandId: command.id, deliveryState: 'queued' }
+        : entry)));
+      const clearTimer = () => {
+        const timer = flushTimers.current.get(item.id);
+        if (timer !== undefined) {
+          window.clearTimeout(timer);
+          flushTimers.current.delete(item.id);
+        }
+      };
       const stop = track(onResult(bridge, command.id, (ok) => {
+        clearTimer();
         stop();
         flushingIds.current.delete(item.id);
+        if (!ok) flushDeferredIds.current.add(item.id);
         setOutbox((current) => (ok
           ? current.filter((entry) => entry.id !== item.id)
           : current.map((entry) => (entry.id === item.id ? { ...entry, deliveryState: 'waiting' } : entry))));
       }));
+      const timer = window.setTimeout(() => {
+        flushTimers.current.delete(item.id);
+        stop();
+        if (!flushingIds.current.delete(item.id)) return;
+        flushDeferredIds.current.add(item.id);
+        setOutbox((current) => current.map((entry) => (entry.id === item.id ? { ...entry, deliveryState: 'waiting' } : entry)));
+      }, FLUSH_TIMEOUT_MS);
+      flushTimers.current.set(item.id, timer);
       bridge.dispatch(command);
     }
   }, [bridge, outbox, state.connection.phase]);
@@ -364,17 +427,24 @@ export function WorkspacePage({ bridge, state, onSettings, onReconnect, theme = 
   const timelineState = useMemo(() => {
     const activePending = outbox.filter((item) => item.conversationKey === key);
     if (activePending.length === 0) return state;
-    const pendingItems: MessageItem[] = activePending.map((item) => ({
-      messageId: item.id,
-      displayName: state.identity.displayName,
-      userCode: state.identity.userCode,
-      time: item.time,
-      createdAt: item.createdAt,
-      content: item.content,
-      selfMessage: true,
-      systemMessage: false,
-      deliveryState: item.deliveryState
-    }));
+    const seenIds = new Set(state.activeMessages.map((msg) => msg.messageId));
+    const pendingItems: MessageItem[] = [];
+    for (const item of activePending) {
+      if (seenIds.has(item.id) || (item.pendingCommandId && seenIds.has(item.pendingCommandId))) continue;
+      seenIds.add(item.id);
+      pendingItems.push({
+        messageId: item.id,
+        displayName: state.identity.displayName,
+        userCode: state.identity.userCode,
+        time: item.time,
+        createdAt: item.createdAt,
+        content: item.content,
+        selfMessage: true,
+        systemMessage: false,
+        deliveryState: item.deliveryState
+      });
+    }
+    if (pendingItems.length === 0) return state;
     return { ...state, activeMessages: [...state.activeMessages, ...pendingItems] };
   }, [key, outbox, state]);
 
@@ -422,7 +492,7 @@ export function WorkspacePage({ bridge, state, onSettings, onReconnect, theme = 
             onSettings={onSettings} onConnectionApprovals={() => setApprovalsOpen(true)} onManageRoom={openManage}
             canManageRoom={canManageRoom && Boolean(activeRoom)} onSelected={selectFromList}
             mutedKeys={mutedKeys} onToggleMute={handleToggleMute} searchFocusToken={searchFocusToken}
-            footer={<IdentityCard state={state} onSettings={onSettings} />} />
+            footer={<IdentityCard state={state} onSettings={onSettings} onSwitchMode={onSwitchMode} />} />
           {!narrow && <ResizeHandle width={sidebarWidth} onWidthChange={setSidebarWidth} />}
         </div>
       )}
@@ -500,27 +570,72 @@ export function WorkspacePage({ bridge, state, onSettings, onReconnect, theme = 
   );
 }
 
-/** The local identity and connection state at the foot of the conversation list. */
-function IdentityCard({ state, onSettings }: { state: BridgeState; onSettings?: () => void }) {
+/** The local identity, active mode pill, and connection state at the foot of the conversation list. */
+function IdentityCard({ state, onSettings, onSwitchMode }: {
+  state: BridgeState;
+  onSettings?: () => void;
+  onSwitchMode?: (target: 'online' | 'lan' | 'mode') => void;
+}) {
   const connected = state.connection.phase === 'connected';
+  const online = state.edition === 'online';
+  const isLanHost = !online && (state.sessionRole === 'lan-host' || state.identity.admin);
+  const modeLabel = online ? '在线模式' : (isLanHost ? '局域网 · 房主' : '局域网 · 成员');
   // The banner above the messages carries the detailed reconnect text; the card only names the phase.
   const status = connected ? state.connection.statusText
     : state.connection.phase === 'reconnecting' || state.connection.phase === 'connecting' ? '连接中…' : '未连接';
+  const modeItems: MenuItem[] = onSwitchMode ? [
+    {
+      label: online ? '切换到局域网模式' : '切换到在线模式',
+      icon: online ? <Wifi /> : <Globe />,
+      onSelect: () => onSwitchMode(online ? 'lan' : 'online')
+    },
+    {
+      label: '返回连接方式选择',
+      icon: <ArrowLeftRight />,
+      onSelect: () => onSwitchMode('mode')
+    }
+  ] : [];
   return (
-    <div data-testid="identity-card" className="flex h-[52px] shrink-0 items-center gap-2.5 border-t border-divider px-3">
-      <Avatar name={state.identity.displayName} seed={state.identity.userCode} size={28} online={connected} />
-      <span className="flex min-w-0 flex-1 flex-col justify-center leading-tight">
-        <strong className="truncate text-body font-medium text-ink">{state.identity.displayName}
-          <span className="num font-normal text-ink-3"> #{state.identity.userCode}</span>
-        </strong>
-        <small className={cn('mt-0.5 flex items-center gap-1 truncate text-small', connected ? 'text-ink-3' : 'text-warning')}>
-          {connected
-            ? <CheckCircle2 size={12} aria-hidden="true" className="shrink-0 text-online" />
-            : <AlertTriangle size={12} aria-hidden="true" className="shrink-0 text-warning" />}
-          <span className="truncate">{status}{state.identity.admin ? ' · 管理员' : ''}</span>
-        </small>
-      </span>
-      {onSettings && <IconButton label="设置" size="sm" onClick={onSettings} tooltip="设置" ><Settings size={18} aria-hidden="true" /></IconButton>}
+    <div data-testid="identity-card" className="flex shrink-0 flex-col border-t border-divider">
+      <div className="flex items-center justify-between gap-2 px-3 pt-2">
+        {onSwitchMode ? (
+          <DropdownMenu
+            trigger={
+              <button
+                type="button"
+                aria-label={`当前模式：${modeLabel}，点击切换`}
+                data-testid="mode-pill"
+                className="press inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-full border border-divider bg-bg px-2.5 py-0.5 text-[11px] font-medium text-ink-2 transition-colors hover:bg-hover hover:text-ink"
+              >
+                {online ? <Globe size={11} aria-hidden="true" className="shrink-0 text-accent-text" /> : <Wifi size={11} aria-hidden="true" className="shrink-0 text-accent-text" />}
+                <span className="truncate">{modeLabel}</span>
+                <ArrowLeftRight size={10} aria-hidden="true" className="shrink-0 text-ink-3" />
+              </button>
+            }
+            items={modeItems}
+          />
+        ) : (
+          <span data-testid="mode-pill" className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-divider bg-bg px-2.5 py-0.5 text-[11px] font-medium text-ink-2">
+            {online ? <Globe size={11} aria-hidden="true" className="shrink-0 text-accent-text" /> : <Wifi size={11} aria-hidden="true" className="shrink-0 text-accent-text" />}
+            <span className="truncate">{modeLabel}</span>
+          </span>
+        )}
+      </div>
+      <div className="flex h-[50px] items-center gap-2.5 px-3">
+        <Avatar name={state.identity.displayName} seed={state.identity.userCode} size={28} online={connected} />
+        <span className="flex min-w-0 flex-1 flex-col justify-center leading-tight">
+          <strong className="truncate text-body font-medium text-ink">{state.identity.displayName}
+            <span className="num font-normal text-ink-3"> #{state.identity.userCode}</span>
+          </strong>
+          <small className={cn('mt-0.5 flex items-center gap-1 truncate text-small', connected ? 'text-ink-3' : 'text-warning')}>
+            {connected
+              ? <CheckCircle2 size={12} aria-hidden="true" className="shrink-0 text-online" />
+              : <AlertTriangle size={12} aria-hidden="true" className="shrink-0 text-warning" />}
+            <span className="truncate">{status}{state.identity.admin ? ' · 管理员' : ''}</span>
+          </small>
+        </span>
+        {onSettings && <IconButton label="设置" size="sm" onClick={onSettings} tooltip="设置"><Settings size={18} aria-hidden="true" /></IconButton>}
+      </div>
     </div>
   );
 }

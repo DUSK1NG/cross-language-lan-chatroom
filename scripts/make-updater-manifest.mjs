@@ -11,7 +11,14 @@ import {
   statementName,
   statementWindow
 } from './updater-statement.mjs';
-import { DEFAULT_MIRROR_PREFIX, buildManifest, plainNotes, releaseNotesPath } from './updater-manifest.mjs';
+import {
+  DEFAULT_MIRROR_PREFIX,
+  DESKTOP_INSTALLER,
+  DESKTOP_ZIP,
+  buildManifest,
+  plainNotes,
+  releaseNotesPath
+} from './updater-manifest.mjs';
 
 const [tag, directory, notesArgument, edition] = process.argv.slice(2);
 const release = /^v(\d+\.\d+\.\d+)(-rc\.[1-9]\d*)?$/.exec(tag ?? '');
@@ -21,9 +28,9 @@ if (!release || !directory || !['lan', 'online'].includes(edition)) {
 const [, version, candidate] = release;
 if (checkVersions() !== version) throw new Error(`标签 ${tag} 与工作区版本不一致`);
 
-const installer = edition === 'online' ? 'LANChat-Online-Setup-x64.exe' : 'LANChat-Setup-x64.exe';
-const zip = edition === 'online' ? 'LANChat-Online-Windows-x64.zip' : 'LANChat-Desktop-Windows-x64.zip';
-const product = edition === 'online' ? 'LetsChat' : 'LAN Chat';
+const installer = DESKTOP_INSTALLER;
+const zip = DESKTOP_ZIP;
+const product = 'LetsChat';
 const metadata = JSON.parse(execFileSync('powershell.exe', ['-NoProfile', '-Command',
   '$v = (Get-Item -LiteralPath $env:LANCHAT_INSTALLER_PATH).VersionInfo; @{version=$v.ProductVersion.Trim();product=$v.ProductName.Trim()} | ConvertTo-Json -Compress'
 ], { encoding: 'utf8', env: { ...process.env, LANCHAT_INSTALLER_PATH: path.resolve(directory, installer) } }));

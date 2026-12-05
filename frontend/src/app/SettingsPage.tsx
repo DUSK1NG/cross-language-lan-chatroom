@@ -3,7 +3,8 @@ import { ArrowLeft, Bell, Bot, Info, Palette, Shield, Sparkles, UserRound } from
 
 import { createCommand } from '../bridge/chatBridge';
 import type { BridgeState, ChatBridgeClient } from '../bridge/types';
-import { accentPresets, saveAppSettings, useAppSettings, type AccentPreset, type AppSettings, type BubbleMotion, type NewTextMotion, type ScrollMotion, type SizePreference, type ThemePreference } from '../state/appSettings';
+import { accentPresets, saveAppSettings, useAppSettings, type AccentPreset, type AppSettings, type BubbleMotion, type MotionPreference, type NewTextMotion, type ScrollMotion, type SizePreference, type ThemePreference } from '../state/appSettings';
+import { usePrefersReducedMotion } from '../lib/motion';
 import { currentRelease } from '../changelog/releaseNotes';
 import { LChatMark } from '../components/brand/LChatBrand';
 import { Avatar } from '../components/ui/avatar';
@@ -41,6 +42,9 @@ const messageSizeOptions: { value: SizePreference; label: string }[] = [
 const bubbleRadiusOptions: { value: SizePreference; label: string }[] = [
   { value: 'small', label: '小圆角' }, { value: 'medium', label: '标准' }, { value: 'large', label: '大圆角' }
 ];
+const motionPreferenceOptions: { value: MotionPreference; label: string }[] = [
+  { value: 'system', label: '跟随系统' }, { value: 'on', label: '始终开启' }, { value: 'off', label: '关闭' }
+];
 const newTextOptions: { value: NewTextMotion; label: string }[] = [
   { value: 'fade', label: '淡入' }, { value: 'instant', label: '直接出现' }
 ];
@@ -56,6 +60,7 @@ const modeLabels: Record<string, string> = { Automatic: '自动', High: '高性�
 /** Settings (spec §10): category list on the left, the chosen category on the right. */
 export function SettingsPage({ bridge, state, onBack, onShowReleaseNotes }: SettingsPageProps) {
   const settings = useAppSettings();
+  const systemReducedMotion = usePrefersReducedMotion();
   const [category, setCategory] = useState<Category>('account');
   const update = <K extends keyof typeof settings>(key: K, value: (typeof settings)[K]) => saveAppSettings({ ...settings, [key]: value });
   const current = categories.find((item) => item.id === category) ?? categories[0];
@@ -109,6 +114,14 @@ export function SettingsPage({ bridge, state, onBack, onShowReleaseNotes }: Sett
                 </Row>
               </Group>
               <Group title="动效">
+                <Row
+                  label="动效偏好"
+                  hint={settings.motionPreference === 'system' && systemReducedMotion
+                    ? '当前系统已开启“减弱动态效果”，可切换到“始终开启”以恢复全套动效。'
+                    : '默认跟随系统“减弱动态效果”设置；选择“始终开启”可在应用内强制恢复全套动效。'}
+                >
+                  <SegmentedRadio label="动效偏好" value={settings.motionPreference} onValueChange={(value) => update('motionPreference', value)} options={motionPreferenceOptions} />
+                </Row>
                 <Row label="新文字淡入">
                   <SegmentedRadio label="新文字淡入" value={settings.newText} onValueChange={(value) => update('newText', value)} options={newTextOptions} />
                 </Row>
@@ -138,16 +151,16 @@ export function SettingsPage({ bridge, state, onBack, onShowReleaseNotes }: Sett
               </>
             )}
             {category === 'about' && (
-              <Group title={state.edition === 'online' ? 'LetsChat' : 'LAN Chat'}>
+              <Group title="LetsChat">
                 <div className="flex items-center gap-4 px-4 py-4">
                   <LChatMark className="size-12 shrink-0" />
                   <span className="flex min-w-0 flex-1 flex-col">
-                    <strong className="text-name font-semibold">{state.edition === 'online' ? 'LetsChat' : 'LAN Chat'} {currentRelease.version}</strong>
+                    <strong className="text-name font-semibold">LetsChat {currentRelease.version}</strong>
                     <small className="text-small text-ink-2">{currentRelease.codename} · {currentRelease.date}</small>
                   </span>
                   {onShowReleaseNotes && <Button variant="secondary" onClick={onShowReleaseNotes}><Sparkles size={16} aria-hidden="true" />版本说明</Button>}
                 </div>
-                <DesktopUpdatePanel edition={state.edition} />
+                <DesktopUpdatePanel edition="online" />
               </Group>
             )}
           </div>

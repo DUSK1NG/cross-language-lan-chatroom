@@ -113,13 +113,21 @@ def buildRust = tasks.register('buildRustTransport', Exec) {
         def mac = org.gradle.internal.os.OperatingSystem.current().isMacOsX()
         def host = windows ? 'windows-x86_64' : mac ? 'darwin-x86_64' : 'linux-x86_64'
         def clang = new File(ndk, "toolchains/llvm/prebuilt/${host}/bin/clang" + (windows ? '.exe' : ''))
-        environment 'CARGO_TARGET_DIR', rustTarget.get().asFile.absolutePath
+        def customTarget = providers.environmentVariable('LANCHAT_ANDROID_RUST_TARGET').orNull
+        def targetDir = (customTarget != null && !customTarget.trim().isEmpty())
+                ? new File(customTarget.trim())
+                : rustTarget.get().asFile
+        environment 'CARGO_TARGET_DIR', targetDir.absolutePath
         environment 'CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER', clang.absolutePath
         environment 'CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS', '-C link-arg=--target=aarch64-linux-android28'
     }
     doLast {
+        def customTarget = providers.environmentVariable('LANCHAT_ANDROID_RUST_TARGET').orNull
+        def targetDir = (customTarget != null && !customTarget.trim().isEmpty())
+                ? new File(customTarget.trim())
+                : rustTarget.get().asFile
         copy {
-            from rustTarget.get().file('aarch64-linux-android/release/liblanchat_transport.so')
+            from new File(targetDir, 'aarch64-linux-android/release/liblanchat_transport.so')
             into rustJni.get().dir('arm64-v8a')
         }
     }

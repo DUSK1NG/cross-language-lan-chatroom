@@ -13,7 +13,6 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
-#[cfg(feature = "online")]
 mod astrbot;
 mod migration;
 #[cfg(all(windows, feature = "desktop-updater"))]
@@ -105,11 +104,6 @@ fn ensure_web_url(url: &Url) -> Result<()> {
 }
 
 fn main() {
-    let edition = if cfg!(feature = "online") {
-        Edition::Online
-    } else {
-        Edition::Lan
-    };
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
@@ -123,7 +117,6 @@ fn main() {
             chat_state,
             chat_dispatch,
             chat_open_url,
-            #[cfg(feature = "online")]
             astrbot::astrbot_settings,
             #[cfg(all(windows, feature = "desktop-updater"))]
             updates::check_desktop_update,
@@ -146,7 +139,6 @@ fn main() {
             }
         })
         .setup(move |app| {
-            let name = migration::edition_display_name(edition);
             let base = if cfg!(windows) {
                 std::env::var_os("LOCALAPPDATA")
                     .map(PathBuf::from)
@@ -154,7 +146,8 @@ fn main() {
             } else {
                 app.path().local_data_dir()?
             };
-            let data = migration::resolve_edition_data_dir(&base, edition)?;
+            let (data, instance_lock) = migration::prepare_unified_data_dir(&base)?;
+            app.manage(instance_lock);
             let host = data.join("host");
             let executable = std::env::current_exe()?;
             let directory = executable.parent().expect("executable directory");
@@ -164,7 +157,7 @@ fn main() {
                 "lan-chat-server"
             });
             app.manage(Arc::new(Client::new(
-                edition,
+                Edition::Online,
                 data,
                 host,
                 server,
@@ -173,7 +166,7 @@ fn main() {
             let window = app
                 .get_webview_window("main")
                 .expect("main window declared in Tauri configuration");
-            window.set_title(name)?;
+            window.set_title(migration::PRODUCT_NAME)?;
             window.show()?;
             Ok(())
         })

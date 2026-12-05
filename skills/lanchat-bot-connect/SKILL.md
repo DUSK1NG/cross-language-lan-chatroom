@@ -1,11 +1,11 @@
 ---
 name: lanchat-bot-connect
-description: Connects AI agents and bots (DSH 大肥鱼, AstrBot, or custom Open Bots) to a LetsChat / LAN Chat online server via account-scoped Bot credentials and the Open Bot API (/bot/v1/ws + /bot/v1/*).
+description: Connects AI agents and bots (DSH 大肥鱼, AstrBot, or custom Open Bots) to a LetsChat online server via account-scoped Bot credentials and the Open Bot API (/bot/v1/ws + /bot/v1/*).
 ---
 
-# LetsChat / LAN Chat Bot 接入指南
+# LetsChat Bot 接入指南
 
-本技能用于将外部 Agent、DSH（大肥鱼）、AstrBot 或通用开放 Bot 安全接入 LetsChat / LAN Chat 在线服务端。
+本技能用于将外部 Agent、DSH（大肥鱼）、AstrBot 或通用开放 Bot 安全接入 LetsChat 在线服务端。
 
 ## 1. 在客户端创建独立账号 Bot
 

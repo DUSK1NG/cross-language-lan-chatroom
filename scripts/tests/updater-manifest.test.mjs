@@ -134,7 +134,7 @@ describe('android manifest', () => {
 
   it('describes the APK for the android-arm64 target with both download links', () => {
     const manifest = buildAndroidManifest(android);
-    const official = 'https://github.com/DUSK1NG/LetsChat/releases/download/v1.4.9/LANChat-Android-arm64.apk';
+    const official = 'https://github.com/DUSK1NG/LetsChat/releases/download/v1.4.9/LetsChat-Android-arm64.apk';
     const platform = manifest.platforms['android-arm64'];
 
     assert.deepEqual(Object.keys(manifest.platforms), ['android-arm64']);
@@ -195,5 +195,53 @@ describe('v2.0.0 LetsChat release notes and official/mirror manifests', () => {
     const officialLan = 'https://github.com/DUSK1NG/LetsChat/releases/download/v2.0.0/LANChat-Setup-x64.exe';
     assert.equal(lan.platforms['windows-x86_64-lan'].url, officialLan);
     assert.equal(lan.platforms['windows-x86_64-lan'].mirror_url, `${DEFAULT_MIRROR_PREFIX}${officialLan}`);
+  });
+});
+
+describe('v2.0.1 LetsChat release notes and unified official/mirror manifests', () => {
+  it('extracts plain-language user notes from docs/release-notes/v2.0.1.md and points both manifests at LetsChat-Setup-x64.exe', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const { fileURLToPath } = await import('node:url');
+    const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+    const notesPath = path.join(root, releaseNotesPath('2.0.1'));
+    const raw = fs.readFileSync(notesPath, 'utf8');
+    const notes = plainNotes(raw);
+
+    assert.match(notes, /LetsChat/);
+    assert.match(notes, /合二为一/);
+    assert.match(notes, /动效/);
+    assert.match(notes, /工具栏|离线重发/);
+    assert.doesNotMatch(notes, /升级与安装说明/, 'plainNotes must extract only the ## 更新说明 section');
+
+    const officialExe = 'https://github.com/DUSK1NG/LetsChat/releases/download/v2.0.1/LetsChat-Setup-x64.exe';
+    for (const edition of ['online', 'lan']) {
+      const manifest = buildManifest({
+        tag: 'v2.0.1',
+        version: '2.0.1',
+        edition,
+        installer: 'LetsChat-Setup-x64.exe',
+        signature: 'c2lnbmF0dXJl',
+        size: 4096,
+        notes,
+        keyId: '0123456789abcdef',
+        now: new Date('2026-12-05T14:00:00Z')
+      });
+      assert.equal(manifest.platforms[`windows-x86_64-${edition}`].url, officialExe);
+      assert.equal(manifest.platforms[`windows-x86_64-${edition}`].mirror_url, `${DEFAULT_MIRROR_PREFIX}${officialExe}`);
+    }
+
+    const androidManifest = buildAndroidManifest({
+      tag: 'v2.0.1',
+      version: '1.4.9',
+      signature: apkSignature,
+      size: 8192,
+      notes,
+      keyId: '0123456789abcdef',
+      now: new Date('2026-12-05T14:00:00Z')
+    });
+    const officialApk = 'https://github.com/DUSK1NG/LetsChat/releases/download/v2.0.1/LetsChat-Android-arm64.apk';
+    assert.equal(androidManifest.platforms['android-arm64'].url, officialApk);
+    assert.equal(androidManifest.platforms['android-arm64'].mirror_url, `${DEFAULT_MIRROR_PREFIX}${officialApk}`);
   });
 });

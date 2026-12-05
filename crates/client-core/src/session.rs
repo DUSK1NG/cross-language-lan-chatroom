@@ -214,6 +214,7 @@ pub(crate) fn connection_failure(error: &anyhow::Error) -> serde_json::Value {
 }
 
 pub struct Login {
+    pub edition: Edition,
     pub form: ConnectionForm,
     pub password: String,
     /// 房主给的四位入房码；登录成功后清掉，重连不再重复提交。
@@ -246,7 +247,7 @@ impl Client {
             login.form.tls_server_name.is_empty() || login.form.tls_server_name == "localhost",
             "TLS 证书名称无效"
         );
-        if self.edition == Edition::Online {
+        if login.edition == Edition::Online {
             ensure!(
                 (8..=72).contains(&login.password.len())
                     && (!login.register || !login.form.user_code.is_empty()),
@@ -282,11 +283,17 @@ impl Client {
         };
 
         let _lifecycle = self.lifecycle.lock().await;
-        self.stop_session().await?;
+        self.stop_session_for(login.edition).await?;
         let mut state = self.state.lock().expect("client state");
+        state.edition = login.edition;
+        state.is_local_host = login.host;
         state.generation = Some(generation);
         state.phase = "connecting";
-        state.status = "正在建立 TLS 连接…";
+        state.status = if login.host {
+            "正在启动本地服务…"
+        } else {
+            "正在建立 TLS 连接…"
+        };
         let client = self.clone();
         let connection = network.clone();
         let (shutdown, stopped) = oneshot::channel();
@@ -321,9 +328,29 @@ impl Client {
             match startup {
                 Ok((process, token)) => {
                     login.password.clear();
+                    {
+                        let mut state = self.state.lock().expect("client state");
+                        if state.generation == Some(network.generation) {
+                            state.host_port_busy = false;
+                            state.status = "正在校验证书…";
+                            self.publish(&state);
+                        }
+                    }
                     Some((process, token))
                 }
                 Err(error) => {
+                    let text = format!("{error:#}");
+                    let lower = text.to_ascii_lowercase();
+                    if lower.contains("address already in use")
+                        || lower.contains("10048")
+                        || text.contains("端口")
+                        || text.contains("仅允许使用一次")
+                    {
+                        let mut state = self.state.lock().expect("client state");
+                        if state.generation == Some(network.generation) {
+                            state.host_port_busy = true;
+                        }
+                    }
                     self.session_error(network.generation, &error);
                     return;
                 }
@@ -433,7 +460,15 @@ impl Client {
         let mut stream =
             lan_chat_transport::connect(&form.server_ip, form.server_port, name, certificate)
                 .await?;
-        let message = if self.edition == Edition::Online {
+        if login.host {
+            let mut state = self.state.lock().expect("client state");
+            if state.generation == Some(network.generation) {
+                state.status = "正在进入大厅…";
+                self.publish(&state);
+            }
+        }
+        let device_secret = self.device_secret_for(login.edition);
+        let message = if login.edition == Edition::Online {
             let register = login.register && !*previously_connected;
             Message {
                 kind: if register {
@@ -468,7 +503,7 @@ impl Client {
                 kind: "login".into(),
                 username: form.username.clone(),
                 user_code: form.user_code.clone(),
-                device_secret: self.device_secret.clone(),
+                device_secret: device_secret.to_owned(),
                 join_code: login.join_code.clone(),
                 host_session_token: host_token.into(),
                 capabilities: vec![
@@ -519,7 +554,7 @@ impl Client {
             response.content
         );
         ensure!(
-            self.edition != Edition::Online
+            login.edition != Edition::Online
                 || response
                     .capabilities
                     .iter()
@@ -548,7 +583,7 @@ impl Client {
             let mut state = self.state.lock().expect("client state");
             ensure!(state.generation == Some(network.generation), TransportLost);
             // A reachable server must not be dropped just because the address could not be saved.
-            save_error = self.save_connection(form).err();
+            save_error = self.save_connection(login.edition, form).err();
             state.identity = response.clone();
             state.phase = "connected";
             state.status = if save_error.is_some() {
@@ -558,7 +593,11 @@ impl Client {
             };
             state.reconnect = 0;
             state.saved = form.clone();
-            if reconnecting && self.edition == Edition::Online {
+            match login.edition {
+                Edition::Online => state.saved_online = form.clone(),
+                Edition::Lan => state.saved_lan = form.clone(),
+            }
+            if reconnecting && login.edition == Edition::Online {
                 state.histories.retain(|key, _| !key.starts_with("group:"));
                 state.unread.retain(|key, _| !key.starts_with("group:"));
                 state.group_before.clear();
@@ -595,8 +634,8 @@ impl Client {
                 .as_ref()
                 .is_some_and(|session| session.has(E2EE_DM_TEXT));
             (
-                self.edition == Edition::Lan || has_group || has_dm,
-                self.edition == Edition::Online && has_dm,
+                login.edition == Edition::Lan || has_group || has_dm,
+                login.edition == Edition::Online && has_dm,
             )
         };
         if e2ee_enabled {
@@ -608,7 +647,7 @@ impl Client {
                 .user_code
                 .clone();
             let mls_identity = if online_dm_multidevice {
-                let dev_tag = &crate::checksum(self.device_secret.as_bytes())[..8];
+                let dev_tag = &crate::checksum(device_secret.as_bytes())[..8];
                 format!("{}#pc-{dev_tag}", identity_code.trim().to_ascii_lowercase())
             } else {
                 identity_code.trim().to_ascii_lowercase()
@@ -619,9 +658,9 @@ impl Client {
                 if guard.is_none() {
                     let (loaded, reset) = Cryptography::load_or_init(
                         &self.dir,
-                        self.edition,
+                        login.edition,
                         &mls_identity,
-                        &self.device_secret,
+                        device_secret,
                     )?;
                     was_reset = reset;
                     *guard = Some(loaded);
@@ -649,7 +688,7 @@ impl Client {
                 ..Message::default()
             })?;
         }
-        if self.edition == Edition::Online {
+        if login.edition == Edition::Online {
             network.send(Message {
                 kind: "dm_contacts".into(),
                 ..Message::default()
@@ -700,7 +739,7 @@ impl Client {
             let state = self.state.lock().expect("client state");
             if let Some(conversation) = &state.active {
                 if reconnecting
-                    && self.edition == Edition::Lan
+                    && login.edition == Edition::Lan
                     && conversation.kind == "room"
                     && conversation.id != "lobby"
                 {

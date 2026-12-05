@@ -7,18 +7,25 @@
 // SHA256SUMS, and cross-checks the updater manifest's version, URL and size against the assets.
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { checksumNames } from './write-checksums.mjs';
 import { keyIdFromPublicKey, readStatement, statementName } from './updater-statement.mjs';
-import { ANDROID_APK, ANDROID_TARGET, androidManifestName } from './updater-manifest.mjs';
+import {
+  ANDROID_APK,
+  ANDROID_TARGET,
+  DESKTOP_INSTALLER,
+  DESKTOP_ZIP,
+  androidManifestName
+} from './updater-manifest.mjs';
 
 const EDITIONS = ['lan', 'online'];
 const DESKTOP = {
-  lan: { installer: 'LANChat-Setup-x64.exe', zip: 'LANChat-Desktop-Windows-x64.zip' },
-  online: { installer: 'LANChat-Online-Setup-x64.exe', zip: 'LANChat-Online-Windows-x64.zip' }
+  lan: { installer: DESKTOP_INSTALLER, zip: DESKTOP_ZIP },
+  online: { installer: DESKTOP_INSTALLER, zip: DESKTOP_ZIP }
 };
 
 export function parseArgs(argv) {
@@ -147,7 +154,8 @@ export function expectedReleaseFiles(tag) {
   return new Set([
     ...checksumNames(tag),
     'SHA256SUMS',
-    ...EDITIONS.flatMap((edition) => [`SHA256SUMS.${edition}.sig`, `${DESKTOP[edition].zip}.sig`])
+    ...EDITIONS.map((edition) => `SHA256SUMS.${edition}.sig`),
+    `${DESKTOP_ZIP}.sig`
   ]);
 }
 
@@ -168,25 +176,28 @@ export function verifyReleaseAssets({ releaseDir, edition, verifier, publicKey, 
   const releaseTag = tag ?? `v${version}`;
 
   const required = [DESKTOP[edition].installer, DESKTOP[edition].zip];
-  // Linux server, backup tool and Android APK also ship in every edition's release. The APK is
-  // pinned by certificate and all of them are covered by the signed SHA256SUMS, so they are
-  // hashed but not individually minisign'd (v1.4 shipped them exactly like this).
-  const hashed = ['lan-chat-server-linux-x86_64', 'lan-chat-backup-linux-x86_64', 'LANChat-Android-arm64.apk']
+  // Linux server, backup tool and Android APK also ship in every release.
+  const hashed = ['lan-chat-server-linux-x86_64', 'lan-chat-backup-linux-x86_64', ANDROID_APK]
     .filter((name) => present.has(name));
 
   for (const name of required) {
     if (!present.has(name)) throw new Error(`缺少资产: ${name}`);
     if (statSync(join(releaseDir, name)).size <= 0) throw new Error(`资产为空: ${name}`);
-    const signature = join(releaseDir, `${name}.sig`);
-    if (!present.has(`${name}.sig`)) throw new Error(`资产未签名: ${name}`);
-    verifySignature({
-      verifier,
-      publicKey,
-      signature,
-      file: join(releaseDir, name),
-      version,
-      name
-    });
+    // The unified desktop installer and portable zip carry canonical `.sig` files signed by the
+    // Online key. The LAN key signs the same unified installer into `latest-lan[-rc].json` (verified
+    // below against the LAN public key) so both keys never overwrite a single `.sig` filename.
+    if (edition === 'online') {
+      const signature = join(releaseDir, `${name}.sig`);
+      if (!present.has(`${name}.sig`)) throw new Error(`资产未签名: ${name}`);
+      verifySignature({
+        verifier,
+        publicKey,
+        signature,
+        file: join(releaseDir, name),
+        version,
+        name
+      });
+    }
   }
 
   // Only the Online key signs the Android update path, so only its verification pass checks it.
@@ -245,9 +256,30 @@ export function verifyReleaseAssets({ releaseDir, edition, verifier, publicKey, 
     || !platform.mirror_url.endsWith(platform.url)) {
     throw new Error(`manifest 缺少镜像链接，或镜像链接没有指向 ${platform.url}`);
   }
-  const signature = readFileSync(join(releaseDir, `${installer}.sig`), 'utf8').trim();
-  if (platform.signature !== signature) {
-    throw new Error('manifest 中的签名与安装器签名文件不一致');
+  if (edition === 'online') {
+    const signature = readFileSync(join(releaseDir, `${installer}.sig`), 'utf8').trim();
+    if (platform.signature !== signature) {
+      throw new Error('manifest 中的签名与安装器签名文件不一致');
+    }
+  } else {
+    if (typeof platform.signature !== 'string' || !platform.signature.trim()) {
+      throw new Error('manifest 缺少安装器签名');
+    }
+    const tempDir = mkdtempSync(join(tmpdir(), 'letschat-lan-sig-'));
+    try {
+      const tempSig = join(tempDir, `${installer}.sig`);
+      writeFileSync(tempSig, `${platform.signature.trim()}\n`, 'utf8');
+      verifySignature({
+        verifier,
+        publicKey,
+        signature: tempSig,
+        file: join(releaseDir, installer),
+        version,
+        name: installer
+      });
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   }
 
   // The release statement is the document clients trust for `version`, `floor` and integrity.

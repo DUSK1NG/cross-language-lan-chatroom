@@ -225,7 +225,9 @@ describe('release workflow edition isolation', () => {
     const names = checksumNames('v1.4.1');
     assert.ok(names.includes('lan-chat-server-linux-x86_64'));
     assert.ok(names.includes('lan-chat-backup-linux-x86_64'));
-    assert.ok(names.includes('LANChat-Android-arm64.apk'));
+    assert.ok(names.includes('LetsChat-Android-arm64.apk'));
+    assert.ok(names.includes('LetsChat-Setup-x64.exe'));
+    assert.ok(names.includes('LetsChat-Windows-x64.zip'));
   });
 });
 
@@ -261,7 +263,7 @@ describe('release workflow privilege separation', () => {
     assert.ok(!build.includes('secrets.'), 'the desktop build job must not read any secret');
     assert.ok(!/^\s+environment:/m.test(build), 'the desktop build job must not resolve an Environment');
     const signing = job('sign-desktop');
-    assert.match(signing, /name: desktop-build-\$\{\{ matrix\.edition \}\}/);
+    assert.match(signing, /name: desktop-build\b/);
     assert.match(signing, /finally \{\s*Remove-Item -LiteralPath \$keyFile/, 'the key file must go in a finally block');
     assert.ok(!/exit \$LASTEXITCODE/.test(signing.slice(signing.indexOf('try {'))), 'exit would skip cleanup; throw instead');
   });

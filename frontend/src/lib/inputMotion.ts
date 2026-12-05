@@ -134,7 +134,7 @@ function motionForField(field: TextField, animateText: boolean, animateCaret: bo
   const blinkCaret = () => {
     blink?.cancel();
     blink = undefined;
-    if (scaled(1) <= 0 || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    if (scaled(1) <= 0) return;
     blink = caret.animate(
       [{ opacity: 1 }, { opacity: 1, offset: 0.5 }, { opacity: 0, offset: 0.5 }, { opacity: 0 }],
       { duration: 1060, delay: 500, iterations: Infinity }
@@ -224,33 +224,38 @@ function motionForField(field: TextField, animateText: boolean, animateCaret: bo
 
   const events = new AbortController();
   const signal = events.signal;
-  for (const event of ['input', 'selectionchange', 'select', 'scroll', 'compositionend']) field.addEventListener(event, schedule, { signal });
+  for (const event of ['input', 'selectionchange', 'select', 'keyup', 'click', 'scroll', 'compositionend']) field.addEventListener(event, schedule, { signal });
+  document.addEventListener('selectionchange', () => {
+    if (document.activeElement === field) schedule();
+  }, { signal });
   document.addEventListener('scroll', schedule, { capture: true, signal });
   window.addEventListener('resize', schedule, { signal });
   document.addEventListener('animationend', schedule, { signal });
-  const resize = new ResizeObserver(schedule);
-  const visibility = new IntersectionObserver(([entry]) => {
-    inView = entry.isIntersecting;
-    const { boundingClientRect: box, intersectionRect: visible } = entry;
-    overlay.style.clipPath = !inView || entry.intersectionRatio === 1 ? '' : 'inset('
-      + (visible.top - box.top) + 'px ' + (box.right - visible.right) + 'px '
-      + (box.bottom - visible.bottom) + 'px ' + (visible.left - box.left) + 'px)';
-    schedule();
-  }, { threshold: [0, 0.25, 0.5, 0.75, 1] });
+  const resize = typeof ResizeObserver === 'function' ? new ResizeObserver(schedule) : null;
+  const visibility = typeof IntersectionObserver === 'function'
+    ? new IntersectionObserver(([entry]) => {
+        inView = entry.isIntersecting;
+        const { boundingClientRect: box, intersectionRect: visible } = entry;
+        overlay.style.clipPath = !inView || entry.intersectionRatio === 1 ? '' : 'inset('
+          + (visible.top - box.top) + 'px ' + (box.right - visible.right) + 'px '
+          + (box.bottom - visible.bottom) + 'px ' + (visible.left - box.left) + 'px)';
+        schedule();
+      }, { threshold: [0, 0.25, 0.5, 0.75, 1] })
+    : null;
   const mutations = new MutationObserver(schedule);
-  resize.observe(field);
-  visibility.observe(field);
+  resize?.observe(field);
+  visibility?.observe(field);
   mutations.observe(field, { attributes: true, attributeFilter: ['value'], subtree: true, characterData: true, childList: true });
   previous = field.type === 'password' ? '•'.repeat(field.value.length) : field.value;
   update(false);
 
   return () => {
     events.abort();
-    resize.disconnect();
-    visibility.disconnect();
+    resize?.disconnect();
+    visibility?.disconnect();
     mutations.disconnect();
     cancelAnimationFrame(frame);
-    overlay.getAnimations({ subtree: true }).forEach((animation) => animation.cancel());
+    overlay.getAnimations?.({ subtree: true }).forEach((animation) => animation.cancel());
     field.style.setProperty('color', inlineColor, inlineColorPriority);
     field.style.setProperty('caret-color', inlineCaret, inlineCaretPriority);
     overlay.remove();
@@ -261,14 +266,12 @@ function motionForField(field: TextField, animateText: boolean, animateCaret: bo
 export function useInputMotion(animateText: boolean, animateCaret: boolean) {
   useEffect(() => {
     if (!animateText && !animateCaret) return;
-    const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
-    const forcedColors = matchMedia('(forced-colors: active)');
+    const forcedColors = typeof window.matchMedia === 'function' ? window.matchMedia('(forced-colors: active)') : null;
     let stop: (() => void) | undefined;
     const focus = (node: EventTarget | null) => {
       stop?.();
-      const textMotion = animateText && !reducedMotion.matches;
-      stop = (textMotion || animateCaret) && !forcedColors.matches && activeField(node) && node.clientWidth
-        ? motionForField(node, textMotion, animateCaret)
+      stop = (animateText || animateCaret) && !forcedColors?.matches && activeField(node) && node.clientWidth
+        ? motionForField(node, animateText, animateCaret)
         : undefined;
     };
     const refresh = () => {
@@ -282,8 +285,7 @@ export function useInputMotion(animateText: boolean, animateCaret: boolean) {
     document.addEventListener('focusout', () => focus(null), { signal });
     window.addEventListener('focus', refresh, { signal });
     window.addEventListener('blur', () => focus(null), { signal });
-    reducedMotion.addEventListener('change', refresh, { signal });
-    forcedColors.addEventListener('change', refresh, { signal });
+    forcedColors?.addEventListener?.('change', refresh, { signal });
     refresh();
     return () => { events.abort(); stop?.(); };
   }, [animateText, animateCaret]);
