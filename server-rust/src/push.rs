@@ -2,7 +2,10 @@ use std::{
     fs,
     io::{BufReader, Cursor},
     path::Path,
-    sync::mpsc::{SyncSender, sync_channel},
+    sync::{
+        Arc, Mutex, PoisonError,
+        mpsc::{SyncSender, sync_channel},
+    },
     thread,
     time::Duration,
 };
@@ -29,6 +32,7 @@ const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const RELAY_PROJECT: &str = "lan-chat-9125d";
 const MAX_RESPONSE: u64 = 16 * 1024;
 const MAX_TOKENS_PER_ACCOUNT: i64 = 8;
+const PUSH_WORKERS: usize = 4;
 
 pub struct Push(SyncSender<Notification>);
 
@@ -54,14 +58,25 @@ struct AccessToken {
     expires_in: i64,
 }
 
+enum TokenSigner {
+    Rsa { email: String, key: Box<RsaKeyPair> },
+    #[cfg(test)]
+    TestStatic,
+}
+
+enum SendOutcome {
+    Delivered,
+    DeadToken,
+    Unauthorized,
+}
+
 struct Gateway {
     client: Agent,
-    email: String,
-    key: RsaKeyPair,
+    signer: TokenSigner,
     token_url: String,
     send_url: String,
     relay_secret: Option<String>,
-    token: Option<(i64, String)>,
+    token: Mutex<Option<(i64, String)>>,
 }
 
 impl Push {
@@ -71,18 +86,16 @@ impl Push {
         account: &Path,
         relay: Option<(&str, &Path)>,
     ) -> Result<Self> {
-        let mut gateway = Gateway::open(account, relay)?;
+        let gateway = Arc::new(Gateway::open(account, relay)?);
         migrate(store)?;
         let db = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         db.busy_timeout(Duration::from_secs(5))?;
-        let (sender, receiver) = sync_channel::<Notification>(256);
-        thread::Builder::new().name("fcm".into()).spawn(move || {
-            while let Ok(message) = receiver.recv() {
-                if let Err(error) = gateway.notify(&db, &message) {
-                    eprintln!("FCM notification failed: {error:#}");
-                }
-            }
-        })?;
+        db.pragma_update(None, "foreign_keys", "ON")?;
+        let sender = spawn_workers(
+            Arc::new(Mutex::new(db)),
+            PUSH_WORKERS,
+            move |message, token| gateway.send(message, token),
+        )?;
         Ok(Self(sender))
     }
 
@@ -207,72 +220,118 @@ impl Gateway {
             .into();
         Ok(Self {
             client,
-            email: credentials.client_email,
-            key,
+            signer: TokenSigner::Rsa {
+                email: credentials.client_email,
+                key: Box::new(key),
+            },
             token_url,
             send_url,
             relay_secret,
-            token: None,
+            token: Mutex::new(None),
         })
     }
 
-    fn access_token(&mut self) -> Result<&str> {
+    #[cfg(test)]
+    fn for_test(token_url: String, send_url: String, initial: Option<(i64, String)>) -> Self {
+        let client = Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(15)))
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .build()
+            .into();
+        Self {
+            client,
+            signer: TokenSigner::TestStatic,
+            token_url,
+            send_url,
+            relay_secret: None,
+            token: Mutex::new(initial),
+        }
+    }
+
+    fn access_token(&self) -> Result<String> {
+        let mut guard = self.token.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Utc::now().timestamp();
-        if self
-            .token
-            .as_ref()
-            .is_none_or(|(expiry, _)| now + 30 >= *expiry)
+        if let Some((expiry, token)) = guard.as_ref()
+            && now + 30 < *expiry
         {
-            let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256","typ":"JWT"}"#);
-            let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({
-                "iss": self.email, "aud": TOKEN_URL, "iat": now, "exp": now + 3600,
-                "scope": "https://www.googleapis.com/auth/firebase.messaging"
-            }))?);
-            let mut assertion = format!("{header}.{payload}");
-            let mut signature = vec![0; self.key.public().modulus_len()];
-            self.key
-                .sign(
+            return Ok(token.clone());
+        }
+        let assertion = match &self.signer {
+            TokenSigner::Rsa { email, key } => {
+                let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256","typ":"JWT"}"#);
+                let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({
+                    "iss": email, "aud": TOKEN_URL, "iat": now, "exp": now + 3600,
+                    "scope": "https://www.googleapis.com/auth/firebase.messaging"
+                }))?);
+                let mut assertion = format!("{header}.{payload}");
+                let mut signature = vec![0; key.public().modulus_len()];
+                key.sign(
                     &RSA_PKCS1_SHA256,
                     &SystemRandom::new(),
                     assertion.as_bytes(),
                     &mut signature,
                 )
                 .map_err(|_| anyhow::anyhow!("签署 Firebase OAuth JWT 失败"))?;
-            assertion.push('.');
-            assertion.push_str(&URL_SAFE_NO_PAD.encode(signature));
-            let mut request = self.client.post(&self.token_url);
-            if let Some(secret) = &self.relay_secret {
-                request = request.header("X-Relay-Secret", secret);
+                assertion.push('.');
+                assertion.push_str(&URL_SAFE_NO_PAD.encode(signature));
+                assertion
             }
-            let mut response = request.send_form([
-                ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
-                ("assertion", assertion.as_str()),
-            ])?;
-            ensure!(
-                response.status() == StatusCode::OK,
-                "FCM OAuth HTTP {}",
-                response.status().as_u16()
-            );
-            let token: AccessToken = response
-                .body_mut()
-                .with_config()
-                .limit(MAX_RESPONSE)
-                .read_json()?;
-            ensure!(
-                !token.access_token.is_empty() && (1..=3600).contains(&token.expires_in),
-                "FCM OAuth 响应无效"
-            );
-            self.token = Some((now + token.expires_in, token.access_token));
+            #[cfg(test)]
+            TokenSigner::TestStatic => "test-jwt".into(),
+        };
+        let mut request = self.client.post(&self.token_url);
+        if let Some(secret) = &self.relay_secret {
+            request = request.header("X-Relay-Secret", secret);
         }
-        Ok(&self.token.as_ref().expect("access token refreshed").1)
+        let mut response = request.send_form([
+            ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
+            ("assertion", assertion.as_str()),
+        ])?;
+        ensure!(
+            response.status() == StatusCode::OK,
+            "FCM OAuth HTTP {}",
+            response.status().as_u16()
+        );
+        let token: AccessToken = response
+            .body_mut()
+            .with_config()
+            .limit(MAX_RESPONSE)
+            .read_json()?;
+        ensure!(
+            !token.access_token.is_empty() && (1..=3600).contains(&token.expires_in),
+            "FCM OAuth 响应无效"
+        );
+        let value = token.access_token;
+        *guard = Some((now + token.expires_in, value.clone()));
+        Ok(value)
     }
 
-    fn notify(&mut self, store: &Connection, message: &Notification) -> Result<()> {
-        deliver(store, message, |token| self.send(message, token))
+    fn invalidate_token(&self, stale: &str) {
+        let mut guard = self.token.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.as_ref().is_some_and(|(_, current)| current == stale) {
+            *guard = None;
+        }
     }
 
-    fn send(&mut self, message: &Notification, token: &str) -> Result<bool> {
-        let authorization = format!("Bearer {}", self.access_token()?);
+    fn send(&self, message: &Notification, token: &str) -> Result<bool> {
+        let mut bearer = self.access_token()?;
+        for attempt in 0..2 {
+            match self.send_once(message, token, &bearer)? {
+                SendOutcome::Delivered => return Ok(false),
+                SendOutcome::DeadToken => return Ok(true),
+                SendOutcome::Unauthorized if attempt == 0 => {
+                    self.invalidate_token(&bearer);
+                    bearer = self.access_token()?;
+                }
+                SendOutcome::Unauthorized => bail!("FCM HTTP 401"),
+            }
+        }
+        unreachable!("loop returns on attempt 1")
+    }
+
+    fn send_once(&self, message: &Notification, token: &str, bearer: &str) -> Result<SendOutcome> {
+        let authorization = format!("Bearer {bearer}");
         let mut request = self
             .client
             .post(&self.send_url)
@@ -296,7 +355,10 @@ impl Gateway {
         }}))?;
         let status = response.status();
         if status == StatusCode::OK {
-            return Ok(false);
+            return Ok(SendOutcome::Delivered);
+        }
+        if status == StatusCode::UNAUTHORIZED {
+            return Ok(SendOutcome::Unauthorized);
         }
         if matches!(status, StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND) {
             let result: Value = response
@@ -305,11 +367,47 @@ impl Gateway {
                 .limit(MAX_RESPONSE)
                 .read_json()?;
             if dead_token(status, &result) {
-                return Ok(true);
+                return Ok(SendOutcome::DeadToken);
             }
         }
         bail!("FCM HTTP {}", status.as_u16())
     }
+}
+
+fn spawn_workers<F>(
+    db: Arc<Mutex<Connection>>,
+    worker_count: usize,
+    send: F,
+) -> Result<SyncSender<Notification>>
+where
+    F: Fn(&Notification, &str) -> Result<bool> + Send + Sync + 'static,
+{
+    let (sender, receiver) = sync_channel::<Notification>(256);
+    let receiver = Arc::new(Mutex::new(receiver));
+    let send = Arc::new(send);
+    for index in 0..worker_count.max(1) {
+        let receiver = Arc::clone(&receiver);
+        let db = Arc::clone(&db);
+        let send = Arc::clone(&send);
+        thread::Builder::new()
+            .name(format!("fcm-{index}"))
+            .spawn(move || {
+                loop {
+                    let message = {
+                        let guard = receiver.lock().unwrap_or_else(PoisonError::into_inner);
+                        guard.recv()
+                    };
+                    let Ok(message) = message else {
+                        break;
+                    };
+                    if let Err(error) = deliver_concurrent(&db, &message, |tok| send(&message, tok))
+                    {
+                        eprintln!("FCM notification failed: {error:#}");
+                    }
+                }
+            })?;
+    }
+    Ok(sender)
 }
 
 fn migrate(store: &Connection) -> Result<()> {
@@ -331,33 +429,58 @@ fn migrate(store: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn lookup_tokens(store: &Connection, message: &Notification) -> Result<Vec<String>> {
+    let mut statement = store.prepare(
+        "SELECT token FROM online_push_devices WHERE user_code=?1 AND (?2 IS NULL OR EXISTS (
+            SELECT 1 FROM online_group_members g JOIN chat_messages c
+              ON c.kind='online_group' AND c.conversation_key=g.group_id AND c.id>g.joined_after
+            WHERE g.user_code=?1 AND g.group_id=?2 AND c.sender_code=?3 AND c.message_id=?4 AND c.recalled=0
+         ))",
+    )?;
+    Ok(statement
+        .query_map(
+            params![
+                message.recipient,
+                message.group_id,
+                message.sender,
+                message.message_id
+            ],
+            |row| row.get::<_, String>(0),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// 并发安全投递：查表与删失效令牌时才短持数据库锁，HTTP 发送完全在锁外执行。
+fn deliver_concurrent(
+    db: &Mutex<Connection>,
+    message: &Notification,
+    mut send: impl FnMut(&str) -> Result<bool>,
+) -> Result<()> {
+    let tokens = {
+        let store = db.lock().unwrap_or_else(PoisonError::into_inner);
+        lookup_tokens(&store, message)?
+    };
+    for token in tokens {
+        match send(&token) {
+            Ok(true) => {
+                let store = db.lock().unwrap_or_else(PoisonError::into_inner);
+                delete_token(&store, &token, &message.recipient)?;
+            }
+            Ok(false) => {}
+            Err(error) => eprintln!("FCM push failed: {error:#}"),
+        }
+    }
+    Ok(())
+}
+
 /// 逐个令牌发送；`send` 返回 true 表示 FCM 判定该令牌失效，随即删除。
+#[cfg(test)]
 fn deliver(
     store: &Connection,
     message: &Notification,
     mut send: impl FnMut(&str) -> Result<bool>,
 ) -> Result<()> {
-    let tokens = {
-        let mut statement = store.prepare(
-                "SELECT token FROM online_push_devices WHERE user_code=?1 AND (?2 IS NULL OR EXISTS (
-                    SELECT 1 FROM online_group_members g JOIN chat_messages c
-                      ON c.kind='online_group' AND c.conversation_key=g.group_id AND c.id>g.joined_after
-                    WHERE g.user_code=?1 AND g.group_id=?2 AND c.sender_code=?3 AND c.message_id=?4 AND c.recalled=0
-                 ))",
-            )?;
-        statement
-            .query_map(
-                params![
-                    message.recipient,
-                    message.group_id,
-                    message.sender,
-                    message.message_id
-                ],
-                |row| row.get::<_, String>(0),
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    for token in tokens {
+    for token in lookup_tokens(store, message)? {
         match send(&token) {
             Ok(true) => delete_token(store, &token, &message.recipient)?,
             Ok(false) => {}
@@ -564,5 +687,203 @@ mod tests {
             .expect("发送");
         }
         assert_eq!(sent, vec![("bob", token(0))]);
+    }
+
+    fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+        use std::io::Read;
+
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 1024];
+        let header_end = loop {
+            let n = stream.read(&mut chunk).expect("read header");
+            assert!(n > 0, "unexpected EOF reading HTTP headers");
+            raw.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&raw[..header_end]);
+        let content_length: usize = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while raw.len() < header_end + content_length {
+            let n = stream.read(&mut chunk).expect("read body");
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&chunk[..n]);
+        }
+        String::from_utf8_lossy(&raw).into_owned()
+    }
+
+    #[test]
+    fn unauthorized_fcm_response_refreshes_token_and_retries_once() {
+        use std::{
+            io::Write,
+            net::{Shutdown, TcpListener},
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            },
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("addr");
+        let token_hits = Arc::new(AtomicUsize::new(0));
+        let send_hits = Arc::new(AtomicUsize::new(0));
+        let t_hits = token_hits.clone();
+        let s_hits = send_hits.clone();
+        let server = thread::spawn(move || {
+            for stream in listener.incoming().take(3) {
+                let mut stream = stream.expect("accept");
+                let req = read_http_request(&mut stream);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.starts_with("POST /token ") {
+                    let count = t_hits.fetch_add(1, Ordering::SeqCst) + 1;
+                    let body =
+                        format!(r#"{{"access_token":"tok-refreshed-{count}","expires_in":3600}}"#);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    stream.write_all(resp.as_bytes()).expect("write token");
+                } else if first_line.starts_with("POST /send ") {
+                    let count = s_hits.fetch_add(1, Ordering::SeqCst) + 1;
+                    let has_refreshed = req.contains("Bearer tok-refreshed-1");
+                    let (status, body) = if count == 1 {
+                        ("401 Unauthorized", r#"{"error":{"code":401}}"#)
+                    } else if has_refreshed {
+                        ("200 OK", r#"{"name":"ok"}"#)
+                    } else {
+                        ("401 Unauthorized", r#"{"error":{"code":401}}"#)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    stream.write_all(resp.as_bytes()).expect("write send");
+                }
+                let _ = stream.flush();
+                let _ = stream.shutdown(Shutdown::Write);
+            }
+        });
+
+        let gateway = Gateway::for_test(
+            format!("http://{addr}/token"),
+            format!("http://{addr}/send"),
+            Some((Utc::now().timestamp() + 3600, "tok-1".into())),
+        );
+        let dead = gateway
+            .send(&direct("alice"), &token(0))
+            .expect("401 should refresh token and succeed on retry");
+        assert!(!dead);
+        server.join().expect("server thread");
+        assert_eq!(token_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(send_hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn persistent_401_fails_after_single_retry() {
+        use std::{
+            io::Write,
+            net::{Shutdown, TcpListener},
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            },
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("addr");
+        let send_hits = Arc::new(AtomicUsize::new(0));
+        let s_hits = send_hits.clone();
+        let server = thread::spawn(move || {
+            for stream in listener.incoming().take(3) {
+                let mut stream = stream.expect("accept");
+                let req = read_http_request(&mut stream);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.starts_with("POST /token ") {
+                    let body = r#"{"access_token":"tok-fresh","expires_in":3600}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    stream.write_all(resp.as_bytes()).expect("write token");
+                } else {
+                    s_hits.fetch_add(1, Ordering::SeqCst);
+                    let body = r#"{"error":{"code":401}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    stream.write_all(resp.as_bytes()).expect("write send");
+                }
+                let _ = stream.flush();
+                let _ = stream.shutdown(Shutdown::Write);
+            }
+        });
+
+        let gateway = Gateway::for_test(
+            format!("http://{addr}/token"),
+            format!("http://{addr}/send"),
+            Some((Utc::now().timestamp() + 3600, "tok-old".into())),
+        );
+        let err = gateway
+            .send(&direct("alice"), &token(0))
+            .expect_err("persistent 401 must fail after retry");
+        assert!(format!("{err:#}").contains("401"));
+        server.join().expect("server thread");
+        assert_eq!(send_hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn worker_pool_delivers_concurrently_without_head_of_line_blocking() {
+        use std::sync::{Arc, Mutex, mpsc};
+
+        let dir = TempDir::new();
+        let store = open(&dir);
+        register(&store, "alice", &token(0));
+        register(&store, "bob", &token(1));
+        let db = Arc::new(Mutex::new(store.0));
+
+        let (alice_entered_tx, alice_entered_rx) = mpsc::channel();
+        let (release_alice_tx, release_alice_rx) = mpsc::channel();
+        let release_alice_rx = Arc::new(Mutex::new(release_alice_rx));
+        let (bob_done_tx, bob_done_rx) = mpsc::channel();
+
+        let sender = spawn_workers(db, PUSH_WORKERS, move |notification, _tok| {
+            if notification.recipient == "alice" {
+                let _ = alice_entered_tx.send(());
+                release_alice_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("bob must finish and unblock alice");
+            } else if notification.recipient == "bob" {
+                let _ = bob_done_tx.send(());
+            }
+            Ok(false)
+        })
+        .expect("spawn push workers");
+
+        sender.send(direct("alice")).expect("enqueue alice");
+        alice_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("alice started");
+        sender.send(direct("bob")).expect("enqueue bob");
+        bob_done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("bob must complete while alice is still blocked");
+        release_alice_tx.send(()).expect("release alice");
     }
 }
