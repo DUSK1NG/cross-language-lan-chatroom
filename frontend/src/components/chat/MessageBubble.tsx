@@ -1,5 +1,5 @@
 import { memo, useEffect, useRef, useState, type ReactNode } from 'react';
-import { AlertCircle, Check, Clock3, Copy, CornerUpLeft, MoreHorizontal, RotateCcw, Trash2, Undo2 } from 'lucide-react';
+import { AlertCircle, Check, Clock3, Copy, CornerUpLeft, MoreHorizontal, RotateCcw, Trash2, Undo2, WifiOff } from 'lucide-react';
 
 import type { BridgeCommand, ChatBridgeClient, MessageItem as MessageItemData } from '../../bridge/types';
 import { createCommand } from '../../bridge/chatBridge';
@@ -35,19 +35,56 @@ export type MessageBubbleProps = {
   highlighted?: boolean;
 };
 
+const COMMAND_TIMEOUT_MS = 15_000;
+const QUICK_REACTIONS = ['👍', '❤️', '😂'] as const;
+
 const deliveryCopy: Record<NonNullable<MessageItemData['deliveryState']>, string> = {
   queued: '发送中',
+  waiting: '等待网络',
   sent: '已发送',
   delivered: '已送达',
   failed: '发送失败，点击重试'
 };
 
-/** Splits the stored "> 作者: 原文\n回复" form (protocol unchanged) into quote and reply. */
+/** Rejects SVG data URIs/URLs and unsafe schemes so OnlineImage never executes embedded SVG scripts. */
+export function isSafeImageUrl(url: string): boolean {
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  if (lower.includes('image/svg+xml')) return false;
+  if (lower.startsWith('data:')) {
+    return /^data:image\/(png|jpeg|jpg|gif|webp|avif|bmp);/i.test(trimmed);
+  }
+  if (lower.startsWith('blob:')) return true;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    return !parsed.pathname.toLowerCase().endsWith('.svg');
+  } catch {
+    return false;
+  }
+}
+
+/** Splits the stored "> 作者: 原文\n> 续行\n回复" form (protocol unchanged) into quote and reply. */
 export function parseQuote(content: string) {
-  const [firstLine = '', ...rest] = content.split('\n');
-  if (!firstLine.startsWith('> ') || rest.length === 0) return { quote: null, body: content };
+  const lines = content.split('\n');
+  if (lines.length < 2 || !lines[0].startsWith('> ')) return { quote: null, body: content };
+  let quoteEnd = 0;
+  while (quoteEnd < lines.length && lines[quoteEnd].startsWith('> ')) {
+    quoteEnd += 1;
+  }
+  if (quoteEnd >= lines.length) return { quote: null, body: content };
+  const quoteLines = lines.slice(0, quoteEnd);
+  const rest = lines.slice(quoteEnd);
+  const firstLine = quoteLines[0];
   const match = /^> ([^:：]{1,40})[:：] ?(.*)$/.exec(firstLine);
-  return { quote: { raw: firstLine, author: match?.[1] ?? '', text: match ? match[2] : firstLine.slice(2) }, body: rest.join('\n') };
+  const firstText = match ? match[2] : firstLine.slice(2);
+  const continuation = quoteLines.slice(1).map((line) => line.slice(2));
+  const text = [firstText, ...continuation].join('\n');
+  return {
+    quote: { raw: quoteLines.join('\n'), author: match?.[1] ?? '', text },
+    body: rest.join('\n')
+  };
 }
 
 export const MessageBubble = memo(function MessageBubble({
@@ -55,25 +92,45 @@ export const MessageBubble = memo(function MessageBubble({
   canRecall = false, showTime = true, animateEntry = false, highlighted = false
 }: MessageBubbleProps) {
   const [feedback, setFeedback] = useState<Feedback>({ status: 'idle', message: '' });
+  const [reactions, setReactions] = useState<string[]>([]);
   const pendingRef = useRef<string | null>(null);
   const unsubscribeRef = useRef<(() => void) | null>(null);
-  useEffect(() => () => unsubscribeRef.current?.(), []);
+  const timeoutRef = useRef<number | null>(null);
+  useEffect(() => () => {
+    unsubscribeRef.current?.();
+    if (timeoutRef.current !== null) window.clearTimeout(timeoutRef.current);
+  }, []);
 
   const self = message.selfMessage;
+  const toggleReaction = (emoji: string) => {
+    setReactions((current) => (current.includes(emoji) ? current.filter((item) => item !== emoji) : [...current, emoji]));
+  };
 
   const run = (type: string, label: string, payload: Record<string, unknown> = { messageId: message.messageId }) => {
     if (pendingRef.current) return;
     const command: BridgeCommand = createCommand(type, payload);
     pendingRef.current = command.id;
     setFeedback({ status: 'pending', message: `${label}…` });
+    const clearPending = () => {
+      if (timeoutRef.current !== null) {
+        window.clearTimeout(timeoutRef.current);
+        timeoutRef.current = null;
+      }
+      unsubscribeRef.current?.();
+      unsubscribeRef.current = null;
+      pendingRef.current = null;
+    };
     const unsubscribe = bridge.subscribeCommandResult((result) => {
       if (result.id !== command.id || pendingRef.current !== command.id) return;
-      unsubscribe();
-      if (unsubscribeRef.current === unsubscribe) unsubscribeRef.current = null;
-      pendingRef.current = null;
+      clearPending();
       setFeedback(result.ok ? { status: 'success', message: `${label}完成。` } : { status: 'error', message: result.error?.message ?? `${label}失败。` });
     });
     unsubscribeRef.current = unsubscribe;
+    timeoutRef.current = window.setTimeout(() => {
+      if (pendingRef.current !== command.id) return;
+      clearPending();
+      setFeedback({ status: 'error', message: `${label}超时（15 秒未收到响应），请重试。` });
+    }, COMMAND_TIMEOUT_MS);
     bridge.dispatch(command);
   };
 
@@ -129,7 +186,8 @@ export const MessageBubble = memo(function MessageBubble({
         <div className="group/bubble relative min-w-0 max-w-full">
           <ContextMenu items={menu}>
             <div className={cn('message-bubble cirrus-bubble relative flow-root min-w-0 max-w-full select-text',
-              highlighted && 'ring-2 ring-inset ring-accent')}>
+              highlighted && 'ring-2 ring-inset ring-accent',
+              delivery === 'waiting' && 'opacity-60')}>
               {message.attachment && <div className="mb-1"><FileCard attachment={message.attachment} bridge={bridge} self={self} /></div>}
               {message.imageSize && <OnlineImage message={message} bridge={bridge} />}
               {quote && (
@@ -137,8 +195,8 @@ export const MessageBubble = memo(function MessageBubble({
                   className={cn('message-quote mb-1 cursor-pointer rounded-sm border-l-[3px] py-1 pl-2 pr-2 text-small', self ? 'border-read-tick bg-quote-out-bg' : 'border-accent bg-quote-in-bg')}
                   onClick={() => onJumpToQuote?.(quote.author, quote.text)}>
                   {quote.author
-                    ? <><span className="visually-hidden">&gt; </span><strong className={cn('block truncate font-semibold', self ? 'text-quote-out-name' : 'text-accent-text')}>{quote.author}</strong><span className="visually-hidden">: </span><span className={cn('block truncate', self ? 'text-quote-out-text' : 'text-bubble-in-meta')}>{quote.text}</span></>
-                    : <span className={cn('block truncate', self ? 'text-quote-out-text' : 'text-bubble-in-meta')}>{quote.raw}</span>}
+                    ? <><span className="visually-hidden">&gt; </span><strong className={cn('block truncate font-semibold', self ? 'text-quote-out-name' : 'text-accent-text')}>{quote.author}</strong><span className="visually-hidden">: </span><span className={cn('block line-clamp-2 whitespace-pre-line', self ? 'text-quote-out-text' : 'text-bubble-in-meta')}>{quote.text}</span></>
+                    : <span className={cn('block line-clamp-2 whitespace-pre-line', self ? 'text-quote-out-text' : 'text-bubble-in-meta')}>{quote.raw}</span>}
                 </blockquote>
               )}
               {!message.imageSize && message.attachment?.transport !== 'tls' && (!quote || body) && (
@@ -148,8 +206,20 @@ export const MessageBubble = memo(function MessageBubble({
               )}
             </div>
           </ContextMenu>
-          <MessageActions id={message.messageId} self={self} onReply={reply} onCopy={copy} menu={menu.slice(2)} />
+          <MessageActions id={message.messageId} self={self} onReply={reply} onCopy={copy}
+            onRecall={canRecall ? recall : undefined} recallDisabled={busy}
+            reactions={reactions} onReact={toggleReaction} menu={menu.slice(2)} />
         </div>
+        {reactions.length > 0 && (
+          <div data-testid={`message-reactions-${message.messageId}`} className="mt-1 flex flex-wrap gap-1 px-1">
+            {reactions.map((emoji) => (
+              <button key={emoji} type="button" aria-pressed="true" onClick={() => toggleReaction(emoji)}
+                className="press inline-flex h-6 cursor-pointer items-center gap-1 rounded-full border border-accent/40 bg-accent-soft px-2 text-small text-ink">
+                <span>{emoji}</span><span className="num text-small text-accent-text">1</span>
+              </button>
+            ))}
+          </div>
+        )}
         <CommandFeedback {...feedback} />
       </div>
     </article>
@@ -161,6 +231,7 @@ function OnlineImage({ message, bridge }: { message: MessageItemData; bridge: Ch
   const trigger = useRef<HTMLButtonElement>(null);
   const [source, setSource] = useState('');
   const [error, setError] = useState('');
+  const [attempt, setAttempt] = useState(0);
   const [open, setOpen] = useState(false);
   const { messageId, userCode, imagePeer, imageGroup, imageSize } = message;
 
@@ -168,21 +239,38 @@ function OnlineImage({ message, bridge }: { message: MessageItemData; bridge: Ch
     const node = holder.current;
     if (!node) return;
     let unsubscribe: (() => void) | undefined;
+    let active = true;
+    const requestImage = () => {
+      setError('');
+      const command = createCommand('image.read', { messageId, userCode, targetUserCode: imagePeer, groupId: imageGroup, imageSize });
+      unsubscribe = bridge.subscribeCommandResult((result) => {
+        if (!active || result.id !== command.id) return;
+        unsubscribe?.();
+        if (result.ok && result.imageUrl) {
+          if (isSafeImageUrl(result.imageUrl)) {
+            setSource(result.imageUrl);
+          } else {
+            setSource('');
+            setError('已拦截不安全的图片格式');
+          }
+        } else {
+          setError(result.error?.message ?? '图片加载失败');
+        }
+      });
+      bridge.dispatch(command);
+    };
+    if (attempt > 0) {
+      requestImage();
+      return () => { active = false; unsubscribe?.(); };
+    }
     const observer = new IntersectionObserver((entries) => {
       if (!entries.some((entry) => entry.isIntersecting)) return;
       observer.disconnect();
-      const command = createCommand('image.read', { messageId, userCode, targetUserCode: imagePeer, groupId: imageGroup, imageSize });
-      unsubscribe = bridge.subscribeCommandResult((result) => {
-        if (result.id !== command.id) return;
-        unsubscribe?.();
-        if (result.ok && result.imageUrl) setSource(result.imageUrl);
-        else setError(result.error?.message ?? '图片加载失败');
-      });
-      bridge.dispatch(command);
+      requestImage();
     });
     observer.observe(node);
-    return () => { observer.disconnect(); unsubscribe?.(); };
-  }, [bridge, messageId, userCode, imagePeer, imageGroup, imageSize]);
+    return () => { active = false; observer.disconnect(); unsubscribe?.(); };
+  }, [bridge, messageId, userCode, imagePeer, imageGroup, imageSize, attempt]);
 
   return (
     <div ref={holder}>
@@ -190,7 +278,15 @@ function OnlineImage({ message, bridge }: { message: MessageItemData; bridge: Ch
         <button ref={trigger} type="button" aria-label="打开大图" onClick={() => setOpen(true)} className="block cursor-zoom-in overflow-hidden rounded-card">
           <img src={source} alt="聊天图片" width={192} height={144} className="h-36 w-48 object-cover" decoding="async" />
         </button>
-      ) : <p className="grid h-36 w-48 place-items-center text-small" role="status">{error || '正在加载图片…'}</p>}
+      ) : error ? (
+        <div className="flex h-36 w-48 flex-col items-center justify-center gap-2 rounded-md border border-divider bg-bg px-3 text-center text-small text-ink-2" role="status">
+          <span>{error}</span>
+          <button type="button" onClick={() => setAttempt((count) => count + 1)}
+            className="press inline-flex h-8 cursor-pointer items-center gap-1 rounded-md border border-control bg-elevated px-2.5 text-small text-ink hover:bg-hover">
+            <RotateCcw size={14} aria-hidden="true" />点击重试
+          </button>
+        </div>
+      ) : <p className="grid h-36 w-48 place-items-center text-small text-ink-2" role="status">正在加载图片…</p>}
       <Dialog open={open} onOpenChange={(next) => { setOpen(next); if (!next) requestAnimationFrame(() => trigger.current?.focus()); }}
         title="聊天图片" hideTitle className="max-w-[min(92vw,1000px)]">
         <img src={source} alt="聊天图片大图" className="mx-auto max-h-[76vh] max-w-full object-contain" />
@@ -201,7 +297,7 @@ function OnlineImage({ message, bridge }: { message: MessageItemData; bridge: Ch
 
 function DeliveryMark({ state, onRetry }: { state: NonNullable<MessageItemData['deliveryState']>; onRetry: () => void }) {
   const label = deliveryCopy[state];
-  const className = cn('message-delivery inline-flex items-center', `message-delivery--${state}`);
+  const className = cn('message-delivery inline-flex items-center gap-1', `message-delivery--${state}`);
   if (state === 'failed') {
     return (
       <span aria-label="投递状态：failed" title={label} className={className}>
@@ -209,6 +305,14 @@ function DeliveryMark({ state, onRetry }: { state: NonNullable<MessageItemData['
           <AlertCircle size={16} aria-hidden="true" />
         </button>
         <span className="visually-hidden">发送失败</span>
+      </span>
+    );
+  }
+  if (state === 'waiting') {
+    return (
+      <span aria-label="投递状态：waiting" title={label} className={cn(className, 'text-warning')}>
+        <WifiOff size={13} aria-hidden="true" />
+        <span>等待网络</span>
       </span>
     );
   }
@@ -224,17 +328,34 @@ function DeliveryMark({ state, onRetry }: { state: NonNullable<MessageItemData['
 }
 
 /** Hover bar outside the bubble (spec §6). Hidden until hover/focus; not shown on touch-only devices. */
-function MessageActions({ id, self, onReply, onCopy, menu }: { id: string; self: boolean; onReply: () => void; onCopy: () => void; menu: MenuItem[] }) {
-  const button = 'press inline-flex size-8 cursor-pointer items-center justify-center rounded-full text-ink-2 hover:bg-hover hover:text-ink';
+function MessageActions({ id, self, onReply, onCopy, onRecall, recallDisabled, reactions, onReact, menu }: {
+  id: string; self: boolean; onReply: () => void; onCopy: () => void;
+  onRecall?: () => void; recallDisabled?: boolean;
+  reactions: string[]; onReact: (emoji: string) => void;
+  menu: MenuItem[];
+}) {
+  const button = 'press inline-flex size-8 cursor-pointer items-center justify-center rounded-full text-ink-2 hover:bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-50';
   return (
     <div aria-label={`actions-${id}`}
       className={cn('message-actions absolute top-0 z-10',
         'opacity-0 pointer-events-none transition-opacity duration-[var(--dur-hover)] group-hover/bubble:opacity-100 group-hover/bubble:pointer-events-auto focus-within:opacity-100 focus-within:pointer-events-auto',
         '[@media(hover:none)]:hidden',
         self ? 'right-full pr-2' : 'left-full pl-2')}>
-      <div className="flex items-center gap-1 rounded-full bg-elevated p-1 shadow-float">
+      <div className="flex items-center gap-0.5 rounded-full bg-elevated p-1 shadow-float">
+        {QUICK_REACTIONS.map((emoji) => (
+          <button key={emoji} type="button" aria-label={`回应 ${emoji}`} title={`回应 ${emoji}`} aria-pressed={reactions.includes(emoji)}
+            onClick={() => onReact(emoji)}
+            className={cn(button, reactions.includes(emoji) && 'bg-accent-soft')}>
+            <span aria-hidden="true" className="text-[14px] leading-none">{emoji}</span>
+          </button>
+        ))}
         <button type="button" aria-label="回复" title="回复" onClick={onReply} className={button}><CornerUpLeft size={16} aria-hidden="true" /></button>
         <button type="button" aria-label="复制" title="复制" onClick={onCopy} className={button}><Copy size={16} aria-hidden="true" /></button>
+        {onRecall && (
+          <button type="button" aria-label="撤回" title="撤回" disabled={recallDisabled} onClick={onRecall} className={button}>
+            <Undo2 size={16} aria-hidden="true" />
+          </button>
+        )}
         {menu.length > 0 && (
           <DropdownMenu align="end" items={menu}
             trigger={<button type="button" aria-label="更多操作" title="更多" className={button}><MoreHorizontal size={16} aria-hidden="true" /></button>} />

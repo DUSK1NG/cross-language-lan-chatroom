@@ -39,6 +39,22 @@ type WorkspacePageProps = {
   onDraftChange?: (key: string, value: string) => void;
 };
 
+type OutboxItem = {
+  id: string;
+  conversationKey: string;
+  kind: 'room' | 'group' | 'dm';
+  target: string;
+  content: string;
+  deliveryState: 'queued' | 'waiting';
+  time: string;
+  createdAt: string;
+};
+
+function currentClockTime() {
+  const now = new Date();
+  return `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+}
+
 const idle: CommandFeedbackProps = { status: 'idle', message: '' };
 
 /** Subscribe once to the result of one command; returns an unsubscribe. */
@@ -69,7 +85,11 @@ export function WorkspacePage({ bridge, state, onSettings, onReconnect, theme = 
   const [localDrafts, setLocalDrafts] = useState<Record<string, string>>({});
   const [quote, setQuote] = useState<QuoteDraft | null>(null);
   const [focusToken, setFocusToken] = useState(0);
+  const [searchFocusToken, setSearchFocusToken] = useState(0);
   const [uploadToken, setUploadToken] = useState(0);
+  const [outbox, setOutbox] = useState<OutboxItem[]>([]);
+  const outboxSeq = useRef(0);
+  const flushingIds = useRef(new Set<string>());
   const [dragging, setDragging] = useState(false);
   const sendAnchor = useRef<HTMLFormElement>(null);
 
@@ -279,14 +299,78 @@ export function WorkspacePage({ bridge, state, onSettings, onReconnect, theme = 
       : createCommand('conversation.selectDirect', { userCode: next.direct.userCode }));
   };
 
+  const queueOffline = useCallback((content: string) => {
+    if (!active) return;
+    const target = active.kind === 'dm' ? active.userCode : active.id;
+    const id = `offline-${Date.now()}-${++outboxSeq.current}`;
+    setOutbox((current) => [...current, {
+      id, conversationKey: key, kind: active.kind, target, content,
+      deliveryState: 'waiting', time: currentClockTime(), createdAt: new Date().toISOString()
+    }]);
+  }, [active, key]);
+
+  const recordOptimisticSend = useCallback((commandId: string, content: string) => {
+    if (!active) return;
+    const target = active.kind === 'dm' ? active.userCode : active.id;
+    setOutbox((current) => [...current, {
+      id: commandId, conversationKey: key, kind: active.kind, target, content,
+      deliveryState: 'queued', time: currentClockTime(), createdAt: new Date().toISOString()
+    }]);
+  }, [active, key]);
+
+  const settleOptimisticSend = useCallback((commandId: string) => {
+    setOutbox((current) => current.filter((item) => item.id !== commandId));
+  }, []);
+
+  // Automatically flush offline queued messages in FIFO order once connected.
+  useEffect(() => {
+    if (state.connection.phase !== 'connected') return;
+    const waiting = outbox.filter((item) => item.deliveryState === 'waiting' && !flushingIds.current.has(item.id));
+    if (waiting.length === 0) return;
+    for (const item of waiting) {
+      flushingIds.current.add(item.id);
+      const command = item.kind === 'room'
+        ? createCommand('chat.sendRoom', { room: item.target, content: item.content })
+        : item.kind === 'group'
+          ? createCommand('chat.sendGroup', { groupId: item.target, content: item.content })
+          : createCommand('chat.sendPrivate', { targetUserCode: item.target, content: item.content });
+      setOutbox((current) => current.map((entry) => (entry.id === item.id ? { ...entry, deliveryState: 'queued' } : entry)));
+      const stop = track(onResult(bridge, command.id, (ok) => {
+        stop();
+        flushingIds.current.delete(item.id);
+        setOutbox((current) => (ok
+          ? current.filter((entry) => entry.id !== item.id)
+          : current.map((entry) => (entry.id === item.id ? { ...entry, deliveryState: 'waiting' } : entry))));
+      }));
+      bridge.dispatch(command);
+    }
+  }, [bridge, outbox, state.connection.phase]);
+
+  const timelineState = useMemo(() => {
+    const activePending = outbox.filter((item) => item.conversationKey === key);
+    if (activePending.length === 0) return state;
+    const pendingItems: MessageItem[] = activePending.map((item) => ({
+      messageId: item.id,
+      displayName: state.identity.displayName,
+      userCode: state.identity.userCode,
+      time: item.time,
+      createdAt: item.createdAt,
+      content: item.content,
+      selfMessage: true,
+      systemMessage: false,
+      deliveryState: item.deliveryState
+    }));
+    return { ...state, activeMessages: [...state.activeMessages, ...pendingItems] };
+  }, [key, outbox, state]);
+
   const anyDialog = createOpen || privateOpen || groupTools || joinRoom !== null || manageOpen || approvalsOpen || qrOpen || profile !== null || pendingAdmin !== null;
   useHotkeys({
     focusSearch: (event) => {
-      const search = document.querySelector<HTMLInputElement>('[data-hotkey="search"]');
-      if (!search) return;
       event.preventDefault();
       if (narrow) setPhoneView('list');
-      search.focus();
+      const search = document.querySelector<HTMLInputElement>('[data-hotkey="search"]');
+      if (search) search.focus();
+      else setSearchFocusToken((token) => token + 1);
     },
     searchChat: (event) => { if (!active) return; event.preventDefault(); setSearchOpen(true); },
     prevConversation: (event) => { event.preventDefault(); stepConversation(-1); },
@@ -322,7 +406,7 @@ export function WorkspacePage({ bridge, state, onSettings, onReconnect, theme = 
             onGroupTools={state.onlineGroups ? () => setGroupTools(true) : undefined}
             onSettings={onSettings} onConnectionApprovals={() => setApprovalsOpen(true)} onManageRoom={openManage}
             canManageRoom={canManageRoom && Boolean(activeRoom)} onSelected={selectFromList}
-            mutedKeys={mutedKeys} onToggleMute={handleToggleMute}
+            mutedKeys={mutedKeys} onToggleMute={handleToggleMute} searchFocusToken={searchFocusToken}
             footer={<IdentityCard state={state} onSettings={onSettings} />} />
           {!narrow && <ResizeHandle width={sidebarWidth} onWidthChange={setSidebarWidth} />}
         </div>
@@ -359,10 +443,11 @@ export function WorkspacePage({ bridge, state, onSettings, onReconnect, theme = 
                 加载更早的群消息
               </Button>
             )}
-            <MessageList state={state} bridge={bridge} onQuote={quoteMessage} canRecall={canRecall} entryUnread={entryUnread.current} sendAnchor={sendAnchor}
+            <MessageList state={timelineState} bridge={bridge} onQuote={quoteMessage} canRecall={canRecall} entryUnread={entryUnread.current} sendAnchor={sendAnchor}
               onShowJoinQr={state.joinCode ? () => setQrOpen(true) : undefined} />
             <Composer state={state} bridge={bridge} quote={quote} onClearQuote={() => setQuote(null)} draft={draft} onDraftChange={setDraft}
-              onCommandResult={() => undefined} focusAtEndToken={focusToken} uploadRequestToken={uploadToken} theme={theme} sendAnchor={sendAnchor} />
+              onCommandResult={() => undefined} onQueueOffline={queueOffline} onOptimisticSend={recordOptimisticSend} onOptimisticSettle={settleOptimisticSend}
+              focusAtEndToken={focusToken} uploadRequestToken={uploadToken} theme={theme} sendAnchor={sendAnchor} />
             <AnimatePresence>
               {dragging && (
                 <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.15, ease }}

@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Menu, MessagesSquare, Plus, RefreshCw, Search, Settings, ShieldCheck, SlidersHorizontal, X } from 'lucide-react';
 
 import { createCommand } from '../../bridge/chatBridge';
@@ -29,20 +29,35 @@ type ConversationSidebarProps = {
   onSelected?: () => void;
   mutedKeys?: Set<string>;
   onToggleMute?: (key: string) => void;
+  /** Increment (e.g. Ctrl+K) to reveal and focus the sidebar search input even for short lists. */
+  searchFocusToken?: number;
   footer?: ReactNode;
 };
 
 /** Below this many conversations the separate search field is hidden (spec §3). */
 const searchThreshold = 6;
 
-export function ConversationSidebar({ state, bridge, filter, onFilterChange, onCreateRoom, onStartPrivate, onGroupTools, onJoinProtectedRoom, onSettings, onConnectionApprovals, onManageRoom, canManageRoom, onSelected, mutedKeys, onToggleMute, footer }: ConversationSidebarProps) {
+export function ConversationSidebar({ state, bridge, filter, onFilterChange, onCreateRoom, onStartPrivate, onGroupTools, onJoinProtectedRoom, onSettings, onConnectionApprovals, onManageRoom, canManageRoom, onSelected, mutedKeys, onToggleMute, searchFocusToken = 0, footer }: ConversationSidebarProps) {
   const online = state.edition === 'online';
   const newLabel = online ? '发起私信' : '新建频道';
   const onNew = online ? onStartPrivate : onCreateRoom;
   const [query, setQuery] = useState('');
+  const [searchForced, setSearchForced] = useState(false);
+  const searchRef = useRef<HTMLInputElement>(null);
   const entries = useMemo(() => buildEntries(state, filter, query), [state, filter, query]);
   const total = state.rooms.length + state.directMessages.length + (state.groups?.length ?? 0);
-  const showSearch = total >= searchThreshold || query.length > 0;
+  const showSearch = total >= searchThreshold || query.length > 0 || searchForced;
+
+  useEffect(() => {
+    if (searchFocusToken === 0) return;
+    setSearchForced(true);
+  }, [searchFocusToken]);
+
+  useEffect(() => {
+    if (searchFocusToken > 0 && showSearch) {
+      searchRef.current?.focus();
+    }
+  }, [searchFocusToken, showSearch]);
   const approvals = state.connectionApprovals?.length ?? 0;
   const canLoadMore = !online && filter !== 'direct' && Boolean(state.roomsHasMore);
 
@@ -81,9 +96,11 @@ export function ConversationSidebar({ state, bridge, filter, onFilterChange, onC
         {showSearch ? (
           <label className="group flex h-9 min-w-0 flex-1 items-center gap-2 rounded-full border border-transparent bg-input px-3 transition-ui transition-colors focus-within:border-accent">
             <Search size={16} aria-hidden="true" className="shrink-0 text-ink-3" />
-            <input type="search" data-hotkey="search" aria-label="搜索" placeholder="搜索" value={query}
+            <input ref={searchRef} type="search" data-hotkey="search" aria-label="搜索" placeholder="搜索会话（Ctrl+K）" value={query}
               onChange={(event) => setQuery(event.target.value)}
-              className="min-w-0 flex-1 bg-transparent text-body text-ink outline-none placeholder:text-ink-3 [&::-webkit-search-cancel-button]:hidden focus-visible:outline-none" />
+              onBlur={() => { if (!query) setSearchForced(false); }}
+              onKeyDown={(event) => { if (event.key === 'Escape' && !query) { setSearchForced(false); } }}
+              className="min-w-0 flex-1 bg-transparent text-body text-ink outline-none placeholder:text-placeholder [&::-webkit-search-cancel-button]:hidden focus-visible:outline-none" />
             {query && <button type="button" aria-label="清除搜索" onClick={() => setQuery('')} className="press inline-flex cursor-pointer text-ink-3 hover:text-ink"><X size={16} aria-hidden="true" /></button>}
           </label>
         ) : <span className="flex-1 truncate text-body font-medium text-ink">{online ? 'LAN Chat Online' : 'LAN Chat'}</span>}

@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createFakeBridge } from '../../bridge/chatBridge';
@@ -235,5 +235,100 @@ describe('MessageBubble', () => {
     const article = screen.getByTestId('message-m-2');
     expect(article).not.toHaveAttribute('data-entering');
     expect(article.querySelector('.cirrus-bubble')).toBeVisible();
+  });
+
+  it('parses multi-line quotes without leaking later lines into the reply body', () => {
+    expect(parseQuote('> Bob: 第一行\n> 第二行\n正式回复')).toEqual({
+      quote: { raw: '> Bob: 第一行\n> 第二行', author: 'Bob', text: '第一行\n第二行' },
+      body: '正式回复'
+    });
+  });
+
+  it('unlocks message actions after 15 seconds if the bridge never responds', () => {
+    vi.useFakeTimers();
+    try {
+      const bridge = createFakeBridge(state);
+      vi.spyOn(bridge, 'dispatch').mockImplementation(() => undefined);
+      render(<MessageBubble message={peerMessage} bridge={bridge} canRecall />);
+
+      const actions = screen.getByLabelText('actions-m-2');
+      fireEvent.click(within(actions).getByRole('button', { name: '撤回' }));
+      expect(screen.getByRole('status')).toHaveTextContent('撤回…');
+
+      act(() => { vi.advanceTimersByTime(15_000); });
+      expect(screen.getByRole('alert')).toHaveTextContent(/15 秒/);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('blocks svg+xml image URLs and lets the user click retry to reload a safe image', async () => {
+    const originalIO = globalThis.IntersectionObserver;
+    class ImmediateIO {
+      private cb: IntersectionObserverCallback;
+      constructor(cb: IntersectionObserverCallback) { this.cb = cb; }
+      observe() { this.cb([{ isIntersecting: true } as IntersectionObserverEntry], this as unknown as IntersectionObserver); }
+      disconnect() {}
+      unobserve() {}
+    }
+    (globalThis as unknown as { IntersectionObserver: unknown }).IntersectionObserver = ImmediateIO;
+
+    try {
+      const listeners = new Set<(result: { id: string; ok: boolean; imageUrl?: string }) => void>();
+      const bridge = createFakeBridge(state);
+      vi.spyOn(bridge, 'subscribeCommandResult').mockImplementation((listener) => {
+        listeners.add(listener as never);
+        return () => { listeners.delete(listener as never); };
+      });
+      let attempt = 0;
+      vi.spyOn(bridge, 'dispatch').mockImplementation((command) => {
+        attempt += 1;
+        const imageUrl = attempt === 1
+          ? 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4='
+          : 'data:image/png;base64,iVBORw0KGgo=';
+        queueMicrotask(() => listeners.forEach((listener) => listener({ id: command.id, ok: true, imageUrl })));
+      });
+
+      render(<MessageBubble message={{ ...peerMessage, messageId: 'm-img', imageSize: 512, imagePeer: 'B002' }} bridge={bridge} />);
+      const retryButton = await screen.findByRole('button', { name: /点击重试/ });
+      expect(screen.queryByRole('img', { name: '聊天图片' })).not.toBeInTheDocument();
+
+      fireEvent.click(retryButton);
+      expect(await screen.findByRole('img', { name: '聊天图片' })).toHaveAttribute('src', 'data:image/png;base64,iVBORw0KGgo=');
+    } finally {
+      (globalThis as unknown as { IntersectionObserver: unknown }).IntersectionObserver = originalIO;
+    }
+  });
+
+  it('offers quick emoji reactions and direct recall on the hover toolbar', () => {
+    const bridge = createFakeBridge(state);
+    render(<MessageBubble message={peerMessage} bridge={bridge} canRecall />);
+
+    const actions = screen.getByLabelText('actions-m-2');
+    const likeButton = within(actions).getByRole('button', { name: '回应 👍' });
+    fireEvent.click(likeButton);
+    expect(screen.getByTestId('message-reactions-m-2')).toHaveTextContent(/👍\s*1/);
+
+    fireEvent.click(likeButton);
+    expect(screen.queryByTestId('message-reactions-m-2')).not.toBeInTheDocument();
+
+    fireEvent.click(within(actions).getByRole('button', { name: '撤回' }));
+    expect(bridge.commands).toContainEqual(expect.objectContaining({ type: 'message.recall', payload: { messageId: 'm-2' } }));
+  });
+
+  it('skips word segmentation for very long text or when Intl.Segmenter is unavailable', () => {
+    const veryLong = '这是一段很长的测试文本 '.repeat(220);
+    const { container, rerender } = render(<MessageBubble message={{ ...peerMessage, content: veryLong }} bridge={createFakeBridge(state)} />);
+    expect(container.querySelectorAll('.cirrus-word')).toHaveLength(0);
+
+    const originalSegmenter = Intl.Segmenter;
+    Object.defineProperty(Intl, 'Segmenter', { value: undefined, configurable: true });
+    try {
+      const mediumLong = '这是一段超过七十二字符但是小于两千字符的普通长消息用来验证没有 Segmenter 时也能正常渲染。'.repeat(2);
+      rerender(<MessageBubble message={{ ...peerMessage, content: mediumLong }} bridge={createFakeBridge(state)} />);
+      expect(screen.getByTestId('message-content-m-2')).toHaveTextContent('验证没有 Segmenter');
+    } finally {
+      Object.defineProperty(Intl, 'Segmenter', { value: originalSegmenter, configurable: true });
+    }
   });
 });

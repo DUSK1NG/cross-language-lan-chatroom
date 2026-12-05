@@ -652,4 +652,39 @@ describe('WorkspacePage', () => {
 
     expect(bridge.commands).toContainEqual(expect.objectContaining({ type: 'room.action', payload: { action: 'delete', room: 'study' } }));
   });
+
+  it('queues messages offline with 等待网络 and auto-flushes them in order when reconnected', () => {
+    const offlineState: BridgeState = {
+      ...workspaceState,
+      connection: { phase: 'reconnecting', statusText: '重连中', retryable: true }
+    };
+    const bridge = createFakeBridge(offlineState);
+    const { rerender } = render(<WorkspacePage bridge={bridge} state={offlineState} />);
+
+    const composer = screen.getByLabelText('消息输入框');
+    fireEvent.change(composer, { target: { value: '离线消息1' } });
+    fireEvent.keyDown(composer, { key: 'Enter' });
+    fireEvent.change(composer, { target: { value: '离线消息2' } });
+    fireEvent.keyDown(composer, { key: 'Enter' });
+
+    expect(bridge.commands.filter(({ type }) => type === 'chat.sendRoom')).toHaveLength(0);
+    expect(screen.getAllByText('等待网络')).toHaveLength(2);
+    expect(screen.getByText('离线消息1')).toBeInTheDocument();
+    expect(screen.getByText('离线消息2')).toBeInTheDocument();
+
+    rerender(<WorkspacePage bridge={bridge} state={workspaceState} />);
+    const sent = bridge.commands.filter(({ type }) => type === 'chat.sendRoom');
+    expect(sent.map(({ payload }) => payload.content)).toEqual(['离线消息1', '离线消息2']);
+  });
+
+  it('reveals and focuses sidebar search on Ctrl+K even when the conversation list is short', () => {
+    render(<WorkspacePage bridge={createFakeBridge(workspaceState)} state={workspaceState} />);
+
+    expect(screen.queryByRole('searchbox', { name: '搜索' })).not.toBeInTheDocument();
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+
+    const search = screen.getByRole('searchbox', { name: '搜索' });
+    expect(search).toBeInTheDocument();
+    expect(search).toHaveFocus();
+  });
 });
