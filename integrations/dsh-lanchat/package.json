@@ -1,0 +1,14 @@
+{
+  "name": "dsh-lanchat",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Lightweight DSH (大肥鱼) reference plugin for LetsChat / LAN Chat Open Bot API (/bot/v1/ws + /bot/v1/*).",
+  "main": "./index.mjs",
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}
