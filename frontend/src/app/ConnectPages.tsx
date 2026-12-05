@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type InputHTMLAttributes, type ReactNode } from 'react';
-import { ArrowLeft, ArrowRight, Cable, House, KeyRound, Loader2, Lock, RefreshCw, Server, ShieldCheck, Users, Wifi } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Cable, ChevronDown, House, KeyRound, Loader2, Lock, RefreshCw, Server, ShieldCheck, Users, Wifi } from 'lucide-react';
 
 import { createCommand } from '../bridge/chatBridge';
 import type { BridgeState, ChatBridgeClient, LanDiscoveredHost } from '../bridge/types';
@@ -16,7 +16,7 @@ const discoveryRefreshIntervalMs = 3000;
 /** How long a selected host may stay missing from the scan list before the selection is dropped. */
 const selectedHostGraceMs = 10_000;
 
-const inputClass = 'h-10 w-full min-w-0 rounded-[8px] border-[0.5px] border-divider bg-input px-3 text-body text-ink outline-none transition-ui transition-colors placeholder:text-ink-3 focus:border-accent';
+const inputClass = 'h-10 w-full min-w-0 rounded-[8px] border-[0.5px] border-divider bg-input px-3 text-body text-ink outline-none transition-ui transition-colors placeholder:text-placeholder focus:border-accent';
 
 /** Centred page used by every pre-workspace screen. */
 function PageFrame({ children, wide = false }: { children: ReactNode; wide?: boolean }) {
@@ -29,11 +29,13 @@ function PageFrame({ children, wide = false }: { children: ReactNode; wide?: boo
   );
 }
 
-function Field({ id, label, ...props }: { id: string; label: string } & InputHTMLAttributes<HTMLInputElement>) {
+function Field({ id, label, hint, ...props }: { id: string; label: string; hint?: string } & InputHTMLAttributes<HTMLInputElement>) {
+  const hintId = hint ? `${id}-hint` : undefined;
   return (
     <div className="flex flex-col gap-1">
       <label htmlFor={id} className="text-small font-medium text-ink-2">{label}</label>
-      <input id={id} className={inputClass} {...props} />
+      <input id={id} aria-describedby={hintId} className={inputClass} {...props} />
+      {hint && <p id={hintId} className="text-small text-ink-3">{hint}</p>}
     </div>
   );
 }
@@ -64,10 +66,13 @@ export function ModeSelectionPage({ onRemote, onGuest, onTunnel, onLocalHost, ho
   hostUnavailableReason: string;
   lanOnly?: boolean;
 }) {
-  const cards: { label: string; icon: ReactNode; title: string; copy: string; onClick: () => void; disabled?: boolean }[] = [
+  const [moreOpen, setMoreOpen] = useState(false);
+  const primaryCards: { label: string; icon: ReactNode; title: string; copy: string; onClick: () => void; disabled?: boolean }[] = [
     { label: 'local-host-mode', icon: <House size={20} />, title: '创建本地聊天室', copy: hostAvailable ? '在当前电脑启动房主服务' : hostUnavailableReason, onClick: onLocalHost, disabled: !hostAvailable },
-    { label: 'guest-mode', icon: <Wifi size={20} />, title: '加入局域网聊天室', copy: '作为 Guest 连接另一台电脑上的 Host', onClick: onGuest },
-    { label: 'remote-mode', icon: <Server size={20} />, title: '远程服务器', copy: '连接已部署的服务器', onClick: onRemote },
+    { label: 'guest-mode', icon: <Wifi size={20} />, title: '加入局域网聊天室', copy: '自动发现附近房主，或输入 4 位入房码', onClick: onGuest }
+  ];
+  const secondaryCards: { label: string; icon: ReactNode; title: string; copy: string; onClick: () => void; disabled?: boolean }[] = [
+    { label: 'remote-mode', icon: <Server size={20} />, title: '远程服务器', copy: '连接已部署的服务器 IP 与端口', onClick: onRemote },
     { label: 'tunnel-mode', icon: <Cable size={20} />, title: '通过 TCP 隧道加入', copy: '使用外部隧道提供的地址、端口和公开证书', onClick: onTunnel }
   ];
   return (
@@ -88,7 +93,7 @@ export function ModeSelectionPage({ onRemote, onGuest, onTunnel, onLocalHost, ho
         <div className="flex flex-col gap-2">
           <h1 className="px-1 text-small font-medium text-ink-3">选择聊天方式</h1>
           <div className="overflow-hidden rounded-[12px] border-[0.5px] border-divider bg-sidebar">
-            {(lanOnly ? cards.slice(0, 2) : cards).map((card) => (
+            {primaryCards.map((card) => (
               <button key={card.label} type="button" aria-label={card.label} onClick={card.onClick} disabled={card.disabled}
                 className="press group flex min-h-[58px] w-full cursor-pointer items-center gap-3 border-t border-divider px-3.5 py-2.5 text-left transition-colors first:border-t-0 hover:bg-hover disabled:cursor-not-allowed disabled:opacity-50">
                 <span aria-hidden="true" className="shrink-0 text-ink-3">{card.icon}</span>
@@ -100,6 +105,31 @@ export function ModeSelectionPage({ onRemote, onGuest, onTunnel, onLocalHost, ho
               </button>
             ))}
           </div>
+          {!lanOnly && (
+            <div className="mt-1 flex flex-col gap-2">
+              <button type="button" aria-expanded={moreOpen} aria-controls="more-connection-modes"
+                onClick={() => setMoreOpen((open) => !open)}
+                className="press flex h-9 w-full cursor-pointer items-center justify-between rounded-[10px] border-[0.5px] border-divider bg-sidebar px-3.5 text-small font-medium text-ink-2 hover:bg-hover hover:text-ink">
+                <span>更多连接方式</span>
+                <ChevronDown size={15} aria-hidden="true" className={cn('shrink-0 text-ink-3 transition-transform transition-ui', moreOpen && 'rotate-180')} />
+              </button>
+              {moreOpen && (
+                <div id="more-connection-modes" className="overflow-hidden rounded-[12px] border-[0.5px] border-divider bg-sidebar">
+                  {secondaryCards.map((card) => (
+                    <button key={card.label} type="button" aria-label={card.label} onClick={card.onClick} disabled={card.disabled}
+                      className="press group flex min-h-[56px] w-full cursor-pointer items-center gap-3 border-t border-divider px-3.5 py-2.5 text-left transition-colors first:border-t-0 hover:bg-hover disabled:cursor-not-allowed disabled:opacity-50">
+                      <span aria-hidden="true" className="shrink-0 text-ink-3">{card.icon}</span>
+                      <span className="flex min-w-0 flex-1 flex-col">
+                        <strong className="text-body font-medium text-ink">{card.title}</strong>
+                        <span className="text-small leading-snug text-ink-3">{card.copy}</span>
+                      </span>
+                      <ArrowRight size={15} aria-hidden="true" className="shrink-0 text-ink-3 transition-transform transition-ui group-hover:translate-x-0.5" />
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </section>
     </main>
@@ -157,19 +187,20 @@ export function OnlineAccountPage({ bridge, state }: { bridge: ChatBridgeClient;
           </button>
           {serverOpen && <div className="grid grid-cols-[1fr_100px] gap-3 px-3 pb-3">
             <Field id="online-server" label="服务器地址" value={serverIp} autoComplete="off" disabled={busy}
-              placeholder="chat.example.com" onChange={(event) => setServerIp(event.target.value)} />
+              placeholder="例如 chat.example.com" onChange={(event) => setServerIp(event.target.value)} />
             <Field id="online-port" label="端口" value={serverPort} inputMode="numeric" autoComplete="off" disabled={busy}
-              onChange={(event) => setServerPort(event.target.value)} />
+              placeholder="例如 8888" onChange={(event) => setServerPort(event.target.value)} />
           </div>}
           {serverOpen && serverPort && !validPort && (
             <p role="status" className="px-3 pb-3 text-small text-warning">端口需为 1–65535 之间的数字。</p>
           )}
         </div>
         <Field id="online-username" label="用户名" name="username" autoComplete="username" spellCheck={false}
-          required value={username} disabled={busy} onChange={(event) => setUsername(event.target.value)} />
+          placeholder="例如 小明 或 Alice" required value={username} disabled={busy} onChange={(event) => setUsername(event.target.value)} />
         {register && <Field id="online-user-code" label="用户代码" value={userCode} autoComplete="off" required disabled={busy}
-          placeholder="3–16 位字母或数字" onChange={(event) => setUserCode(event.target.value)} />}
+          placeholder="例如 A001" hint="3–16 位字母或数字，其他人可用它发起私信。" onChange={(event) => setUserCode(event.target.value)} />}
         <Field id="online-password" label="密码" name="password" type="password" autoComplete={register ? 'new-password' : 'current-password'}
+          placeholder={register ? '至少 8 位字符' : '输入账号密码'} hint={register ? '8–72 个 UTF-8 字节。' : undefined}
           required value={password} disabled={busy} onChange={(event) => setPassword(event.target.value)} />
         {passwordLength > 0 && (passwordLength < 8 || passwordLength > 72) && (
           <p role="status" className="text-small text-warning">密码需 8–72 个 UTF-8 字节，当前为 {passwordLength} 字节。</p>
@@ -398,11 +429,11 @@ export function RemoteConnectionPage({ bridge, state, mode, onBack }: {
       )}
       <div className="grid gap-3 min-[560px]:grid-cols-2">
         {showManualFields && <>
-          <Field id="server-ip" label={tunnel ? '隧道地址' : '服务器 IP'} value={serverIp} onChange={(event) => setServerIp(event.target.value)} />
-          <Field id="server-port" label="端口" inputMode="numeric" value={serverPort} onChange={(event) => setServerPort(event.target.value)} />
+          <Field id="server-ip" label={tunnel ? '隧道地址' : '服务器 IP'} placeholder={tunnel ? '例如 frp-bus.com' : '例如 192.168.1.10'} value={serverIp} onChange={(event) => setServerIp(event.target.value)} />
+          <Field id="server-port" label="端口" inputMode="numeric" placeholder="例如 8888" hint="1–65535" value={serverPort} onChange={(event) => setServerPort(event.target.value)} />
         </>}
-        <Field id="username" label="用户名" value={username} onChange={(event) => setUsername(event.target.value)} />
-        <Field id="user-code" label="用户代码" value={userCode} onChange={(event) => setUserCode(event.target.value)} />
+        <Field id="username" label="用户名" placeholder="例如 Bob" value={username} onChange={(event) => setUsername(event.target.value)} />
+        <Field id="user-code" label="用户代码" placeholder="例如 B001" value={userCode} onChange={(event) => setUserCode(event.target.value)} />
         {showManualFields && <div className="flex flex-wrap items-center gap-2 min-[560px]:col-span-2">
           <Button variant="secondary" onClick={chooseCertificate} disabled={busy}>选择公开证书</Button>
           {certificateName && <>
@@ -472,10 +503,10 @@ export function LocalHostPage({ bridge, state, onBack }: {
       <PageHeader title="创建本地聊天室" onBack={onBack} busy={busy} />
       <form className="flex flex-col gap-4" onSubmit={(event) => { event.preventDefault(); startHost(); }}>
         <div className="grid gap-3 min-[560px]:grid-cols-2">
-          <Field id="host-username" name="username" label="用户名" autoComplete="username" required value={username} onChange={(event) => setUsername(event.target.value)} />
-          <Field id="host-user-code" name="userCode" label="用户代码" required value={userCode} onChange={(event) => setUserCode(event.target.value)} />
+          <Field id="host-username" name="username" label="用户名" autoComplete="username" placeholder="例如 Alice" required value={username} onChange={(event) => setUsername(event.target.value)} />
+          <Field id="host-user-code" name="userCode" label="用户代码" placeholder="例如 A001" required value={userCode} onChange={(event) => setUserCode(event.target.value)} />
         </div>
-        <Field id="host-password" name="password" label="密码" type="password" autoComplete="current-password" required value={password} onChange={(event) => setPassword(event.target.value)} />
+        <Field id="host-password" name="password" label="密码" type="password" autoComplete="current-password" placeholder="输入房主密码" hint="用于验证房主身份并启动本地服务。" required value={password} onChange={(event) => setPassword(event.target.value)} />
         {startError ? <p role="alert" className="text-small text-danger-text">{startError}</p> : (busy || state.connection.lastError) && <ConnectionStatus state={state} />}
         <div className="flex justify-end pt-2">
           <Button type="submit" variant="primary" aria-label="start-local-host" disabled={busy}>

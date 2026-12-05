@@ -122,12 +122,20 @@ describe('App', () => {
     expect(within(screen.getByRole('region', { name: '聊天' })).queryByText(message)).not.toBeInTheDocument();
   });
 
-  it('renders all connection modes while disconnected', () => {
+  it('shows two primary LAN cards upfront and folds remote and tunnel modes under 更多连接方式', () => {
     render(<App bridge={createFakeBridge(disconnectedState)} />);
 
-    expect(screen.getByRole('button', { name: 'remote-mode' })).toBeEnabled();
     expect(screen.getByRole('button', { name: 'local-host-mode' })).toBeEnabled();
     expect(screen.getByRole('button', { name: 'guest-mode' })).toBeEnabled();
+    expect(screen.queryByRole('button', { name: 'remote-mode' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'tunnel-mode' })).not.toBeInTheDocument();
+
+    const more = screen.getByRole('button', { name: /更多连接方式/ });
+    expect(more).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(more);
+    expect(more).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByRole('button', { name: 'remote-mode' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'tunnel-mode' })).toBeEnabled();
   });
 
   it('disables local hosting when a member package has no bundled server', () => {
@@ -164,6 +172,7 @@ describe('App', () => {
     const certificateFile = 'C:/chat/certs/host.crt';
     const bridge = createFakeBridge({ ...disconnectedState, savedConnection: { ...disconnectedState.savedConnection, caFile: certificateFile } });
     render(<App bridge={bridge} />);
+    fireEvent.click(screen.getByRole('button', { name: /更多连接方式/ }));
     fireEvent.click(screen.getByRole('button', { name: 'tunnel-mode' }));
 
     expect(screen.getByRole('heading', { name: '通过 TCP 隧道加入' })).toBeInTheDocument();
@@ -179,6 +188,7 @@ describe('App', () => {
   it('uses localhost as the certificate identity for a TCP tunnel endpoint', () => {
     const bridge = createFakeBridge(disconnectedState);
     render(<App bridge={bridge} />);
+    fireEvent.click(screen.getByRole('button', { name: /更多连接方式/ }));
     fireEvent.click(screen.getByRole('button', { name: 'tunnel-mode' }));
     fireEvent.change(screen.getByLabelText('隧道地址'), { target: { value: 'frp-bus.com' } });
     fireEvent.change(screen.getByLabelText('端口'), { target: { value: '50440' } });

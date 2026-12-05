@@ -645,6 +645,7 @@ describe('WorkspacePage', () => {
 
     fireEvent.click(within(openInfoPanel()).getByRole('button', { name: '频道管理' }));
     const dialog = screen.getByRole('dialog', { name: '频道管理' });
+    fireEvent.mouseDown(within(dialog).getByRole('tab', { name: '危险操作' }));
     fireEvent.click(within(dialog).getByRole('button', { name: '删除频道' }));
     expect(bridge.commands.some(({ type }) => type === 'room.action')).toBe(false);
     await act(async () => { fireEvent.click(within(dialog).getByRole('button', { name: '确认删除 #study' })); });

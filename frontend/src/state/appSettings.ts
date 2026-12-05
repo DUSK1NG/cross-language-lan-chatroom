@@ -20,13 +20,15 @@ export type AppSettings = {
   scrollMotion: ScrollMotion;
   caretMotion: boolean;
   updateSource: UpdateSource;
+  mutedConversations: string[];
 };
 
 const STORAGE_KEY = 'lan-chat.settings';
 const SETTINGS_EVENT = 'lan-chat-settings-changed';
 const defaults: AppSettings = {
   showSendTime: true, theme: 'system', accent: 'orange', messageSize: 'medium', bubbleRadius: 'medium',
-  newText: 'fade', bubbleMotion: 'fly', scrollMotion: 'smooth', caretMotion: true, updateSource: 'github'
+  newText: 'fade', bubbleMotion: 'fly', scrollMotion: 'smooth', caretMotion: true, updateSource: 'github',
+  mutedConversations: []
 };
 const themes: ThemePreference[] = ['system', 'light', 'dark'];
 export const accentPresets: AccentPreset[] = ['blue', 'green', 'violet', 'orange', 'rose'];
@@ -49,7 +51,10 @@ function sanitize(settings: AppSettings): AppSettings {
       : (settings.bubbleMotion as string) === 'grow' ? 'pop' : defaults.bubbleMotion,
     scrollMotion: scrollMotions.includes(settings.scrollMotion) ? settings.scrollMotion : defaults.scrollMotion,
     caretMotion: settings.caretMotion !== false,
-    updateSource: updateSources.includes(settings.updateSource) ? settings.updateSource : defaults.updateSource
+    updateSource: updateSources.includes(settings.updateSource) ? settings.updateSource : defaults.updateSource,
+    mutedConversations: Array.isArray(settings.mutedConversations)
+      ? Array.from(new Set(settings.mutedConversations.filter((key): key is string => typeof key === 'string' && key.trim().length > 0)))
+      : defaults.mutedConversations
   };
 }
 
@@ -70,6 +75,16 @@ export function saveAppSettings(settings: AppSettings) {
   window.localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
   window.localStorage.setItem('lan-chat.showSendTime', String(settings.showSendTime));
   window.dispatchEvent(new CustomEvent(SETTINGS_EVENT));
+}
+
+export function toggleConversationMuted(conversationKey: string): boolean {
+  const current = getAppSettings();
+  const exists = current.mutedConversations.includes(conversationKey);
+  const mutedConversations = exists
+    ? current.mutedConversations.filter((key) => key !== conversationKey)
+    : [...current.mutedConversations, conversationKey];
+  saveAppSettings({ ...current, mutedConversations });
+  return !exists;
 }
 
 export function useAppSettings() {

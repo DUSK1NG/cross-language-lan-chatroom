@@ -154,4 +154,25 @@ describe('ConversationSidebar', () => {
     fireEvent.click(screen.getByRole('menuitem', { name: '设置' }));
     expect(onSettings).toHaveBeenCalledOnce();
   });
+
+  it('mutes and unmutes a room via right-click menu with icon+text badge and muted unread style', async () => {
+    localStorage.clear();
+    const onToggleMute = vi.fn();
+    renderSidebar(sidebarState, { mutedKeys: new Set(), onToggleMute });
+
+    const lobby = screen.getByRole('button', { name: 'room-lobby' });
+    fireEvent.contextMenu(lobby);
+    fireEvent.click(await screen.findByRole('menuitem', { name: '免打扰（仅 @我 提醒）' }));
+    expect(onToggleMute).toHaveBeenCalledWith('room:lobby');
+    cleanup();
+
+    renderSidebar(sidebarState, { mutedKeys: new Set(['room:lobby']), onToggleMute });
+    const mutedLobby = screen.getByRole('button', { name: 'room-lobby' });
+    expect(within(mutedLobby).getByText('仅 @我')).toBeInTheDocument();
+    expect(mutedLobby.querySelector('[data-icon="muted"]')).not.toBeNull();
+    expect(within(mutedLobby).getByText('3')).toHaveClass('bg-muted-badge');
+
+    fireEvent.contextMenu(mutedLobby);
+    expect(await screen.findByRole('menuitem', { name: '取消免打扰' })).toBeInTheDocument();
+  });
 });

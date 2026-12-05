@@ -27,13 +27,15 @@ type ConversationSidebarProps = {
   canManageRoom?: boolean;
   /** Called after a conversation is chosen (the phone layout switches to the chat). */
   onSelected?: () => void;
+  mutedKeys?: Set<string>;
+  onToggleMute?: (key: string) => void;
   footer?: ReactNode;
 };
 
 /** Below this many conversations the separate search field is hidden (spec §3). */
 const searchThreshold = 6;
 
-export function ConversationSidebar({ state, bridge, filter, onFilterChange, onCreateRoom, onStartPrivate, onGroupTools, onJoinProtectedRoom, onSettings, onConnectionApprovals, onManageRoom, canManageRoom, onSelected, footer }: ConversationSidebarProps) {
+export function ConversationSidebar({ state, bridge, filter, onFilterChange, onCreateRoom, onStartPrivate, onGroupTools, onJoinProtectedRoom, onSettings, onConnectionApprovals, onManageRoom, canManageRoom, onSelected, mutedKeys, onToggleMute, footer }: ConversationSidebarProps) {
   const online = state.edition === 'online';
   const newLabel = online ? '发起私信' : '新建频道';
   const onNew = online ? onStartPrivate : onCreateRoom;
@@ -89,7 +91,7 @@ export function ConversationSidebar({ state, bridge, filter, onFilterChange, onC
       </div>
       {!online && <FilterTabs value={filter} onValueChange={onFilterChange} />}
       {entries.length > 0 ? (
-        <ConversationList entries={entries} active={state.navigation.activeConversation} onSelect={select}
+        <ConversationList entries={entries} active={state.navigation.activeConversation} mutedKeys={mutedKeys} onToggleMute={onToggleMute} onSelect={select}
           label={filter === 'direct' ? '私信列表' : filter === 'rooms' ? '群聊频道列表' : '全部会话'} />
       ) : (
         <div className="min-h-0 flex-1">

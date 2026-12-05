@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { Settings, Upload } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Settings, Upload } from 'lucide-react';
 
 import { createCommand } from '../bridge/chatBridge';
 import type { BridgeState, ChatBridgeClient, ConnectionApprovalRequest, MemberSummary, MessageItem } from '../bridge/types';
@@ -17,7 +17,8 @@ import { ResizeHandle, useSidebarWidth } from '../components/shell/ResizeHandle'
 import { ApprovalDialog } from '../components/dialogs/ApprovalDialog';
 import { JoinQrDialog } from '../components/dialogs/JoinQrDialog';
 import { OnlineGroupInfo, OnlineGroupTools } from '../components/dialogs/OnlineGroups';
-import { AdminConfirmDialog, CreateRoomDialog, JoinRoomDialog, MemberDialog, RoomManageDialog, StartPrivateDialog, type AdminAction, type RoomAction } from '../components/dialogs/RoomDialogs';
+import { AdminConfirmDialog, CreateRoomDialog, JoinRoomDialog, MemberDialog, RoomManageDialog, StartPrivateDialog, type AdminAction, type RoomAction, type RoomManageTab } from '../components/dialogs/RoomDialogs';
+import { toggleConversationMuted, useAppSettings } from '../state/appSettings';
 import { Avatar } from '../components/ui/avatar';
 import { Button } from '../components/ui/button';
 import { IconButton } from '../components/ui/icon-button';
@@ -82,7 +83,14 @@ export function WorkspacePage({ bridge, state, onSettings, onReconnect, theme = 
   const [joinFeedback, setJoinFeedback] = useState(idle);
   const [manageOpen, setManageOpen] = useState(false);
   const [managePending, setManagePending] = useState(false);
-  const [manageFeedback, setManageFeedback] = useState(idle);
+  const [manageFeedbacks, setManageFeedbacks] = useState<Record<RoomManageTab, CommandFeedbackProps>>({
+    members: idle, password: idle, danger: idle
+  });
+  const settings = useAppSettings();
+  const mutedKeys = useMemo(() => new Set(settings.mutedConversations), [settings.mutedConversations]);
+  const handleToggleMute = useCallback((conversationKey: string) => {
+    toggleConversationMuted(conversationKey);
+  }, []);
   const [approvalsOpen, setApprovalsOpen] = useState(false);
   const [qrOpen, setQrOpen] = useState(false);
   const [profile, setProfile] = useState<MemberSummary | null>(null);
@@ -197,15 +205,19 @@ export function WorkspacePage({ bridge, state, onSettings, onReconnect, theme = 
 
   const roomAction = (action: RoomAction, memberCode: string, reset: () => void, roomPassword?: string) => {
     if (!activeRoom || managePending) return;
+    const targetTab: RoomManageTab = action === 'set_password' ? 'password' : action === 'delete' ? 'danger' : 'members';
     const command = createCommand('room.action', { action, room: activeRoom, ...(memberCode ? { targetUserCode: memberCode } : {}), ...(roomPassword === undefined ? {} : { roomPassword }) });
     setManagePending(true);
-    setManageFeedback({ status: 'pending', message: '正在执行操作…' });
+    setManageFeedbacks((current) => ({ ...current, [targetTab]: { status: 'pending', message: '正在执行操作…' } }));
     const stop = track(onResult(bridge, command.id, (ok, message) => {
       stop();
       setManagePending(false);
-      if (!ok) { setManageFeedback({ status: 'error', message: message ?? '操作失败。' }); return; }
+      if (!ok) {
+        setManageFeedbacks((current) => ({ ...current, [targetTab]: { status: 'error', message: message ?? '操作失败。' } }));
+        return;
+      }
       reset();
-      setManageFeedback({ status: 'success', message: '操作成功。' });
+      setManageFeedbacks((current) => ({ ...current, [targetTab]: { status: 'success', message: '操作成功。' } }));
       if (action === 'delete') {
         setManageOpen(false);
         if (!state.lanRoomRoles) bridge.dispatch(createCommand('conversation.selectRoom', { room: 'lobby' }));
@@ -232,7 +244,7 @@ export function WorkspacePage({ bridge, state, onSettings, onReconnect, theme = 
     bridge.dispatch(createCommand('admin.action', { action: approve ? 'approve_connection' : 'deny_connection', targetUserCode: request.userCode, messageId: request.id }));
   };
 
-  const openManage = () => { setManageFeedback(idle); setManageOpen(true); };
+  const openManage = () => { setManageFeedbacks({ members: idle, password: idle, danger: idle }); setManageOpen(true); };
   const openCreate = () => { setCreateFeedback(idle); setCreateOpen(true); };
   const openPrivate = () => { setPrivateFeedback(idle); setPrivateOpen(true); };
   const submitPrivate = (userCode: string) => {
@@ -310,6 +322,7 @@ export function WorkspacePage({ bridge, state, onSettings, onReconnect, theme = 
             onGroupTools={state.onlineGroups ? () => setGroupTools(true) : undefined}
             onSettings={onSettings} onConnectionApprovals={() => setApprovalsOpen(true)} onManageRoom={openManage}
             canManageRoom={canManageRoom && Boolean(activeRoom)} onSelected={selectFromList}
+            mutedKeys={mutedKeys} onToggleMute={handleToggleMute}
             footer={<IdentityCard state={state} onSettings={onSettings} />} />
           {!narrow && <ResizeHandle width={sidebarWidth} onWidthChange={setSidebarWidth} />}
         </div>
@@ -368,12 +381,13 @@ export function WorkspacePage({ bridge, state, onSettings, onReconnect, theme = 
       )}
 
       <CreateRoomDialog open={createOpen} onOpenChange={setCreateOpen} pending={createPending} feedback={createFeedback} onSubmit={submitCreate} />
-      {privateOpen && <StartPrivateDialog pending={privateFeedback.status === 'pending'} feedback={privateFeedback} onClose={() => setPrivateOpen(false)} onSubmit={submitPrivate} />}
+      {privateOpen && <StartPrivateDialog pending={privateFeedback.status === 'pending'} feedback={privateFeedback} members={state.members} localUserCode={state.identity.userCode} onClose={() => setPrivateOpen(false)} onSubmit={submitPrivate} />}
       {groupTools && <OnlineGroupTools state={state} bridge={bridge} onClose={() => setGroupTools(false)}
         onCreated={() => { setGroupTools(false); selectFromList(); }} />}
       {joinRoom && <JoinRoomDialog room={joinRoom} pending={joinPending} feedback={joinFeedback}
         onClose={() => setJoinRoom(null)} onSubmit={(password) => submitJoin(joinRoom, password)} />}
-      <RoomManageDialog key={activeRoom} open={manageOpen && canManageRoom} onOpenChange={setManageOpen} room={activeRoom} pending={managePending} feedback={manageFeedback}
+      <RoomManageDialog key={activeRoom} open={manageOpen && canManageRoom} onOpenChange={setManageOpen} room={activeRoom} pending={managePending}
+        feedback={manageFeedbacks.members} tabFeedbacks={manageFeedbacks} members={state.members} localUserCode={state.identity.userCode}
         canDelete={canAdministerRoom} canEditRoles={canEditRoomRoles} canSetPassword={canEditRoomRoles && room?.private === true} onAction={roomAction} />
       <ApprovalDialog open={approvalsOpen} onOpenChange={setApprovalsOpen} requests={approvals} onResolve={resolveApproval} />
       {state.joinCode && <JoinQrDialog bridge={bridge} open={qrOpen} onOpenChange={setQrOpen} join={state.joinCode} />}
@@ -398,8 +412,11 @@ function IdentityCard({ state, onSettings }: { state: BridgeState; onSettings?: 
         <strong className="truncate text-body font-medium text-ink">{state.identity.displayName}
           <span className="num font-normal text-ink-3"> #{state.identity.userCode}</span>
         </strong>
-        <small className={cn('mt-0.5 truncate text-small', connected ? 'text-ink-3' : 'text-warning')}>
-          {status}{state.identity.admin ? ' · 管理员' : ''}
+        <small className={cn('mt-0.5 flex items-center gap-1 truncate text-small', connected ? 'text-ink-3' : 'text-warning')}>
+          {connected
+            ? <CheckCircle2 size={12} aria-hidden="true" className="shrink-0 text-online" />
+            : <AlertTriangle size={12} aria-hidden="true" className="shrink-0 text-warning" />}
+          <span className="truncate">{status}{state.identity.admin ? ' · 管理员' : ''}</span>
         </small>
       </span>
       {onSettings && <IconButton label="设置" size="sm" onClick={onSettings} tooltip="设置" ><Settings size={18} aria-hidden="true" /></IconButton>}

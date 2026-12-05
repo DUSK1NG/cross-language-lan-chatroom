@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { motion, useAnimationControls } from 'framer-motion';
-import { ArrowLeft, Lock, MoreVertical, RefreshCw, Search, ShieldCheck, SlidersHorizontal, Users, X } from 'lucide-react';
+import { ArrowLeft, Bot, CheckCircle2, CircleOff, Lock, MoreVertical, RefreshCw, Search, ShieldCheck, SlidersHorizontal, Users, X } from 'lucide-react';
 
 import type { BridgeState, ChatBridgeClient } from '../../bridge/types';
 import { Avatar } from '../ui/avatar';
@@ -33,9 +33,15 @@ export function ChatHeader({ state, infoOpen, onToggleInfo, canManage = false, o
   const conversation = state.navigation.activeConversation;
   const onlineEdition = state.edition === 'online';
   const isRoom = conversation?.kind === 'room';
+  const activeRoom = isRoom ? state.rooms.find(({ roomName }) => roomName === conversation.id) : undefined;
   const group = conversation?.kind === 'group' ? state.groups?.find(({ id }) => id === conversation.id) : undefined;
   const online = state.members.filter((member) => member.online).length;
   const peer = conversation?.kind === 'dm' ? state.members.find((member) => member.userCode === conversation.userCode) : undefined;
+  const isAiConversation = Boolean(
+    conversation?.kind === 'dm' && !conversation.mls
+    && (/^bot/i.test(conversation.userCode) || /\b(ai|bot)\b|机器人/i.test(conversation.title))
+  );
+  const showDmPresence = conversation?.kind === 'dm' && !onlineEdition;
   const subtitle = isRoom
     ? `${state.members.length} 名成员，${online} 人在线`
     : group ? `${group.memberCount} 名成员`
@@ -74,10 +80,29 @@ export function ChatHeader({ state, infoOpen, onToggleInfo, canManage = false, o
           <span className="flex min-w-0 flex-col">
             <h1 aria-label={isRoom ? `# ${conversation.title}` : undefined} className="truncate text-name font-semibold text-ink">{conversation.title}</h1>
             <span className="flex min-w-0 items-center gap-2 text-small text-ink-2">
-              <span className="num truncate">{subtitle}</span>
+              {showDmPresence ? (
+                <span data-status-badge={peer?.online ? 'online' : 'offline'} className="inline-flex shrink-0 items-center gap-1">
+                  {peer?.online
+                    ? <CheckCircle2 size={12} aria-hidden="true" className="text-online" />
+                    : <CircleOff size={12} aria-hidden="true" className="text-ink-3" />}
+                  <span>{subtitle}</span>
+                </span>
+              ) : (
+                <span className="num truncate">{subtitle}</span>
+              )}
+              {activeRoom?.private && (
+                <span className="inline-flex shrink-0 items-center gap-1 text-warning" title="该频道为私密频道">
+                  <Lock size={12} aria-hidden="true" data-icon="private-lock" />私密频道
+                </span>
+              )}
               {conversation.mls && (
                 <span className="inline-flex shrink-0 items-center gap-1 text-ink-2" title="该会话通过 MLS 端到端加密">
                   <Lock size={12} aria-hidden="true" data-icon="e2ee" />端到端加密
+                </span>
+              )}
+              {isAiConversation && (
+                <span className="inline-flex shrink-0 items-center gap-1 rounded-sm bg-hover px-1.5 py-0.5 text-small text-ink-2" title="AI 对话内容由模型服务处理，不启用端到端加密">
+                  <Bot size={12} aria-hidden="true" data-icon="ai-bot" />AI 对话 · 非加密
                 </span>
               )}
             </span>
