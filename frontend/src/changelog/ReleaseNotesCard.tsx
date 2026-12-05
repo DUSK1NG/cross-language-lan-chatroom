@@ -26,7 +26,7 @@ export function ReleaseNotesCard({ open = true, notes = currentRelease, onClose 
         <div className="flex items-center gap-4 rounded-md bg-bg p-4">
           <LChatMark className="size-12 shrink-0" />
           <span className="flex min-w-0 flex-col">
-            <strong className="num text-name font-semibold">LAN Chat v{notes.version}</strong>
+            <strong className="num text-name font-semibold">LetsChat v{notes.version}</strong>
             <span className="text-small text-ink-2">{notes.summary}</span>
           </span>
         </div>

@@ -23,7 +23,7 @@ type BridgeUnavailablePageProps = { message: string; onRetry(): void };
 export function BridgeUnavailablePage({ message, onRetry }: BridgeUnavailablePageProps) {
   return (
     <StatusScreen icon={<Unplug size={28} />} title="界面暂时不可用" alert={message}
-      note="请从 LAN Chat 桌面应用重新打开此页面。"
+      note="请从 LetsChat 桌面应用重新打开此页面。"
       actions={<Button variant="primary" onClick={onRetry}>重试连接</Button>} />
   );
 }

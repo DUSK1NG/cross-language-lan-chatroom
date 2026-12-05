@@ -77,7 +77,7 @@ export function ModeSelectionPage({ onRemote, onGuest, onTunnel, onLocalHost, ho
   ];
   return (
     <main className="scroll-thin flex h-full w-full justify-center overflow-y-auto bg-bg px-6 py-10 text-ink">
-      <section aria-label="LAN Chat" className="my-auto flex w-full max-w-[400px] flex-col gap-7">
+      <section aria-label="LetsChat" className="my-auto flex w-full max-w-[400px] flex-col gap-7">
         <header className="flex flex-col gap-1.5">
           <LChatWordmark className="h-10 w-auto self-start text-ink" label="LChat 标识" />
           <span className="text-small text-ink-2">本地网络聊天 · 端到端加密</span>
@@ -358,7 +358,7 @@ export function RemoteConnectionPage({ bridge, state, mode, onBack }: {
       </p>
       {tunnel && <section aria-label="tunnel-connection-guide" className="flex flex-col gap-1 rounded-md bg-bg px-4 py-3">
         <strong className="flex items-center gap-2 text-body font-medium"><ShieldCheck size={16} aria-hidden="true" className="text-accent-text" />安全边界</strong>
-        <p className="text-small text-ink-2">LAN Chat 只建立 TLS 聊天连接，不启动或配置隧道，也不会读取隧道令牌、私钥或配置文件。</p>
+        <p className="text-small text-ink-2">LetsChat 只建立 TLS 聊天连接，不启动或配置隧道，也不会读取隧道令牌、私钥或配置文件。</p>
       </section>}
       {guest && (
         <section aria-label="lan-host-discovery" className="relative flex flex-col gap-3 overflow-hidden rounded-md bg-bg p-4">

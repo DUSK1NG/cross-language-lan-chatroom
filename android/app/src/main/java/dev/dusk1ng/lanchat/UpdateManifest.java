@@ -12,10 +12,12 @@ import java.util.regex.Pattern;
 final class UpdateManifest {
     static final String PLATFORM = "android-arm64";
     static final String APK_NAME = "LANChat-Android-arm64.apk";
+    static final String REBRANDED_APK_NAME = "LetsChat-Android-arm64.apk";
     static final long MAX_APK_BYTES = 128L * 1024 * 1024;
 
     private static final Pattern VERSION = Pattern.compile("(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})");
-    private static final Pattern ANDROID_VERSION = Pattern.compile("0\\.4\\.(0|[1-9][0-9]{0,8})");
+    private static final Pattern ANDROID_LEGACY_VERSION = Pattern.compile("0\\.4\\.(0|[1-9][0-9]{0,8})");
+    private static final Pattern ANDROID_MODERN_VERSION = Pattern.compile("([2-9]|[1-9][0-9]{1,8})\\.(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})");
     private static final Pattern BASE64 = Pattern.compile("[A-Za-z0-9+/]{1,4096}={0,2}");
 
     private UpdateManifest() {}
@@ -36,7 +38,7 @@ final class UpdateManifest {
             URI url = new URI(platform.getString("url"));
             String path = url.getRawPath() == null ? "" : url.getRawPath();
             if (!"https".equals(url.getScheme()) || url.getHost() == null || url.getRawUserInfo() != null
-                    || !path.endsWith("/" + APK_NAME)) {
+                    || (!path.endsWith("/" + APK_NAME) && !path.endsWith("/" + REBRANDED_APK_NAME))) {
                 throw new IOException("清单里的安装包地址不属于本应用");
             }
             long size = platform.getLong("size");
@@ -50,12 +52,21 @@ final class UpdateManifest {
         }
     }
 
-    /** The release version this build corresponds to: Android 0.4.N ships with release 1.4.N. */
+    /**
+     * The release version this build corresponds to:
+     * legacy Android 0.4.N ships with release 1.4.N; LetsChat 2.x.y+ uses the unified release version directly.
+     */
     static String releaseVersion(String androidVersionName) throws IOException {
-        if (androidVersionName == null || !ANDROID_VERSION.matcher(androidVersionName).matches()) {
-            throw new IOException("无法识别当前版本 " + androidVersionName);
+        if (androidVersionName == null) {
+            throw new IOException("无法识别当前版本 null");
         }
-        return "1.4." + androidVersionName.substring("0.4.".length());
+        if (ANDROID_LEGACY_VERSION.matcher(androidVersionName).matches()) {
+            return "1.4." + androidVersionName.substring("0.4.".length());
+        }
+        if (ANDROID_MODERN_VERSION.matcher(androidVersionName).matches()) {
+            return androidVersionName;
+        }
+        throw new IOException("无法识别当前版本 " + androidVersionName);
     }
 
     static boolean isNewer(String candidate, String current) {

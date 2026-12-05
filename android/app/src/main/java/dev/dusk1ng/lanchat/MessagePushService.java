@@ -151,13 +151,13 @@ public final class MessagePushService extends FirebaseMessagingService {
         // appears once the device is unlocked. Neither carries message text.
         Notification lockScreen = new Notification.Builder(context, channel)
                 .setSmallIcon(R.drawable.ic_notification)
-                .setContentTitle("LAN Chat")
+                .setContentTitle("LetsChat")
                 .setContentText("收到新消息")
                 .build();
         String name = knownName(context, recipient, conversation);
         Notification notification = new Notification.Builder(context, channel)
                 .setSmallIcon(R.drawable.ic_notification)
-                .setContentTitle(name == null || name.isEmpty() ? "LAN Chat" : name)
+                .setContentTitle(name == null || name.isEmpty() ? "LetsChat" : name)
                 .setContentText(group ? "收到新群消息" : "收到新消息")
                 .setVisibility(Notification.VISIBILITY_PRIVATE)
                 .setPublicVersion(lockScreen)

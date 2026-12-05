@@ -17,11 +17,19 @@ def rustProject = rootProject.file('transport-rust')
 def rustTarget = layout.buildDirectory.dir('rust-target')
 def rustJni = layout.buildDirectory.dir('generated/rust-jni')
 def workspaceManifest = rootProject.file('../Cargo.toml')
-def workspaceVersion = (workspaceManifest.getText('UTF-8') =~ /(?m)^\[workspace\.package\][^\[]*?^version\s*=\s*"1\.4\.(\d+)"/)
+def workspaceVersion = (workspaceManifest.getText('UTF-8') =~ /(?m)^\[workspace\.package\][^\[]*?^version\s*=\s*"(\d+)\.(\d+)\.(\d+)"/)
 if (!workspaceVersion.find()) {
-    throw new GradleException('配置 Android 版本映射需要工作区版本 1.4.x')
+    throw new GradleException('配置 Android 版本映射需要工作区版本 X.Y.Z')
 }
-def releasePatch = workspaceVersion.group(1).toInteger()
+def releaseMajor = workspaceVersion.group(1).toInteger()
+def releaseMinor = workspaceVersion.group(2).toInteger()
+def releasePatch = workspaceVersion.group(3).toInteger()
+def androidVersionCode = (releaseMajor == 1 && releaseMinor == 4)
+        ? (16 + releasePatch)
+        : (releaseMajor * 10000 + releaseMinor * 100 + releasePatch)
+def androidVersionName = (releaseMajor == 1 && releaseMinor == 4)
+        ? "0.4.${releasePatch}"
+        : "${releaseMajor}.${releaseMinor}.${releasePatch}"
 def releaseKeystore = providers.environmentVariable('LANCHAT_ANDROID_KEYSTORE').orNull
 // The Online edition's updater public key, the one that signs the Android APK. Public by design:
 // it is the trust anchor the app checks downloaded updates against. Empty in local builds.
@@ -36,8 +44,8 @@ android {
         applicationId 'dev.dusk1ng.lanchat'
         minSdk 28
         targetSdk 35
-        versionCode (16 + releasePatch)
-        versionName "0.4.${releasePatch}"
+        versionCode androidVersionCode
+        versionName androidVersionName
         ndk.abiFilters 'arm64-v8a'
         buildConfigField 'String', 'UPDATER_PUBLIC_KEY', "\"${updaterPublicKey}\""
     }

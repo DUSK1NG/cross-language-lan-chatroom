@@ -138,11 +138,11 @@ export function SettingsPage({ bridge, state, onBack, onShowReleaseNotes }: Sett
               </>
             )}
             {category === 'about' && (
-              <Group title="LAN Chat">
+              <Group title={state.edition === 'online' ? 'LetsChat' : 'LAN Chat'}>
                 <div className="flex items-center gap-4 px-4 py-4">
                   <LChatMark className="size-12 shrink-0" />
                   <span className="flex min-w-0 flex-1 flex-col">
-                    <strong className="text-name font-semibold">LAN Chat {currentRelease.version}</strong>
+                    <strong className="text-name font-semibold">{state.edition === 'online' ? 'LetsChat' : 'LAN Chat'} {currentRelease.version}</strong>
                     <small className="text-small text-ink-2">{currentRelease.codename} · {currentRelease.date}</small>
                   </span>
                   {onShowReleaseNotes && <Button variant="secondary" onClick={onShowReleaseNotes}><Sparkles size={16} aria-hidden="true" />版本说明</Button>}

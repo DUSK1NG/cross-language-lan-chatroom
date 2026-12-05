@@ -615,7 +615,7 @@ public final class MainActivity extends Activity {
         accountPage.addView(content, new LinearLayout.LayoutParams(width, -2));
         FrameLayout cover = new FrameLayout(this);
         cover.setBackground(bookCard(24));
-        TextView brand = title("LAN Chat");
+        TextView brand = title("LetsChat");
         brand.setGravity(Gravity.BOTTOM | Gravity.START);
         brand.setPadding(dp(20), 0, dp(20), dp(16));
         cover.addView(brand, new FrameLayout.LayoutParams(-1, -1));
@@ -3672,7 +3672,7 @@ public final class MainActivity extends Activity {
         fullScreen.addView(viewer, new LinearLayout.LayoutParams(-1, 0, 1));
         String extension = "image/png".equals(mime) ? ".png" : ".jpg";
         header.addView(button("保存", false,
-                () -> chooseSaveLocation(new SavedDocument(file, "LAN Chat" + extension, mime, false))));
+                () -> chooseSaveLocation(new SavedDocument(file, "LetsChat" + extension, mime, false))));
         header.addView(button("分享", false, () -> shareImage(file, mime, extension)));
         Button close = button("关闭", false, () -> {
             viewer.animate().alpha(0f).scaleX(0.97f).scaleY(0.97f)

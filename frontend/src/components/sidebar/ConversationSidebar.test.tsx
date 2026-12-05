@@ -196,4 +196,10 @@ describe('ConversationSidebar', () => {
     fireEvent.contextMenu(mutedLobby);
     expect(await screen.findByRole('menuitem', { name: '取消免打扰' })).toBeInTheDocument();
   });
+
+  it('displays LetsChat brand title in online edition and LAN Chat in lan edition', () => {
+    renderSidebar({ ...sidebarState, edition: 'online', rooms: [], directMessages: [] });
+    expect(screen.getByText('LetsChat')).toBeInTheDocument();
+    expect(screen.queryByText('LAN Chat Online')).not.toBeInTheDocument();
+  });
 });
