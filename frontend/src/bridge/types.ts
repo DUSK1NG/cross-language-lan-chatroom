@@ -65,7 +65,7 @@ export type MessageItem = {
   content: string;
   selfMessage: boolean;
   systemMessage: boolean;
-  deliveryState?: 'queued' | 'sent' | 'delivered' | 'failed';
+  deliveryState?: 'queued' | 'waiting' | 'sent' | 'delivered' | 'failed';
   attachment?: MessageAttachment;
   imageSize?: number;
   imagePeer?: string;

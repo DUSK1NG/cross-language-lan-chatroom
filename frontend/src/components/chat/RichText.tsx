@@ -14,9 +14,16 @@ type RichTextProps = {
  * Message body with links, `inline code` and filesystem paths (spec §6).
  * Link navigation is delegated to the desktop shell.
  */
+const MIN_SEGMENT_CHARS = 72;
+const MAX_SEGMENT_CHARS = 2000;
+
 export const RichText = memo(function RichText({ text, self, onCopyPath }: RichTextProps) {
   const tokens = useMemo(() => tokenize(text), [text]);
-  const segmenter = useMemo(() => !self && text.length >= 72 ? new Intl.Segmenter(undefined, { granularity: 'word' }) : null, [self, text.length]);
+  const segmenter = useMemo(() => {
+    if (self || text.length < MIN_SEGMENT_CHARS || text.length > MAX_SEGMENT_CHARS) return null;
+    if (typeof Intl === 'undefined' || typeof Intl.Segmenter !== 'function') return null;
+    return new Intl.Segmenter(undefined, { granularity: 'word' });
+  }, [self, text.length]);
   let nextWord = 0;
   return (
     <>

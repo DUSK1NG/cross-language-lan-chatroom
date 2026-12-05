@@ -507,4 +507,90 @@ describe('Composer', () => {
     expect(bridge.commands[1]).toMatchObject({ type: 'attachment.chooseUpload', payload: { room: 'lobby' } });
     expect(bridge.commands[1].id).not.toBe(commandId);
   });
+
+  it('unlocks after 15 seconds when the bridge never replies to a send command', () => {
+    vi.useFakeTimers();
+    try {
+      const bridge = new ControllableBridge();
+      render(<MessageComposer state={connectedRoomState} bridge={bridge} draft="stuck?" onDraftChange={vi.fn()} onCommandResult={vi.fn()} />);
+
+      const sendButton = screen.getByRole('button', { name: '发送消息' });
+      fireEvent.click(sendButton);
+      expect(sendButton).toBeDisabled();
+
+      act(() => { vi.advanceTimersByTime(15_000); });
+      expect(sendButton).toBeEnabled();
+      expect(screen.getByRole('alert')).toHaveTextContent(/15 秒/);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('prefixes every line of a multi-line quote so later lines do not leak into the reply', () => {
+    const bridge = new ControllableBridge();
+    render(
+      <MessageComposer
+        state={connectedRoomState}
+        bridge={bridge}
+        quote={{ displayName: 'Bob', content: '第一行\n第二行' }}
+        draft="收到"
+        onDraftChange={vi.fn()}
+        onCommandResult={vi.fn()}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: '发送消息' }));
+    expect(bridge.commands[0]).toMatchObject({
+      type: 'chat.sendRoom',
+      payload: { room: 'lobby', content: '> Bob: 第一行\n> 第二行\n收到' }
+    });
+  });
+
+  it('opens a keyboard-navigable @ mention picker and inserts the chosen member without sending', () => {
+    const bridge = new ControllableBridge();
+    const onDraftChange = vi.fn();
+    const stateWithMembers: BridgeState = {
+      ...connectedRoomState,
+      members: [
+        { displayName: 'Alice', userCode: 'A001', online: true, admin: false },
+        { displayName: 'Bob', userCode: 'B002', online: true, admin: false },
+        { displayName: '陈晨', userCode: 'C003', online: true, admin: false }
+      ]
+    };
+    render(<MessageComposer state={stateWithMembers} bridge={bridge} draft="你好 @" onDraftChange={onDraftChange} onCommandResult={vi.fn()} />);
+
+    const textarea = screen.getByLabelText('消息输入框') as HTMLTextAreaElement;
+    textarea.setSelectionRange(4, 4);
+    fireEvent.select(textarea);
+
+    const picker = screen.getByRole('listbox', { name: '提及成员' });
+    expect(within(picker).getByRole('option', { name: /Bob/ })).toBeInTheDocument();
+    expect(within(picker).getByRole('option', { name: /陈晨/ })).toBeInTheDocument();
+
+    fireEvent.keyDown(textarea, { key: 'ArrowDown' });
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+
+    expect(onDraftChange).toHaveBeenLastCalledWith('你好 @陈晨 ');
+    expect(bridge.commands).toHaveLength(0);
+  });
+
+  it('triggers image upload when pasting an image with Ctrl+V', () => {
+    const bridge = new ControllableBridge();
+    const onlineDm: BridgeState = {
+      ...connectedRoomState,
+      edition: 'online',
+      navigation: { page: 'workspace', activeConversation: { kind: 'dm', id: 'B002', title: 'Bob', userCode: 'B002' } }
+    };
+    render(<MessageComposer state={onlineDm} bridge={bridge} draft="" onDraftChange={vi.fn()} onCommandResult={vi.fn()} />);
+
+    const textarea = screen.getByLabelText('消息输入框');
+    fireEvent.paste(textarea, {
+      clipboardData: {
+        items: [{ kind: 'file', type: 'image/png', getAsFile: () => new File(['png'], 'paste.png', { type: 'image/png' }) }],
+        files: []
+      }
+    });
+
+    expect(bridge.commands[0]).toMatchObject({ type: 'image.chooseUpload', payload: { targetUserCode: 'B002' } });
+  });
 });
