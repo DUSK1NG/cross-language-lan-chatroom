@@ -27,8 +27,9 @@ use lan_chat_protocol::{
     ONLINE_GROUPS, ONLINE_IMAGES, ONLINE_MESSAGE_EDIT, ONLINE_SOCIAL, read_message, write_message,
 };
 use lan_chat_protocol::{
-    E2EE_GROUP_TEXT, ONLINE_BOT_KEY_SYNC, ONLINE_BOT_PERSONA_SYNC, ONLINE_BOT_SETTINGS,
-    ONLINE_GROUP_ATTACHMENTS, ONLINE_GROUP_MANAGEMENT, ONLINE_HISTORY_PAGES, RECOVERY_BACKUP,
+    E2EE_DM_TEXT, E2EE_GROUP_TEXT, ONLINE_BOT_KEY_SYNC, ONLINE_BOT_PERSONA_SYNC,
+    ONLINE_BOT_SETTINGS, ONLINE_GROUP_ATTACHMENTS, ONLINE_GROUP_MANAGEMENT, ONLINE_HISTORY_PAGES,
+    RECOVERY_BACKUP,
 };
 use online::{
     AuthConfig, AuthControl, DEFAULT_FILE_IO_CONCURRENCY, FileIoService, Online, OnlineLimits,
@@ -787,6 +788,10 @@ async fn serve(
         .capabilities
         .iter()
         .any(|value| value == E2EE_GROUP_TEXT);
+    let e2ee_dm_text = request
+        .capabilities
+        .iter()
+        .any(|value| value == E2EE_DM_TEXT);
     let recovery_backup = request
         .capabilities
         .iter()
@@ -873,6 +878,9 @@ async fn serve(
     }
     if e2ee_group_text {
         capabilities.push(E2EE_GROUP_TEXT.into());
+    }
+    if e2ee_dm_text {
+        capabilities.push(E2EE_DM_TEXT.into());
     }
     if recovery_backup {
         capabilities.push(RECOVERY_BACKUP.into());

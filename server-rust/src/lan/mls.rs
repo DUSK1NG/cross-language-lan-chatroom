@@ -5,11 +5,12 @@ use uuid::Uuid;
 use super::{Hub, Peer, validate_room_name};
 use crate::{
     mls_store::{
-        Control, CreateOutcome, MAX_ID_BYTES, PROPOSAL_ACTION_MISSING, RejoinOutcome,
-        WELCOME_GROUP_MISSING, create_group, fetch_key_package, group, hash, publish_key_package,
-        rejoin_or_reset, sync_group,
+        Control, CreateOutcome, DM_GROUP_PREFIX, MAX_ID_BYTES, PROPOSAL_ACTION_MISSING,
+        RejoinOutcome, WELCOME_GROUP_MISSING, account_of_member, actor_member_id, create_group,
+        dm_group_participants, fetch_account_key_packages, fetch_key_package, group, hash,
+        mls_member_id, publish_key_package, rejoin_or_reset, sync_group,
     },
-    store::{Rejected, Store, user_code},
+    store::{Rejected, Store},
 };
 
 #[cfg(test)]
@@ -26,6 +27,7 @@ impl Hub {
     pub(super) fn mls(&mut self, id: Uuid, command: &Message) -> Result<()> {
         let peer = &self.clients[&id];
         let author = peer.identity.code.clone();
+        let actor = actor_member_id(&author, &command.user_code)?;
         let mut response = Message {
             kind: command.kind.clone(),
             command_id: command.command_id.clone(),
@@ -33,45 +35,53 @@ impl Hub {
         };
         match command.kind.as_str() {
             "mls.key_package.publish" => {
-                publish_key_package(&self.store, &author, &command.key_package)?;
-                response.user_code = peer.identity.display_code.clone();
+                publish_key_package(&self.store, &actor, &command.key_package)?;
+                response.user_code = if actor == author {
+                    peer.identity.display_code.clone()
+                } else {
+                    actor
+                };
                 response.content = "stored".into();
                 self.deliver(id, response);
                 return Ok(());
             }
             "mls.key_package.fetch" => {
-                let target = user_code(&command.target_user_code)?;
-                let room = if command.room.is_empty() && target != author {
+                let (target_account, target_member) = mls_member_id(&command.target_user_code)?;
+                let dm_allowed = if command.group_id.starts_with(DM_GROUP_PREFIX) {
+                    let (first, second) = dm_group_participants(&command.group_id)?;
+                    (author == first || author == second)
+                        && (target_account == first || target_account == second)
+                } else {
+                    false
+                };
+                let room = if command.room.is_empty() && target_account != author && !dm_allowed {
                     &peer.room
                 } else {
                     &command.room
                 };
                 ensure!(
-                    self.mls_access(peer, &target, room)?,
+                    dm_allowed || self.mls_access(peer, &target_account, room)?,
                     Rejected("MLS key package access denied")
                 );
-                response.key_package = fetch_key_package(&self.store, &target)?;
+                response.key_package = fetch_key_package(&self.store, &target_member)?;
+                if !target_member.contains('#') {
+                    let all = fetch_account_key_packages(&self.store, &target_account)?;
+                    if all.len() > 1 || all.iter().any(|(m, _)| m.contains('#')) {
+                        response.users = all
+                            .into_iter()
+                            .map(|(member, kp)| format!("{member} {kp}"))
+                            .collect();
+                    }
+                }
+                response.group_id = command.group_id.clone();
                 response.room = room.clone();
-                response.target_user_code = target;
+                response.target_user_code = target_member;
                 self.deliver(id, response);
                 return Ok(());
             }
             _ => (),
         }
 
-        let room = if command.room.is_empty() {
-            peer.room.clone()
-        } else {
-            command.room.clone()
-        };
-        validate_room_name(&room)?;
-        // Accepting a welcome only activates the sender's own pending welcome, and the user
-        // may be in another room by then. Every frame that stores data needs the sender in
-        // the room, which already implies the sender may join it.
-        ensure!(
-            command.kind == "mls.group.welcome.accept" || peer.room == room,
-            ROOM_DENIED
-        );
         ensure!(
             !command.group_id.is_empty() && command.group_id.len() <= MAX_ID_BYTES,
             Rejected("Invalid MLS group ID")
@@ -80,18 +90,53 @@ impl Hub {
             command.proposal_id.len() <= MAX_ID_BYTES,
             Rejected("Invalid MLS proposal ID")
         );
-        let is_owner = peer.admin
-            || self
-                .rooms
-                .get(&room)
-                .is_some_and(|def| def.owner == author);
-        response.room = room.clone();
+
+        let dm_pair = if command.group_id.starts_with(DM_GROUP_PREFIX) {
+            let (first, second) = dm_group_participants(&command.group_id)?;
+            ensure!(
+                author == first || author == second,
+                Rejected("MLS DM group access denied")
+            );
+            Some((first, second))
+        } else {
+            None
+        };
+
+        let (scope, is_owner) = if let Some((ref first, ref second)) = dm_pair {
+            (format!("dm:{first}:{second}"), true)
+        } else {
+            let room = if command.room.is_empty() {
+                peer.room.clone()
+            } else {
+                command.room.clone()
+            };
+            validate_room_name(&room)?;
+            // Accepting a welcome only activates the sender's own pending welcome, and the user
+            // may be in another room by then. Every frame that stores data needs the sender in
+            // the room, which already implies the sender may join it.
+            ensure!(
+                command.kind == "mls.group.welcome.accept" || peer.room == room,
+                ROOM_DENIED
+            );
+            let is_owner = peer.admin
+                || self
+                    .rooms
+                    .get(&room)
+                    .is_some_and(|def| def.owner == author);
+            (room, is_owner)
+        };
+        let room = scope;
+        response.room = if dm_pair.is_some() {
+            String::new()
+        } else {
+            room.clone()
+        };
         response.group_id = command.group_id.clone();
         response.epoch = command.epoch;
         response.proposal_id = command.proposal_id.clone();
 
         match command.kind.as_str() {
-            "mls.group.create" => match create_group(&mut self.store, &command.group_id, &room, &author)? {
+            "mls.group.create" => match create_group(&mut self.store, &command.group_id, &room, &actor)? {
                 CreateOutcome::Created { epoch, members } => {
                     response.epoch = epoch;
                     response.users = members;
@@ -104,7 +149,7 @@ impl Hub {
                 }
             },
             "mls.group.sync" => {
-                let synced = sync_group(&self.store, &command.group_id, &room, &author, command.epoch)?;
+                let synced = sync_group(&self.store, &command.group_id, &room, &actor, command.epoch)?;
                 if !synced.exists {
                     response.epoch = 0;
                     response.content = "not_found".into();
@@ -129,23 +174,26 @@ impl Hub {
                     &mut self.store,
                     &command.group_id,
                     &room,
-                    &author,
+                    &actor,
                     reset_requested,
                     is_owner,
                 )? {
                     RejoinOutcome::Reset => {
                         response.content = "reset".into();
+                        let targets = dm_pair
+                            .as_ref()
+                            .map(|(first, second)| vec![first.clone(), second.clone()]);
                         self.mls_broadcast(
                             id,
                             &room,
-                            None,
+                            targets,
                             Message {
                                 kind: "mls.group.rejoin_request".into(),
                                 command_id: String::new(),
                                 group_id: command.group_id.clone(),
-                                room: room.clone(),
+                                room: response.room.clone(),
                                 action: "reset".into(),
-                                target_user_code: author.clone(),
+                                target_user_code: actor.clone(),
                                 ..Message::default()
                             },
                         );
@@ -159,8 +207,8 @@ impl Hub {
                                 kind: "mls.group.rejoin_request".into(),
                                 command_id: String::new(),
                                 group_id: command.group_id.clone(),
-                                room: room.clone(),
-                                target_user_code: author.clone(),
+                                room: response.room.clone(),
+                                target_user_code: actor.clone(),
                                 ..Message::default()
                             },
                         );
@@ -182,16 +230,22 @@ impl Hub {
                     matches!(action.as_str(), "add" | "remove" | "update"),
                     Rejected("Invalid MLS group proposal")
                 );
-                let target = if action == "update" && command.target_user_code.is_empty() {
-                    author.clone()
+                let (target_account, target) =
+                    if action == "update" && command.target_user_code.is_empty() {
+                        (author.clone(), actor.clone())
+                    } else {
+                        mls_member_id(&command.target_user_code)?
+                    };
+                let add_allowed = if let Some((ref first, ref second)) = dm_pair {
+                    target_account == *first || target_account == *second
                 } else {
-                    user_code(&command.target_user_code)?
+                    self.mls_access(peer, &target_account, &room)?
                 };
                 ensure!(
-                    action != "add" || self.mls_access(peer, &target, &room)?,
+                    action != "add" || add_allowed,
                     Rejected("MLS group proposal access denied")
                 );
-                if let Some(members) = control.propose(&mut self.store, &author, &action, &target)? {
+                if let Some(members) = control.propose(&mut self.store, &actor, &action, &target)? {
                     self.mls_broadcast(
                         id,
                         &room,
@@ -217,8 +271,8 @@ impl Hub {
                     scope: &room,
                     epoch,
                 };
-                let strict = !command.proposal_id.is_empty();
-                if let Some(members) = control.commit(&mut self.store, &author)? {
+                let strict = !command.proposal_id.is_empty() || dm_pair.is_some();
+                if let Some(members) = control.commit(&mut self.store, &actor)? {
                     self.mls_broadcast(
                         id,
                         &room,
@@ -242,27 +296,29 @@ impl Hub {
                     scope: &room,
                     epoch,
                 };
-                let target = user_code(&command.target_user_code)?;
+                let (target_account, target) = mls_member_id(&command.target_user_code)?;
                 ensure!(
                     group(&self.store.0, &command.group_id)?.is_some(),
                     WELCOME_GROUP_MISSING
                 );
-                ensure!(
-                    self.mls_access(peer, &target, &room)?,
-                    Rejected("MLS group welcome access denied")
-                );
+                let welcome_allowed = if let Some((ref first, ref second)) = dm_pair {
+                    target_account == *first || target_account == *second
+                } else {
+                    self.mls_access(peer, &target_account, &room)?
+                };
+                ensure!(welcome_allowed, Rejected("MLS group welcome access denied"));
                 let digest = hash(&command.welcome);
                 ensure!(
                     !command.proposal_id.is_empty()
                         && command.welcome_digest.eq_ignore_ascii_case(&digest),
                     Rejected("MLS group welcome access denied")
                 );
-                let inserted = control.welcome(&mut self.store, &author, &target, &digest)?;
+                let inserted = control.welcome(&mut self.store, &actor, &target, &digest)?;
                 response.target_user_code = target.clone();
                 response.welcome_digest = command.welcome_digest.clone();
-                if let Some(target) = self.codes.get(&target).copied() {
+                if let Some(target_session) = self.codes.get(&target_account).copied() {
                     self.deliver(
-                        target,
+                        target_session,
                         Message {
                             command_id: String::new(),
                             welcome: command.welcome.clone(),
@@ -281,11 +337,12 @@ impl Hub {
                     scope: &room,
                     epoch,
                 };
+                let (target_account, target) = mls_member_id(&command.target_user_code)?;
                 ensure!(
-                    user_code(&command.target_user_code)? == author,
+                    target_account == author && target == actor,
                     Rejected("MLS welcome accept identity denied")
                 );
-                let accepted = control.accept(&mut self.store, &author)?;
+                let accepted = control.accept(&mut self.store, &actor)?;
                 response.welcome_digest = command.welcome_digest.clone();
                 response.content = if accepted { "activated" } else { "duplicate" }.into();
             }
@@ -330,10 +387,12 @@ impl Hub {
         members: Option<Vec<String>>,
         message: Message,
     ) {
-        let peers = if let Some(members) = members {
+        let peers: Vec<Uuid> = if let Some(members) = members {
+            let mut seen = std::collections::HashSet::new();
             members
                 .iter()
-                .filter_map(|code| self.codes.get(code).copied())
+                .filter_map(|member| self.codes.get(account_of_member(member)).copied())
+                .filter(|peer| seen.insert(*peer))
                 .collect()
         } else {
             self.room_clients(room)
@@ -886,6 +945,114 @@ mod scope_tests {
             .mls(f.alice, &add_bob("alpha", "lan-chat-attachment/temp", "AAAA"))
             .unwrap();
         assert!(group(&f.hub.store.0, room_group).unwrap().is_some());
+    }
+
+    #[test]
+    fn lan_dm_mls_group_works_across_rooms_persists_and_blocks_third_party() {
+        let mut f = fixture();
+        // Move Bob to a different room; DM MLS must still work across rooms!
+        f.hub.clients.get_mut(&f.bob).unwrap().room = "beta".into();
+        let (carol_tx, _carol_rx) = tokio::sync::mpsc::channel(8);
+        let (carol_close, _carol_closed) = tokio::sync::oneshot::channel();
+        let carol = Uuid::new_v4();
+        f.hub.clients.insert(
+            carol,
+            test_peer("Carol", "C003", "c003", "alpha", carol_tx, carol_close, false),
+        );
+        f.hub.codes.insert("c003".into(), carol);
+
+        let dm_group = "lan-chat-dm/alice:bob";
+        f.hub
+            .mls(
+                f.alice,
+                &Message {
+                    kind: "mls.group.create".into(),
+                    command_id: "dm-create".into(),
+                    group_id: dm_group.into(),
+                    ..Message::default()
+                },
+            )
+            .unwrap();
+
+        // Carol is not in alice:bob -> must be rejected!
+        assert!(
+            f.hub
+                .mls(
+                    carol,
+                    &Message {
+                        kind: "mls.group.sync".into(),
+                        command_id: "dm-carol".into(),
+                        group_id: dm_group.into(),
+                        ..Message::default()
+                    },
+                )
+                .is_err()
+        );
+
+        // Alice adds Bob to DM group even though Bob is in room "beta".
+        f.hub
+            .mls(
+                f.alice,
+                &Message {
+                    kind: "mls.group.proposal".into(),
+                    command_id: "dm-p1".into(),
+                    group_id: dm_group.into(),
+                    epoch: 1,
+                    proposal_id: "dm-prop-1".into(),
+                    action: "add".into(),
+                    target_user_code: "bob".into(),
+                    proposal: "AAAA".into(),
+                    ..Message::default()
+                },
+            )
+            .unwrap();
+        f.hub
+            .mls(
+                f.alice,
+                &Message {
+                    kind: "mls.group.commit".into(),
+                    command_id: "dm-c1".into(),
+                    group_id: dm_group.into(),
+                    epoch: 1,
+                    proposal_id: "dm-prop-1".into(),
+                    commit: "BBBB".into(),
+                    ..Message::default()
+                },
+            )
+            .unwrap();
+        let welcome = "CCCC";
+        f.hub
+            .mls(
+                f.alice,
+                &Message {
+                    kind: "mls.group.welcome".into(),
+                    command_id: "dm-w1".into(),
+                    group_id: dm_group.into(),
+                    epoch: 1,
+                    proposal_id: "dm-prop-1".into(),
+                    target_user_code: "bob".into(),
+                    welcome: welcome.into(),
+                    welcome_digest: hash(welcome),
+                    ..Message::default()
+                },
+            )
+            .unwrap();
+
+        // Age timestamps and run purge_expired -> persistent lan-chat-dm/% MUST survive!
+        for table in ["mls_group_proposals", "mls_group_epochs", "mls_group_welcomes"] {
+            f.hub
+                .store
+                .0
+                .execute(
+                    &format!("UPDATE {table} SET created_at='2000-01-01T00:00:00Z'"),
+                    [],
+                )
+                .unwrap();
+        }
+        f.hub
+            .mls(f.alice, &add_bob("alpha", "lan-chat-attachment/temp2", "AAAA"))
+            .unwrap();
+        assert!(group(&f.hub.store.0, dm_group).unwrap().is_some());
     }
 }
 

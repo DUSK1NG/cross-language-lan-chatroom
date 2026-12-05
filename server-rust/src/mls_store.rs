@@ -64,8 +64,69 @@ pub(crate) enum RejoinOutcome {
     NotifyMembers(Vec<String>),
 }
 
+pub(crate) const DM_GROUP_PREFIX: &str = "lan-chat-dm/";
+
 pub(crate) fn is_persistent_group(group_id: &str) -> bool {
-    group_id.starts_with("lan-chat-room/") || group_id.starts_with("lan-chat-group/")
+    group_id.starts_with("lan-chat-room/")
+        || group_id.starts_with("lan-chat-group/")
+        || group_id.starts_with(DM_GROUP_PREFIX)
+}
+
+/// Validates and extracts the canonical participant pair from `lan-chat-dm/<first>:<second>`.
+/// Allows `first == second` for multi-device self-chat (文件传输助手).
+pub(crate) fn dm_group_participants(group_id: &str) -> Result<(String, String)> {
+    let rest = group_id
+        .strip_prefix(DM_GROUP_PREFIX)
+        .ok_or(Rejected("无效的私聊 MLS 群组标识"))?;
+    let (raw_a, raw_b) = rest
+        .split_once(':')
+        .filter(|(_, b)| !b.contains(':') && !b.contains('/'))
+        .ok_or(Rejected("无效的私聊 MLS 群组标识"))?;
+    let first = user_code(raw_a)?;
+    let second = user_code(raw_b)?;
+    ensure!(first <= second, Rejected("私聊 MLS 群组标识须按用户代码字典序排列"));
+    Ok((first, second))
+}
+
+/// Parses an MLS leaf member ID: either a bare `<user_code>` or a device-scoped
+/// `<user_code>#<device_id>` (for multi-device accounts joining the same MLS group).
+pub(crate) fn mls_member_id(raw: &str) -> Result<(String, String)> {
+    if let Some((code_part, dev_part)) = raw.split_once('#') {
+        let account = user_code(code_part)?;
+        let dev = dev_part.trim().to_ascii_lowercase();
+        ensure!(
+            !dev.is_empty()
+                && dev.len() <= 32
+                && dev
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+            Rejected("无效的 MLS 设备标识")
+        );
+        Ok((account.clone(), format!("{account}#{dev}")))
+    } else {
+        let account = user_code(raw)?;
+        Ok((account.clone(), account))
+    }
+}
+
+pub(crate) fn account_of_member(member_id: &str) -> &str {
+    member_id
+        .split_once('#')
+        .map_or(member_id, |(account, _)| account)
+}
+
+/// Resolves the caller's MLS leaf member ID from `command.user_code`, ensuring it belongs
+/// to `account`. Empty `requested` defaults to bare `account` for backward compatibility.
+pub(crate) fn actor_member_id(account: &str, requested: &str) -> Result<String> {
+    if requested.trim().is_empty() {
+        return Ok(account.to_owned());
+    }
+    let (parsed_account, member) = mls_member_id(requested)?;
+    ensure!(
+        parsed_account == account,
+        Rejected("MLS 成员身份与当前登录账号不匹配")
+    );
+    Ok(member)
 }
 
 pub(crate) fn hex_lower(bytes: &[u8]) -> String {
@@ -112,27 +173,62 @@ pub(crate) fn validate_package_identity(encoded: &str, author: &str) -> Result<(
     Ok(())
 }
 
-pub(crate) fn publish_key_package(store: &Store, author: &str, encoded: &str) -> Result<()> {
+pub(crate) fn publish_key_package(store: &Store, member_id: &str, encoded: &str) -> Result<()> {
     opaque(encoded, "Invalid MLS key package")?;
-    validate_package_identity(encoded, author)?;
+    validate_package_identity(encoded, member_id)?;
     store.0.execute(
         "INSERT INTO mls_key_packages (user_code,key_package,updated_at) VALUES (?,?,?)
          ON CONFLICT(user_code) DO UPDATE SET key_package=excluded.key_package,updated_at=excluded.updated_at",
-        params![author, encoded, now()],
+        params![member_id, encoded, now()],
     )?;
     Ok(())
 }
 
 pub(crate) fn fetch_key_package(store: &Store, target: &str) -> Result<String> {
-    store
+    if let Some(exact) = store
         .0
         .query_row(
             "SELECT key_package FROM mls_key_packages WHERE user_code=?",
             [target],
-            |row| row.get(0),
+            |row| row.get::<_, String>(0),
         )
         .optional()?
-        .ok_or_else(|| Rejected("MLS key package not found").into())
+    {
+        return Ok(exact);
+    }
+    if !target.contains('#') {
+        let prefix = format!("{target}#%");
+        if let Some(latest_device) = store
+            .0
+            .query_row(
+                "SELECT key_package FROM mls_key_packages WHERE user_code LIKE ? ORDER BY updated_at DESC LIMIT 1",
+                [prefix],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            return Ok(latest_device);
+        }
+    }
+    Err(Rejected("MLS key package not found").into())
+}
+
+pub(crate) fn fetch_account_key_packages(
+    store: &Store,
+    target_account: &str,
+) -> Result<Vec<(String, String)>> {
+    let prefix = format!("{target_account}#%");
+    let mut stmt = store.0.prepare(
+        "SELECT user_code, key_package FROM mls_key_packages
+         WHERE user_code=?1 OR user_code LIKE ?2
+         ORDER BY updated_at DESC LIMIT 8",
+    )?;
+    let rows = stmt
+        .query_map(params![target_account, prefix], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
 }
 
 pub(crate) fn group(db: &Connection, id: &str) -> Result<Option<(String, i64)>> {
@@ -233,6 +329,7 @@ fn purge_expired(db: &Connection, keep: &str) -> Result<()> {
     let expired = "SELECT group_id FROM mls_groups g WHERE g.group_id<>?1
         AND g.group_id NOT LIKE 'lan-chat-room/%'
         AND g.group_id NOT LIKE 'lan-chat-group/%'
+        AND g.group_id NOT LIKE 'lan-chat-dm/%'
         AND NOT EXISTS (SELECT 1 FROM mls_group_welcomes WHERE group_id=g.group_id AND (accepted=0 OR created_at>?2))
         AND NOT EXISTS (SELECT 1 FROM mls_group_proposals WHERE group_id=g.group_id AND created_at>?2)
         AND NOT EXISTS (SELECT 1 FROM mls_group_epochs WHERE group_id=g.group_id AND created_at>?2)";
@@ -746,13 +843,14 @@ pub(crate) fn rejoin_or_reset(
     Ok(RejoinOutcome::NotifyMembers(others))
 }
 
-pub(crate) fn pending_welcomes(store: &Store, target: &str) -> Result<Vec<Message>> {
+pub(crate) fn pending_welcomes(store: &Store, target_account: &str) -> Result<Vec<Message>> {
+    let prefix = format!("{target_account}#%");
     let mut statement = store.0.prepare(
         "SELECT w.group_id,g.room,w.epoch,w.target_code,w.proposal_id,w.welcome,w.welcome_digest,g.current_epoch
          FROM mls_group_welcomes w LEFT JOIN mls_groups g ON g.group_id=w.group_id
-         WHERE w.target_code=? AND w.accepted=0 ORDER BY w.group_id,w.epoch",
+         WHERE (w.target_code=?1 OR w.target_code LIKE ?2) AND w.accepted=0 ORDER BY w.group_id,w.epoch",
     )?;
-    let mut rows = statement.query([target])?;
+    let mut rows = statement.query(params![target_account, prefix])?;
     let mut messages = Vec::new();
     while let Some(row) = rows.next()? {
         let group_id: String = row.get(0)?;

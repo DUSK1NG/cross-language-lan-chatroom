@@ -11,7 +11,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use lan_chat_protocol::{
-    E2EE_GROUP_TEXT, HEARTBEAT, LAN_DIRECTORY_PAGE, LAN_HISTORY_PAGES, LAN_JOIN_CODE,
+    E2EE_DM_TEXT, E2EE_GROUP_TEXT, HEARTBEAT, LAN_DIRECTORY_PAGE, LAN_HISTORY_PAGES, LAN_JOIN_CODE,
     LAN_ROOM_ROLES, MAX_COMMAND_ID_BYTES, MAX_FRAME_BYTES, Message, ROOM_PASSWORD,
     read_lan_command, read_message,
 };
@@ -370,6 +370,7 @@ pub(super) async fn serve(
             LAN_DIRECTORY_PAGE,
             LAN_JOIN_CODE,
             E2EE_GROUP_TEXT,
+            E2EE_DM_TEXT,
         ]
         .into_iter()
         .filter(|supported| {

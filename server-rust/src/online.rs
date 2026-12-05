@@ -505,8 +505,19 @@ impl Online {
         image: Option<&transfer::PublishedImage>,
     ) -> Result<bool> {
         let target = private_target(identity, request)?;
+        let is_mls_text = request
+            .crypto
+            .as_ref()
+            .and_then(|v| v.get("alg"))
+            .and_then(|v| v.as_str())
+            == Some("mls-text-v1");
         ensure!(
-            !request.content.is_empty(),
+            match &request.crypto {
+                Some(value) => value
+                    .as_object()
+                    .is_some_and(|envelope| !envelope.is_empty()),
+                None => !request.content.is_empty(),
+            },
             Rejected("Invalid private chat content")
         );
         ensure!(
@@ -520,7 +531,12 @@ impl Online {
             username: identity.username.clone(),
             user_code: identity.display_code.clone(),
             target_user_code: target.clone(),
-            content: request.content.clone(),
+            content: if is_mls_text {
+                String::new()
+            } else {
+                request.content.clone()
+            },
+            crypto: request.crypto.clone(),
             image_size: image.map_or(0, |image| image.size),
             created_at: now(),
             delivery_state: "sent".into(),
@@ -558,6 +574,10 @@ impl Online {
 
     fn publish_private(&mut self, sender: &str, message: &Message) {
         self.deliver_account(sender, message);
+        if message.target_user_code == sender {
+            // Self-chat (文件传输助手): already delivered to every active device of `sender`.
+            return;
+        }
         if self.bot_user_code.as_deref() == Some(message.target_user_code.as_str()) {
             let mut forwarded = message.clone();
             self.attach_bot_persona(sender, &mut forwarded);
@@ -627,8 +647,10 @@ impl Online {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         ).optional()?.ok_or(Rejected("这条消息无法编辑或已被更新，请刷新后重试"))?;
         self.deliver_account(&identity.code, &edited);
-        edited.command_id.clear();
-        self.deliver_account(&target, &edited);
+        if target != identity.code {
+            edited.command_id.clear();
+            self.deliver_account(&target, &edited);
+        }
         Ok(())
     }
 
@@ -1024,14 +1046,8 @@ impl Store {
     }
 }
 
-fn private_target(identity: &Identity, request: &Message) -> Result<String> {
-    let code = user_code(&request.target_user_code)
-        .map_err(|_| Rejected("请输入其他用户的有效用户代码"))?;
-    ensure!(
-        code != identity.code,
-        Rejected("请输入其他用户的有效用户代码")
-    );
-    Ok(code)
+fn private_target(_identity: &Identity, request: &Message) -> Result<String> {
+    user_code(&request.target_user_code).map_err(|_| Rejected("请输入有效的用户代码").into())
 }
 
 fn delivery_receipt(message_id: String, state: &str) -> Message {

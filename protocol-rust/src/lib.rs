@@ -37,6 +37,7 @@ pub const ONLINE_HISTORY_PAGES: &str = "online-history-pages-v1";
 pub const ONLINE_IMAGES: &str = "online-images-v1";
 pub const ONLINE_FILES: &str = "online-files-v1";
 pub const E2EE_GROUP_TEXT: &str = "e2ee-group-text-v1";
+pub const E2EE_DM_TEXT: &str = "e2ee-dm-text-v1";
 pub const RECOVERY_BACKUP: &str = "recovery-backup-v1";
 pub const MLS_EPOCH_STALE: &str = "mls_epoch_stale";
 pub const MAX_RECOVERY_BACKUP_BYTES: usize = 4 * 1024 * 1024;

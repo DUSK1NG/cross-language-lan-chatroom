@@ -136,31 +136,24 @@ impl Hub {
         // Mute is a property of the sender, not of the channel: a muted member must not be able
         // to keep talking in private to the very people they were muted away from.
         ensure!(!sender.muted, Rejected("You are muted"));
-        if private {
-            ensure!(
-                !request.content.is_empty(),
+        ensure!(
+            match &request.crypto {
+                Some(value) => value
+                    .as_object()
+                    .is_some_and(|envelope| !envelope.is_empty()),
+                None => !request.content.is_empty(),
+            },
+            if private {
                 Rejected("Invalid private chat content")
-            );
-        } else {
-            ensure!(
-                match &request.crypto {
-                    Some(value) => value
-                        .as_object()
-                        .is_some_and(|envelope| !envelope.is_empty()),
-                    None => !request.content.is_empty(),
-                },
+            } else {
                 Rejected("Invalid chat content")
-            );
-        }
+            }
+        );
         let author = sender.identity.code.clone();
         let (kind, key, target, target_code, room) = if private {
             let code = user_code(&request.target_user_code)?;
-            ensure!(
-                code != author,
-                Rejected("Cannot send private message to yourself")
-            );
             let target = self.codes.get(&code).copied();
-            if target.is_none() {
+            if target.is_none() && code != author {
                 let known: bool = self.store.0.query_row(
                     "SELECT EXISTS(SELECT 1 FROM accounts WHERE normalized_code=?)",
                     [&code],
@@ -214,23 +207,18 @@ impl Hub {
             user_code: sender.identity.display_code.clone(),
             room,
             target_user_code: target_code.clone(),
-            content: if !private
-                && request
-                    .crypto
-                    .as_ref()
-                    .and_then(|v| v.get("alg"))
-                    .and_then(|v| v.as_str())
-                    == Some("mls-text-v1")
+            content: if request
+                .crypto
+                .as_ref()
+                .and_then(|v| v.get("alg"))
+                .and_then(|v| v.as_str())
+                == Some("mls-text-v1")
             {
                 String::new()
             } else {
                 request.content.clone()
             },
-            crypto: if private {
-                None
-            } else {
-                request.crypto.clone()
-            },
+            crypto: request.crypto.clone(),
             created_at: now(),
             delivery_state: "sent".into(),
             ..Message::default()
@@ -265,9 +253,13 @@ impl Hub {
         let delivered = if private {
             if let Some(target) = target {
                 message.target_user_code = self.clients[&target].identity.display_code.clone();
+            } else if target_code == author {
+                message.target_user_code = self.clients[&id].identity.display_code.clone();
             }
             if self.deliver(id, message.clone()) {
-                if let Some(target) = target {
+                if target_code == author || target == Some(id) {
+                    true
+                } else if let Some(target) = target {
                     self.deliver(target, message.clone())
                 } else {
                     self.system(id, "", "Private message saved for offline user");
@@ -346,6 +338,8 @@ impl Hub {
         tx.commit()?;
         let peers = if target.is_empty() {
             self.room_clients(&room)
+        } else if author == target {
+            self.codes.get(&author).copied().into_iter().collect()
         } else {
             [&author, &target]
                 .into_iter()
@@ -547,6 +541,80 @@ mod tests {
         let bad_id = "x".repeat(MAX_MESSAGE_ID_BYTES + 1);
         assert!(hub.command(alice, &chat(&bad_id, "too long id")).is_err());
         assert!(hub.command(alice, &chat("bad id", "whitespace")).is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn private_chat_passes_through_mls_crypto_and_supports_self_file_helper() {
+        let root = std::env::temp_dir().join(format!("lan-dm-e2ee-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut hub = test_hub(&root).unwrap();
+        let (alice, mut alice_rx) = join(&mut hub, "Alice", "ALICE1", LOBBY);
+        let (bob, mut bob_rx) = join(&mut hub, "Bob", "BOB001", "other-room");
+        hub.codes.insert("alice1".into(), alice);
+        hub.codes.insert("bob001".into(), bob);
+
+        let e2ee_dm = Message {
+            kind: "private_chat".into(),
+            message_id: "dm-e2ee-1".into(),
+            target_user_code: "BOB001".into(),
+            content: "should-be-cleared-by-server".into(),
+            crypto: Some(serde_json::json!({
+                "v": 1,
+                "alg": "mls-text-v1",
+                "group_id": "lan-chat-dm/alice1:bob001",
+                "epoch": 1,
+                "ciphertext": "ZW5jcnlwdGVkLWRt"
+            })),
+            ..Message::default()
+        };
+        hub.command(alice, &e2ee_dm).unwrap();
+
+        let received = bob_rx.try_recv().expect("Bob must receive encrypted DM");
+        assert_eq!(received.kind, "private_chat");
+        assert!(
+            received.content.is_empty(),
+            "mls-text-v1 private_chat must strip plaintext content"
+        );
+        let crypto = received.crypto.expect("crypto envelope must pass through");
+        assert_eq!(crypto["alg"], "mls-text-v1");
+        assert_eq!(crypto["ciphertext"], "ZW5jcnlwdGVkLWRt");
+
+        let (stored_content, stored_crypto): (String, Option<String>) = hub
+            .store
+            .0
+            .query_row(
+                "SELECT content, crypto_json FROM chat_messages WHERE kind='private' AND message_id='dm-e2ee-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert!(stored_content.is_empty());
+        assert!(stored_crypto.unwrap().contains("ZW5jcnlwdGVkLWRt"));
+
+        // Drain Alice's queue, then send a self-chat message (文件传输助手).
+        while alice_rx.try_recv().is_ok() {}
+        let self_dm = Message {
+            kind: "private_chat".into(),
+            message_id: "dm-self-1".into(),
+            target_user_code: "ALICE1".into(),
+            content: "备忘录与文件传输助手".into(),
+            ..Message::default()
+        };
+        hub.command(alice, &self_dm).unwrap();
+        let mut self_msgs = Vec::new();
+        while let Ok(msg) = alice_rx.try_recv() {
+            if msg.kind == "private_chat" {
+                self_msgs.push(msg);
+            }
+        }
+        assert_eq!(
+            self_msgs.len(),
+            1,
+            "self-chat must be delivered exactly once to the sender"
+        );
+        assert_eq!(self_msgs[0].content, "备忘录与文件传输助手");
+
         let _ = std::fs::remove_dir_all(root);
     }
 }
