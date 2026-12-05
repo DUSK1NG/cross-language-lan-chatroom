@@ -118,6 +118,58 @@ class PersonaSyncTest(unittest.IsolatedAsyncioTestCase):
             ("create", "助手", "提示词1", None, "folder-0"),
             ("update", "助手", "提示词2", None),
         ])
+
+    async def test_outgoing_bot_messages_carry_unique_uuid_message_ids(self):
+        from uuid import UUID
+
+        plugin = load_plugin()
+        platform_mod = sys.modules["astrbot.api.platform"]
+        platform_mod.MessageType = SimpleNamespace(FRIEND_MESSAGE="friend", GROUP_MESSAGE="group")
+
+        class FakePlain:
+            def __init__(self, text):
+                self.text = text
+
+        sys.modules["astrbot.api.message_components"].Plain = FakePlain
+        plugin.Plain = FakePlain
+        plugin.MessageType = platform_mod.MessageType
+
+        class FakeWriter:
+            def __init__(self):
+                self.frames = []
+
+            def is_closing(self):
+                return False
+
+            def write(self, data):
+                self.frames.append(json.loads(data[4:].decode("utf-8")))
+
+            async def drain(self):
+                pass
+
+        async def noop_super(_self, _session, _chain):
+            pass
+
+        plugin.Platform.send_by_session = noop_super
+        platform = plugin.LanChatPlatform(
+            {
+                "id": "lan", "host": "h", "tls_name": "t", "username": "bot", "user_code": "botaa",
+                "online": True, "password": "pass12345", "allowed_user_codes": ["alice"],
+            },
+            {},
+            asyncio.Queue(),
+        )
+        writer = FakeWriter()
+        platform.writer = writer
+        session = SimpleNamespace(message_type=platform_mod.MessageType.FRIEND_MESSAGE, session_id="alice")
+        chain = SimpleNamespace(chain=[FakePlain("第一句。\n\n第二句。")])
+        plugin.REPLY_PAUSE_SECONDS = 0
+        await platform.send_by_session(session, chain)
+        self.assertEqual(len(writer.frames), 2)
+        ids = [frame["message_id"] for frame in writer.frames]
+        self.assertEqual(len(set(ids)), 2)
+        for msg_id in ids:
+            self.assertEqual(str(UUID(msg_id)), msg_id)
         self.assertNotIn(("alice", "default"), platform.persona_revisions)
         self.assertNotIn(("alice", "管理员人格"), platform.persona_revisions)
 

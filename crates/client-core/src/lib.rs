@@ -757,10 +757,15 @@ impl Client {
                         message.target_user_code = payload.target_user_code;
                         message.group_id = payload.group_id;
                         message.content = payload.content;
-                        message.message_id = id.clone();
+                        let message_id = if lan_chat_protocol::is_valid_client_message_id(id) {
+                            id.to_owned()
+                        } else {
+                            Uuid::new_v4().to_string()
+                        };
+                        message.message_id = message_id.clone();
                         message.command_id = id.clone();
                         session.connection.send(message.clone())?;
-                        state.outgoing.insert(id.clone(), message.clone());
+                        state.outgoing.insert(message_id, message.clone());
                         message.username.clone_from(&state.identity.username);
                         message.user_code.clone_from(&state.identity.user_code);
                         message.created_at = now();

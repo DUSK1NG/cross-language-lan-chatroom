@@ -273,3 +273,10 @@ fn is_zero_epoch(value: &u64) -> bool {
 pub fn is_legacy_generated_message_id(id: &str) -> bool {
     id.bytes().all(|byte| byte.is_ascii_digit()) && id.parse::<u64>().is_ok()
 }
+
+/// 客户端（桌面、Android、Bot）自生成的去重消息编号：1–64 字节可见 ASCII，不能是纯数字旧编号。
+pub fn is_valid_client_message_id(id: &str) -> bool {
+    (1..=crate::MAX_MESSAGE_ID_BYTES).contains(&id.len())
+        && !is_legacy_generated_message_id(id)
+        && id.bytes().all(|byte| byte.is_ascii_graphic())
+}

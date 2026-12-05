@@ -21,7 +21,7 @@ LoadCredential=tls-key:/etc/lan-chat/tls.key
 Environment=CHAT_TLS_CERT=/run/credentials/%n/tls-cert
 Environment=CHAT_TLS_KEY=/run/credentials/%n/tls-key
 
-ExecStart=/usr/local/bin/lan-chat-online \
+ExecStart=/usr/local/bin/lan-chat-server \
     --mode online \
     --listen 0.0.0.0:8888 \
     --db /var/lib/lan-chat-online/chat.db \
@@ -31,7 +31,7 @@ Restart=on-failure
 RestartSec=2
 TimeoutStopSec=30
 
-# 最小权限：只允许写自己的状态目录。
+# 最小权限：只允许写自己的状态目录（StateDirectory 已为 DynamicUser 自动挂载可写）。
 NoNewPrivileges=true
 PrivateTmp=true
 PrivateDevices=true
@@ -44,7 +44,6 @@ RestrictSUIDSGID=true
 RestrictNamespaces=true
 LockPersonality=true
 MemoryDenyWriteExecute=true
-ReadWritePaths=/var/lib/lan-chat-online
 LimitNOFILE=65536
 
 [Install]

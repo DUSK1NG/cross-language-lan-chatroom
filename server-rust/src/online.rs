@@ -22,7 +22,7 @@ use std::{collections::HashMap, path::Path};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use lan_chat_protocol::{
     MAX_FRAME_BYTES, Message, OnlineBotSettings, OnlineBotSettingsWithKey,
-    is_legacy_generated_message_id,
+    is_valid_client_message_id,
 };
 use ring::{
     aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey},
@@ -475,7 +475,7 @@ impl Online {
             Rejected("Invalid private chat content")
         );
         ensure!(
-            !request.message_id.is_empty() && !is_legacy_generated_message_id(&request.message_id),
+            is_valid_client_message_id(&request.message_id),
             Rejected("私信缺少有效的消息编号")
         );
         self.store.account(&target)?;
@@ -1970,6 +1970,142 @@ mod tests {
             "leaving a group must immediately remove its in-flight .partial image file"
         );
         assert!(online.peers[&bobby1].image.is_none());
+
+        drop(online);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn online_private_and_group_resend_deduplicates_without_rebroadcast() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("lan-chat-online-dedup-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir)?;
+        let database = dir.join("online.db");
+        let store = Store::open(&database)?;
+        for (name, code) in [("Alice", "ALICE1"), ("Bobby", "BOBBY1")] {
+            Store::authenticate(
+                &database,
+                Message {
+                    kind: "account_register".into(),
+                    username: name.into(),
+                    user_code: code.into(),
+                    account_password: "password123".into(),
+                    ..Message::default()
+                },
+            )?;
+        }
+        store.0.execute(
+            "INSERT INTO online_friendships(first_code,second_code,requested_by,accepted) VALUES ('alice1','bobby1','alice1',1)",
+            [],
+        )?;
+        let mut online = Online::new(store, None, None);
+        let (alice_id, mut alice_rx) = {
+            let id = Uuid::new_v4();
+            let (tx, rx) = tokio::sync::mpsc::channel(16);
+            online.register(
+                id,
+                Identity {
+                    code: "alice1".into(),
+                    username: "Alice".into(),
+                    display_code: "ALICE1".into(),
+                },
+                tx,
+                true,
+                true,
+            )?;
+            (id, rx)
+        };
+        let (_bobby_id, mut bobby_rx) = {
+            let id = Uuid::new_v4();
+            let (tx, rx) = tokio::sync::mpsc::channel(16);
+            online.register(
+                id,
+                Identity {
+                    code: "bobby1".into(),
+                    username: "Bobby".into(),
+                    display_code: "BOBBY1".into(),
+                },
+                tx,
+                true,
+                true,
+            )?;
+            (id, rx)
+        };
+
+        let dm_id = Uuid::new_v4().to_string();
+        let dm = Message {
+            kind: "private_chat".into(),
+            message_id: dm_id.clone(),
+            target_user_code: "BOBBY1".into(),
+            content: "私信去重".into(),
+            ..Message::default()
+        };
+        online.command(alice_id, dm.clone());
+        assert_eq!(bobby_rx.try_recv()?.message_id, dm_id);
+        while alice_rx.try_recv().is_ok() {}
+        online.command(alice_id, dm);
+        assert!(
+            bobby_rx.try_recv().is_err(),
+            "duplicate DM must not rebroadcast"
+        );
+        let receipt = alice_rx.try_recv()?;
+        assert_eq!(receipt.kind, "delivery_receipt");
+        assert_eq!(receipt.message_id, dm_id);
+
+        online.command(
+            alice_id,
+            Message {
+                kind: "group_create".into(),
+                room: "去重群".into(),
+                users: vec!["BOBBY1".into()],
+                command_id: "g1".into(),
+                ..Message::default()
+            },
+        );
+        let group_id = loop {
+            let mut reply = alice_rx.try_recv()?;
+            if reply.kind == "group_create" {
+                break reply.groups.remove(0).id;
+            }
+        };
+        while bobby_rx.try_recv().is_ok() {}
+
+        let bot_msg_id = format!("bot-{}", Uuid::new_v4().simple());
+        let group_msg = Message {
+            kind: "group_send".into(),
+            group_id: group_id.clone(),
+            message_id: bot_msg_id.clone(),
+            content: "群消息去重".into(),
+            ..Message::default()
+        };
+        online.command(alice_id, group_msg.clone());
+        assert_eq!(bobby_rx.try_recv()?.message_id, bot_msg_id);
+        while alice_rx.try_recv().is_ok() {}
+        online.command(alice_id, group_msg);
+        assert!(
+            bobby_rx.try_recv().is_err(),
+            "duplicate group message must not rebroadcast"
+        );
+        assert_eq!(alice_rx.try_recv()?.message_id, bot_msg_id);
+
+        let rows: i64 = online.store.0.query_row(
+            "SELECT COUNT(*) FROM chat_messages WHERE message_id IN (?1, ?2)",
+            params![dm_id, bot_msg_id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(rows, 2);
+
+        online.command(
+            alice_id,
+            Message {
+                kind: "private_chat".into(),
+                message_id: "x".repeat(lan_chat_protocol::MAX_MESSAGE_ID_BYTES + 1),
+                target_user_code: "BOBBY1".into(),
+                content: "bad id".into(),
+                ..Message::default()
+            },
+        );
+        assert_eq!(alice_rx.try_recv()?.kind, "error");
 
         drop(online);
         fs::remove_dir_all(dir)?;

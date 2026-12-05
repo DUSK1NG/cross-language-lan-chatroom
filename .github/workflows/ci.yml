@@ -44,6 +44,8 @@ jobs:
         run: node --test ../scripts/tests/release-workflow.test.mjs
       - name: Test the documentation links
         run: node --test ../scripts/tests/docs-links.test.mjs
+      - name: Test the systemd service template and renderer
+        run: node --test ../scripts/tests/systemd-unit.test.mjs
       - name: Test the updater manifest builder
         run: node --test ../scripts/tests/updater-manifest.test.mjs
       - name: Test the release signer
