@@ -637,7 +637,7 @@ pub(super) async fn serve(
                     | "mls.group.rejoin_request",
                     _,
                 )
-                | ("chat", true) => {
+                | ("chat" | "private_chat", true) => {
                     // A single upload sends several control frames in succession.
                     // Pace them at the normal rate so a busy connection can finish the upload.
                     let delay = normal.delay(1.0);
