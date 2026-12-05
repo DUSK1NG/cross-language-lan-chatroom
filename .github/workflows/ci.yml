@@ -48,6 +48,10 @@ jobs:
         run: node --test ../scripts/tests/systemd-unit.test.mjs
       - name: Test the updater manifest builder
         run: node --test ../scripts/tests/updater-manifest.test.mjs
+      - name: Test the DSH Bot plugin template
+        run: node --test ../integrations/dsh-lanchat/test/dsh-lanchat.test.mjs
+      - name: Test the AstrBot adapter plugin
+        run: python3 -B -m unittest discover -s ../integrations/astrbot_plugin_lan_chat -p "test_*.py" -v
       - name: Test the release signer
         # sign.mjs runs outside pnpm's install root, so its unit tests need no dependencies.
         # Keeping this in CI is what would have caught the private-key flag conflict earlier.
