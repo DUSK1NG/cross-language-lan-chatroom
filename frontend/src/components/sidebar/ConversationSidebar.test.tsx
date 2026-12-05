@@ -38,7 +38,7 @@ describe('ConversationSidebar', () => {
   it('keeps the brand, the create action and the room list reachable', () => {
     const { onCreateRoom } = renderSidebar();
 
-    expect(screen.getByRole('img', { name: 'LAN Chat 猫咪标识' })).toBeInTheDocument();
+    expect(screen.getByRole('img', { name: 'LChat 标识' })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '新建频道' }));
     expect(onCreateRoom).toHaveBeenCalledOnce();
     expect(screen.getByRole('button', { name: 'room-lobby' })).toBeInTheDocument();

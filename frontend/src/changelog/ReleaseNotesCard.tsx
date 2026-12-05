@@ -2,7 +2,7 @@ import type { ReactNode } from 'react';
 import { motion } from 'framer-motion';
 import { Check, Plus, SlidersHorizontal } from 'lucide-react';
 
-import catBrandMark from '../assets/lan-chat-cat.png';
+import { LChatMark } from '../components/brand/LChatBrand';
 import { Button } from '../components/ui/button';
 import { Dialog } from '../components/ui/dialog';
 import { ease } from '../lib/motion';
@@ -24,7 +24,7 @@ export function ReleaseNotesCard({ open = true, notes = currentRelease, onClose 
       description={`新版本 · ${notes.codename} · ${notes.date}`} className="max-w-[480px]">
       <div data-testid="release-notes-card" className="flex flex-col gap-4">
         <div className="flex items-center gap-4 rounded-md bg-bg p-4">
-          <img src={catBrandMark} alt="" className="size-12 rounded-full" />
+          <LChatMark className="size-12 shrink-0" />
           <span className="flex min-w-0 flex-col">
             <strong className="num text-name font-semibold">LAN Chat v{notes.version}</strong>
             <span className="text-small text-ink-2">{notes.summary}</span>

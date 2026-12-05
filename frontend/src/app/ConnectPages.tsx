@@ -3,7 +3,7 @@ import { ArrowLeft, ArrowRight, Cable, ChevronDown, House, KeyRound, Loader2, Lo
 
 import { createCommand } from '../bridge/chatBridge';
 import type { BridgeState, ChatBridgeClient, LanDiscoveredHost } from '../bridge/types';
-import catBrandMark from '../assets/lan-chat-cat.png';
+import { LChatMark, LChatWordmark } from '../components/brand/LChatBrand';
 import { Button } from '../components/ui/button';
 import { IconButton } from '../components/ui/icon-button';
 import { JoinCodeInput } from '../components/connect/JoinCodeInput';
@@ -78,12 +78,9 @@ export function ModeSelectionPage({ onRemote, onGuest, onTunnel, onLocalHost, ho
   return (
     <main className="scroll-thin flex h-full w-full justify-center overflow-y-auto bg-bg px-6 py-10 text-ink">
       <section aria-label="LAN Chat" className="my-auto flex w-full max-w-[400px] flex-col gap-7">
-        <header className="flex items-center gap-3">
-          <img src={catBrandMark} alt="" className="size-11 rounded-[12px]" />
-          <span className="flex min-w-0 flex-col">
-            <span className="text-[20px] font-semibold leading-tight tracking-tight">LAN Chat</span>
-            <span className="text-small text-ink-2">本地网络聊天 · 端到端加密</span>
-          </span>
+        <header className="flex flex-col gap-1.5">
+          <LChatWordmark className="h-10 w-auto self-start text-ink" label="LChat 标识" />
+          <span className="text-small text-ink-2">本地网络聊天 · 端到端加密</span>
         </header>
         <ul className="flex flex-col gap-2 text-small text-ink-2">
           <li className="flex items-center gap-2"><ShieldCheck size={14} aria-hidden="true" className="shrink-0 text-ink-3" />TLS 传输 · 证书指纹校验</li>
@@ -161,7 +158,7 @@ export function OnlineAccountPage({ bridge, state }: { bridge: ChatBridgeClient;
     <main className="scroll-thin flex h-full w-full justify-center overflow-y-auto bg-bg px-6 py-10 text-ink">
       <section aria-label={register ? '创建账号' : '登录'} className="my-auto flex w-full max-w-[380px] flex-col gap-6">
       <header className="flex items-center gap-3">
-        <img src={catBrandMark} alt="" className="size-10 rounded-[10px]" />
+        <LChatMark className="size-10 shrink-0" />
         <h1 className="text-[20px] font-semibold tracking-tight">{register ? '创建账号' : '登录'}</h1>
       </header>
       <form className="flex flex-col gap-4" onSubmit={(event) => {

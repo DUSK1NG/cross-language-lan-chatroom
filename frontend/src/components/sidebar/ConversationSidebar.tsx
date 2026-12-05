@@ -3,7 +3,7 @@ import { Menu, MessagesSquare, Plus, RefreshCw, Search, Settings, ShieldCheck, S
 
 import { createCommand } from '../../bridge/chatBridge';
 import type { BridgeState, ChatBridgeClient } from '../../bridge/types';
-import catBrandMark from '../../assets/lan-chat-cat.png';
+import { LChatMark } from '../brand/LChatBrand';
 import { Button } from '../ui/button';
 import { IconButton } from '../ui/icon-button';
 import { DropdownMenu, type MenuItem } from '../ui/menu';
@@ -92,7 +92,7 @@ export function ConversationSidebar({ state, bridge, filter, onFilterChange, onC
     <aside data-testid="conversation-sidebar" aria-label="会话列表" className="flex h-full min-w-0 flex-col">
       <div className="flex h-[52px] shrink-0 items-center gap-2 px-3">
         <DropdownMenu trigger={<IconButton label="打开菜单"><Menu size={20} aria-hidden="true" /></IconButton>} items={menu} />
-        <img src={catBrandMark} alt="LAN Chat 猫咪标识" className="size-8 shrink-0 rounded-full" />
+        <LChatMark label="LChat 标识" className="size-8 shrink-0" />
         {showSearch ? (
           <label className="group flex h-9 min-w-0 flex-1 items-center gap-2 rounded-full border border-transparent bg-input px-3 transition-ui transition-colors focus-within:border-accent">
             <Search size={16} aria-hidden="true" className="shrink-0 text-ink-3" />

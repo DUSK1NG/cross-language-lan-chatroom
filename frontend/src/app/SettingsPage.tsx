@@ -5,7 +5,7 @@ import { createCommand } from '../bridge/chatBridge';
 import type { BridgeState, ChatBridgeClient } from '../bridge/types';
 import { accentPresets, saveAppSettings, useAppSettings, type AccentPreset, type AppSettings, type BubbleMotion, type NewTextMotion, type ScrollMotion, type SizePreference, type ThemePreference } from '../state/appSettings';
 import { currentRelease } from '../changelog/releaseNotes';
-import catBrandMark from '../assets/lan-chat-cat.png';
+import { LChatMark } from '../components/brand/LChatBrand';
 import { Avatar } from '../components/ui/avatar';
 import { Button } from '../components/ui/button';
 import { SegmentedRadio, Select, Switch } from '../components/ui/controls';
@@ -140,7 +140,7 @@ export function SettingsPage({ bridge, state, onBack, onShowReleaseNotes }: Sett
             {category === 'about' && (
               <Group title="LAN Chat">
                 <div className="flex items-center gap-4 px-4 py-4">
-                  <img src={catBrandMark} alt="" className="size-12 rounded-full" />
+                  <LChatMark className="size-12 shrink-0" />
                   <span className="flex min-w-0 flex-1 flex-col">
                     <strong className="text-name font-semibold">LAN Chat {currentRelease.version}</strong>
                     <small className="text-small text-ink-2">{currentRelease.codename} · {currentRelease.date}</small>
