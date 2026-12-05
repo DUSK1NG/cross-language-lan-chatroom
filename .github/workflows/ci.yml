@@ -48,6 +48,8 @@ jobs:
         run: node --test ../scripts/tests/systemd-unit.test.mjs
       - name: Test the updater manifest builder
         run: node --test ../scripts/tests/updater-manifest.test.mjs
+      - name: Test LChat pure-vector brand assets and icons
+        run: node --test ../scripts/tests/brand-assets.test.mjs
       - name: Test the DSH Bot plugin template
         run: node --test ../integrations/dsh-lanchat/test/dsh-lanchat.test.mjs
       - name: Test the AstrBot adapter plugin

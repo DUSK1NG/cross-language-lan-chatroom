@@ -6,7 +6,7 @@ param(
     [string]$OutputDirectory = '',
     [string]$InnoCompiler = '',
     [ValidatePattern('^\d+\.\d+\.\d+(\.\d+)?$')]
-    [string]$Version = '1.4.3',
+    [string]$Version = '2.0.0',
     [switch]$SmokeTest,
     [switch]$ValidateOnly
 )

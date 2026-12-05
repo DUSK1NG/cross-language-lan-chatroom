@@ -56,11 +56,11 @@ export function App({ bridge }: AppProps) {
   useEffect(() => {
     if (hasSeenRelease()) return;
     markReleaseSeen();
-    toast(`已更新到 LAN Chat ${currentRelease.version}`, {
+    toast(`已更新到 ${state.edition === 'online' ? 'LetsChat' : 'LAN Chat'} ${currentRelease.version}`, {
       id: `release-${currentRelease.version}`, description: currentRelease.headline, duration: 8000,
       action: { label: '查看', onClick: () => setReleaseOpen(true) }
     });
-  }, []);
+  }, [state.edition]);
 
   useLayoutEffect(() => {
     document.documentElement.dataset.effects = effectsEnabled ? 'on' : 'off';

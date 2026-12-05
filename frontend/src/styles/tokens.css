@@ -1,4 +1,4 @@
-/* LAN Chat 设计令牌 — 唯一颜色/尺寸来源。组件只引用这些变量（通过 Tailwind 主题或 var()），禁止硬编码颜色。
+/* LetsChat 设计令牌 — 唯一颜色/尺寸来源。组件只引用这些变量（通过 Tailwind 主题或 var()），禁止硬编码颜色。
    配色来源：dsh-claude-style 的 claude 色卡（种子 accent #d97757 / canvas #ffffff·#191919 / ink #161616·#fdfdfd）。
    默认深色；html[data-theme='light'] 覆盖浅色。对比度（WCAG AA，正文 ≥ 4.5:1）见 docs/ui-design-spec.md §1.3。 */
 :root {

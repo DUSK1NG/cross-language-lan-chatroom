@@ -87,14 +87,28 @@ public class UpdateManifestTest {
     }
 
     @Test
+    public void acceptsBothLegacyAndRebrandedLetsChatApkNames() throws Exception {
+        String letsChatUrl =
+                "https://github.com/DUSK1NG/cross-language-lan-chatroom/releases/download/v2.0.0/LetsChat-Android-arm64.apk";
+        JSONObject manifest = valid().put("version", "2.0.0");
+        platform(manifest).put("url", letsChatUrl).put("mirror_url", "https://dl.dusk1ng.dev/" + letsChatUrl);
+        UpdateManifest.Release release = UpdateManifest.parse(manifest.toString());
+        assertEquals("2.0.0", release.version());
+        assertEquals(letsChatUrl, release.url().toString());
+    }
+
+    @Test
     public void releaseVersionsAreStrictAndOrdered() throws IOException {
         assertEquals("1.4.7", UpdateManifest.releaseVersion("0.4.7"));
         assertEquals("1.4.20", UpdateManifest.releaseVersion("0.4.20"));
+        assertEquals("2.0.0", UpdateManifest.releaseVersion("2.0.0"));
+        assertEquals("2.1.3", UpdateManifest.releaseVersion("2.1.3"));
         for (String bad : new String[]{"0.5.7", "1.4.7", "0.4", "0.4.07", "dev", ""}) {
             assertThrows(bad, IOException.class, () -> UpdateManifest.releaseVersion(bad));
         }
         assertEquals(true, UpdateManifest.isNewer("1.4.10", "1.4.9"));
         assertEquals(true, UpdateManifest.isNewer("1.5.0", "1.4.99"));
+        assertEquals(true, UpdateManifest.isNewer("2.0.0", "1.4.3"));
         assertEquals(false, UpdateManifest.isNewer("1.4.9", "1.4.9"));
         assertEquals(false, UpdateManifest.isNewer("1.4.8", "1.4.9"));
     }

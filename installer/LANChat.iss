@@ -9,13 +9,13 @@
   #define OutputDir "..\release"
 #endif
 #ifndef AppVersion
-  #define AppVersion "1.4.3"
+  #define AppVersion "2.0.0"
 #endif
 #ifndef Edition
   #define Edition "lan"
 #endif
 #if Edition == "online"
-  #define DisplayName "LAN Chat Online"
+  #define DisplayName "LetsChat"
   #define PackageName "LANChat-Online-Setup-x64"
 #else
   #define DisplayName "LAN Chat"
@@ -32,7 +32,7 @@ AppName={#DisplayName}
 AppVersion={#AppVersion}
 VersionInfoVersion={#AppVersion}
 VersionInfoProductVersion={#AppVersion}
-AppPublisher=LAN Chat
+AppPublisher=LetsChat
 DefaultDirName={localappdata}\Programs\{#DisplayName}
 DefaultGroupName={#DisplayName}
 DisableProgramGroupPage=yes

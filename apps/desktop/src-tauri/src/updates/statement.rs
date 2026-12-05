@@ -16,7 +16,7 @@ pub(super) struct Statement {
     edition: String,
     target: String,
     pub version: String,
-    installer: String,
+    pub installer: String,
     sha256: String,
     pub size: u64,
     min_supported: String,
@@ -70,7 +70,7 @@ pub(super) fn verify(bytes: &[u8], signature: &[u8], key: &str) -> Result<Statem
 impl Statement {
     pub fn validate(&self, current: &str, advertised: &str, size: u64, saved: &str, now: DateTime<Utc>) -> Result<()> {
         ensure!(self.schema == 1 && self.edition == super::EDITION && self.target == super::TARGET
-            && self.installer == super::INSTALLER, "更新声明与当前版本类型不匹配");
+            && super::is_accepted_installer(&self.installer), "更新声明与当前版本类型不匹配");
         ensure!(self.version == advertised && self.size == size && (1..=super::MAX_INSTALLER_BYTES).contains(&size), "更新清单与签名声明不匹配");
         ensure!(self.sha256.len() == 64 && self.sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "更新摘要格式无效");
         let candidate = version(&self.version)?;

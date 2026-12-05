@@ -39,7 +39,7 @@ if ($Smoke) {
     $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $fixture 'webview'
     $env:LOCALAPPDATA = Join-Path $fixture 'local'
     $stderr = Join-Path $fixture 'startup.txt'
-    $title = if ($Edition -eq 'lan') { 'LAN Chat' } else { 'LAN Chat Online' }
+    $title = if ($Edition -eq 'lan') { 'LAN Chat' } else { 'LetsChat' }
     $launch = $null
     try {
         New-Item -ItemType Directory -Path $env:WEBVIEW2_USER_DATA_FOLDER, $env:LOCALAPPDATA | Out-Null

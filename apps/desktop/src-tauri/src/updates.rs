@@ -28,10 +28,16 @@ const TARGET: &str = if cfg!(feature = "online") {
 } else {
     "windows-x86_64-lan"
 };
+#[cfg(test)]
 const INSTALLER: &str = if cfg!(feature = "online") {
     "LANChat-Online-Setup-x64.exe"
 } else {
     "LANChat-Setup-x64.exe"
+};
+const ACCEPTED_INSTALLERS: &[&str] = if cfg!(feature = "online") {
+    &["LANChat-Online-Setup-x64.exe", "LetsChat-Setup-x64.exe"]
+} else {
+    &["LANChat-Setup-x64.exe"]
 };
 const ZIP: &str = if cfg!(feature = "online") {
     "LANChat-Online-Windows-x64.zip"
@@ -42,6 +48,11 @@ const CHANNEL: &str = if cfg!(feature = "online") {
     "https://github.com/DUSK1NG/cross-language-lan-chatroom/releases/latest/download/latest-online.json"
 } else {
     "https://github.com/DUSK1NG/cross-language-lan-chatroom/releases/latest/download/latest-lan.json"
+};
+const LEGACY_CHANNEL_FALLBACK: Option<&str> = if cfg!(feature = "online") {
+    Some("https://github.com/DUSK1NG/cross-language-lan-chatroom/releases/latest/download/latest-online.json")
+} else {
+    None
 };
 const PUBLIC_KEY: Option<&str> = if cfg!(feature = "online") {
     option_env!("LANCHAT_ONLINE_UPDATER_PUBLIC_KEY")
@@ -62,8 +73,47 @@ struct Pending {
     bytes: Option<Vec<u8>>,
 }
 
+pub(super) fn is_accepted_installer(name: &str) -> bool {
+    ACCEPTED_INSTALLERS.contains(&name)
+}
+
+/// Ordered manifest URLs to try when checking for updates. Keeps `latest-online.json` as the
+/// guaranteed compatibility channel for upgraded `LAN Chat Online -> LetsChat` users even when a
+/// newer endpoint such as `latest-letschat.json` is configured.
+fn manifest_channel_candidates(override_endpoint: Option<&str>) -> Result<Vec<Url>> {
+    let primary = Url::parse(override_endpoint.unwrap_or(CHANNEL))?;
+    let mut urls = vec![primary.clone()];
+    if let Some(legacy) = LEGACY_CHANNEL_FALLBACK {
+        let fallback = Url::parse(legacy)?;
+        if fallback != primary {
+            urls.push(fallback);
+        }
+    }
+    Ok(urls)
+}
+
 fn floor_log(app: &AppHandle) -> Result<PathBuf> {
-    Ok(app.path().app_local_data_dir()?.join(format!("updater-floor-{EDITION}.log")))
+    let dir = app.path().app_local_data_dir()?;
+    let primary = dir.join(format!("updater-floor-{EDITION}.log"));
+    if cfg!(feature = "online") {
+        let legacy = dir.join("updater-floor-letschat.log");
+        let _ = merge_floor_logs(&primary, &legacy);
+    }
+    Ok(primary)
+}
+
+/// Merges any floor entries recorded under an alternate edition log path without ever lowering the
+/// anti-rollback floor or deleting the legacy log file.
+fn merge_floor_logs(primary: &Path, secondary: &Path) -> Result<String> {
+    let a = saved_floor_at(primary)?;
+    let b = saved_floor_at(secondary)?;
+    let highest = if statement::version(&b)? > statement::version(&a)? {
+        raise_floor_at(primary, &b)?;
+        b
+    } else {
+        a
+    };
+    Ok(highest)
 }
 
 fn saved_floor(app: &AppHandle) -> Result<String> {
@@ -177,25 +227,32 @@ pub async fn check_desktop_update(app: AppHandle, source: Option<String>) -> Res
         let key = PUBLIC_KEY
             .filter(|key| !key.trim().is_empty())
             .context("当前构建未配置签名更新公钥")?;
-        let official = Url::parse(option_env!("LANCHAT_UPDATER_ENDPOINT").unwrap_or(CHANNEL))?;
-        let endpoint = mirror::manifest_endpoint(source, &official, &prefix)?;
-        https(&endpoint)?;
+        let candidates = manifest_channel_candidates(option_env!("LANCHAT_UPDATER_ENDPOINT"))?;
+        let mut endpoints = Vec::with_capacity(candidates.len());
+        for official in &candidates {
+            let endpoint = mirror::manifest_endpoint(source, official, &prefix)?;
+            https(&endpoint)?;
+            endpoints.push(endpoint);
+        }
         let roots = tls_roots()?;
         let updater = app
             .updater_builder()
             .pubkey(key.trim().to_owned())
             .target(TARGET)
-            .endpoints(vec![endpoint])?
+            .endpoints(endpoints)?
             .configure_client(move |builder| https_client(builder, roots.clone()))
             .build()?;
         let Some(update) = updater.check().await? else {
             return Ok(None);
         };
         https(&update.download_url)?;
-        ensure!(
-            update.download_url.path_segments().and_then(Iterator::last) == Some(INSTALLER),
-            "更新资产与当前安装版不匹配"
-        );
+        let installer_name = update
+            .download_url
+            .path_segments()
+            .and_then(Iterator::last)
+            .filter(|name| is_accepted_installer(name))
+            .context("更新资产与当前安装版不匹配")?
+            .to_owned();
         let size = update.raw_json["platforms"][TARGET]["size"]
             .as_u64()
             .context("更新清单缺少包大小")?;
@@ -207,10 +264,17 @@ pub async fn check_desktop_update(app: AppHandle, source: Option<String>) -> Res
         let suffix = if update.download_url.path().contains("-rc.") { "-rc" } else { "" };
         let name = format!("release-{EDITION}{suffix}.json");
         let download_url = mirror::download_url(source, &update.download_url, update.raw_json["platforms"][TARGET]["mirror_url"].as_str(), &prefix)?;
-        ensure!(download_url.path_segments().and_then(Iterator::last) == Some(INSTALLER), "镜像资产与当前安装版不匹配");
+        ensure!(
+            download_url.path_segments().and_then(Iterator::last) == Some(installer_name.as_str()),
+            "镜像资产与当前安装版不匹配"
+        );
         let bytes = bounded_document(download_url.join(&name)?).await?;
         let signature = bounded_document(download_url.join(&format!("{name}.sig"))?).await?;
         let statement = statement::verify(&bytes, &signature, key)?;
+        ensure!(
+            statement.installer == installer_name,
+            "更新声明安装器名称与清单资产不匹配"
+        );
         statement.validate(env!("CARGO_PKG_VERSION"), &update.version, size, &saved_floor(&app)?, chrono::Utc::now())?;
         let summary = json!({
             "version": update.version,
@@ -291,7 +355,7 @@ pub async fn install_desktop_update(app: AppHandle, version: String) -> Result<(
             .temp_dir()?
             .join(format!("LANChat-{}-{sequence}", std::process::id()));
         fs::create_dir(&dir)?;
-        let installer = dir.join(INSTALLER);
+        let installer = dir.join(&pending.statement.installer);
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -379,5 +443,41 @@ mod tests {
         assert_eq!(floor_from_log("99.0.0\n", path).unwrap(), "99.0.0");
         let message = format!("{:#}", floor_from_log("99.0.0\ngarbage\n", path).unwrap_err());
         assert!(message.contains("updater-floor-lan.log") && message.contains("garbage") && message.contains("删除该文件"), "{message}");
+    }
+
+    #[test]
+    fn manifest_candidates_and_accepted_installers_preserve_legacy_upgrade_path() {
+        let default_candidates = manifest_channel_candidates(None).unwrap();
+        assert_eq!(default_candidates.len(), 1);
+        assert_eq!(default_candidates[0].as_str(), CHANNEL);
+        assert!(is_accepted_installer(INSTALLER));
+        assert!(!is_accepted_installer("Evil-Setup-x64.exe"));
+
+        let custom = "https://github.com/DUSK1NG/cross-language-lan-chatroom/releases/latest/download/latest-letschat.json";
+        let fallback_candidates = manifest_channel_candidates(Some(custom)).unwrap();
+        assert_eq!(fallback_candidates[0].as_str(), custom);
+        if cfg!(feature = "online") {
+            assert_eq!(fallback_candidates.len(), 2);
+            assert_eq!(fallback_candidates[1].as_str(), CHANNEL);
+            assert!(is_accepted_installer("LANChat-Online-Setup-x64.exe"));
+            assert!(is_accepted_installer("LetsChat-Setup-x64.exe"));
+            assert!(!is_accepted_installer("LANChat-Setup-x64.exe"));
+        } else {
+            assert_eq!(fallback_candidates.len(), 1);
+            assert!(is_accepted_installer("LANChat-Setup-x64.exe"));
+            assert!(!is_accepted_installer("LetsChat-Setup-x64.exe"));
+        }
+    }
+
+    #[test]
+    fn merging_floor_logs_preserves_highest_floor_without_deleting_secondary() {
+        let (primary, dir) = log();
+        let secondary = dir.join("updater-floor-letschat.log");
+        raise_floor_at(&primary, "98.0.0").unwrap();
+        raise_floor_at(&secondary, "99.2.0").unwrap();
+        assert_eq!(merge_floor_logs(&primary, &secondary).unwrap(), "99.2.0");
+        assert_eq!(saved_floor_at(&primary).unwrap(), "99.2.0");
+        assert!(secondary.exists(), "secondary floor log must remain untouched");
+        let _ = fs::remove_dir_all(dir);
     }
 }

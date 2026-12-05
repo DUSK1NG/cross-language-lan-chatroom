@@ -23,7 +23,7 @@ if (checkVersions() !== version) throw new Error(`标签 ${tag} 与工作区版�
 
 const installer = edition === 'online' ? 'LANChat-Online-Setup-x64.exe' : 'LANChat-Setup-x64.exe';
 const zip = edition === 'online' ? 'LANChat-Online-Windows-x64.zip' : 'LANChat-Desktop-Windows-x64.zip';
-const product = edition === 'online' ? 'LAN Chat Online' : 'LAN Chat';
+const product = edition === 'online' ? 'LetsChat' : 'LAN Chat';
 const metadata = JSON.parse(execFileSync('powershell.exe', ['-NoProfile', '-Command',
   '$v = (Get-Item -LiteralPath $env:LANCHAT_INSTALLER_PATH).VersionInfo; @{version=$v.ProductVersion.Trim();product=$v.ProductName.Trim()} | ConvertTo-Json -Compress'
 ], { encoding: 'utf8', env: { ...process.env, LANCHAT_INSTALLER_PATH: path.resolve(directory, installer) } }));

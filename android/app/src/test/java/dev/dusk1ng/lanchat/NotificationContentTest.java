@@ -35,7 +35,7 @@ public class NotificationContentTest {
         assertEquals("Bobby", posted.extras.getCharSequence(Notification.EXTRA_TITLE).toString());
         assertEquals("收到新消息", posted.extras.getCharSequence(Notification.EXTRA_TEXT).toString());
         assertEquals(Notification.VISIBILITY_PRIVATE, posted.visibility);
-        assertEquals("LAN Chat", posted.publicVersion.extras.getCharSequence(Notification.EXTRA_TITLE).toString());
+        assertEquals("LetsChat", posted.publicVersion.extras.getCharSequence(Notification.EXTRA_TITLE).toString());
         assertEquals("收到新消息", posted.publicVersion.extras.getCharSequence(Notification.EXTRA_TEXT).toString());
     }
 }

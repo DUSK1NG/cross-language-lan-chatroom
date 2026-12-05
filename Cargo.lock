@@ -2741,7 +2741,7 @@ dependencies = [
 
 [[package]]
 name = "lan-chat-backup"
-version = "1.4.3"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2777,7 +2777,7 @@ dependencies = [
 
 [[package]]
 name = "lan-chat-desktop"
-version = "1.4.3"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2807,7 +2807,7 @@ dependencies = [
 
 [[package]]
 name = "lan-chat-loadgen"
-version = "1.4.3"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2841,7 +2841,7 @@ dependencies = [
 
 [[package]]
 name = "lan-chat-server"
-version = "1.4.3"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

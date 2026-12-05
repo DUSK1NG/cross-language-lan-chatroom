@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="LetsChat LChat Icon">
+  <defs>
+    <linearGradient id="lchat-bg-grad" x1="64" y1="32" x2="448" y2="480" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e08a6d" />
+      <stop offset="48%" stop-color="#d97757" />
+      <stop offset="100%" stop-color="#b34d2a" />
+    </linearGradient>
+    <linearGradient id="lchat-rim-grad" x1="32" y1="32" x2="480" y2="480" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.28" />
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.04" />
+    </linearGradient>
+  </defs>
+  <g id="layer-badge">
+    <g id="badge-backplate">
+      <path d="M 144 32 H 368 A 112 112 0 0 1 480 144 V 368 A 112 112 0 0 1 368 480 H 144 A 112 112 0 0 1 32 368 V 144 A 112 112 0 0 1 144 32 Z" fill="url(#lchat-bg-grad)" />
+      <path d="M 144 40 H 368 A 104 104 0 0 1 472 144 V 368 A 104 104 0 0 1 368 472 H 144 A 104 104 0 0 1 40 368 V 144 A 104 104 0 0 1 144 40 Z" fill="none" stroke="url(#lchat-rim-grad)" stroke-width="4" />
+    </g>
+    <g id="layer-glyph-L">
+      <path d="M 150 156 A 36 36 0 0 1 222 156 V 292 A 28 28 0 0 0 250 320 H 342 A 36 36 0 0 1 342 392 H 214 A 64 64 0 0 1 150 328 Z" fill="#fdfdfd" />
+    </g>
+    <g id="layer-chat-spark">
+      <path d="M 338 146 A 40 40 0 1 1 338 226 A 40 40 0 1 1 338 146 Z" fill="#fdfdfd" fill-opacity="0.92" />
+    </g>
+  </g>
+</svg>

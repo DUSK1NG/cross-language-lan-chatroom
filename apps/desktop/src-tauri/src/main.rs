@@ -15,6 +15,7 @@ use tauri_plugin_opener::OpenerExt;
 
 #[cfg(feature = "online")]
 mod astrbot;
+mod migration;
 #[cfg(all(windows, feature = "desktop-updater"))]
 mod updates;
 
@@ -145,11 +146,7 @@ fn main() {
             }
         })
         .setup(move |app| {
-            let name = if edition == Edition::Online {
-                "LAN Chat Online"
-            } else {
-                "LAN Chat"
-            };
+            let name = migration::edition_display_name(edition);
             let base = if cfg!(windows) {
                 std::env::var_os("LOCALAPPDATA")
                     .map(PathBuf::from)
@@ -157,7 +154,7 @@ fn main() {
             } else {
                 app.path().local_data_dir()?
             };
-            let data = base.join("DUSK1NG").join(name);
+            let data = migration::resolve_edition_data_dir(&base, edition)?;
             let host = data.join("host");
             let executable = std::env::current_exe()?;
             let directory = executable.parent().expect("executable directory");
@@ -181,13 +178,13 @@ fn main() {
             Ok(())
         })
         .build(tauri::generate_context!())
-        .expect("构建 LAN Chat 桌面应用")
+        .expect("构建 LetsChat 桌面应用")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit)
                 && let Err(error) =
                     tauri::async_runtime::block_on(app.state::<Arc<Client>>().close())
             {
-                eprintln!("关闭 LAN Chat 会话失败: {error:#}");
+                eprintln!("关闭 LetsChat 会话失败: {error:#}");
             }
         });
 }

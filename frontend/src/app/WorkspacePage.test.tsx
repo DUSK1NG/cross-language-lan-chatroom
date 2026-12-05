@@ -97,7 +97,7 @@ describe('WorkspacePage', () => {
     render(<WorkspacePage bridge={createFakeBridge(workspaceState)} state={workspaceState} />);
 
     expect(screen.getByTestId('conversation-sidebar')).toBeInTheDocument();
-    expect(screen.getByRole('img', { name: 'LAN Chat 猫咪标识' })).toBeInTheDocument();
+    expect(screen.getByRole('img', { name: 'LChat 标识' })).toBeInTheDocument();
     expect(screen.getByRole('tab', { name: '群聊' })).toHaveAttribute('aria-selected', 'true');
     const timeline = screen.getByTestId('message-timeline');
     const identity = screen.getByTestId('identity-card');

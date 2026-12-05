@@ -1,10 +1,10 @@
-# LAN Chat Windows 运行包
+# LetsChat / LAN Chat Windows 运行包
 
-安装 Microsoft Edge WebView2 Runtime 后，将对应版本的 ZIP 完整解压并运行 `LANChat.exe`。局域网版使用 `LANChat-Desktop-Windows-x64.zip`，在线版使用 `LANChat-Online-Windows-x64.zip`。
+安装 Microsoft Edge WebView2 Runtime 后，将对应版本的 ZIP 完整解压并运行 `LANChat.exe`。局域网版使用 `LANChat-Desktop-Windows-x64.zip`，在线版（LetsChat）使用 `LANChat-Online-Windows-x64.zip`。
 
-## 在线版
+## 在线版（LetsChat）
 
-填写服务端提供的域名和端口，注册用户名、用户代码和密码。登录后点会话列表上的加号，输入对方的用户代码打开私信会话。离线期间收到的私信会在下次登录后送达。
+填写服务端提供的域名和端口，注册用户名、用户代码和密码。登录后点会话列表上的加号，输入对方的用户代码打开私信会话。离线期间收到的私信会在下次登录后送达。在线版数据保存在 `%LocalAppData%\DUSK1NG\LetsChat\`（从旧版 `LAN Chat Online` 升级时会自动平滑迁移）。
 
 ## 局域网版
 
