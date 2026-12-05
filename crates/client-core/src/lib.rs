@@ -1,3 +1,4 @@
+pub mod lan_uri;
 pub mod mls;
 pub mod recovery;
 

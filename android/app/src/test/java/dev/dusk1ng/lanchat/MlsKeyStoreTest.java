@@ -144,6 +144,14 @@ public class MlsKeyStoreTest {
         @Override public String generateRecoveryCode() { return ""; }
         @Override public String sealBackup(String userCode, String recoveryCode, byte[] plaintext) { return ""; }
         @Override public byte[] openBackup(String userCode, String recoveryCode, String blobJson) { return new byte[0]; }
+        @Override public String addStaged(long handle, String groupId, byte[] keyPackage, String expectedMember) { return "{}"; }
+        @Override public String removeStaged(long handle, String groupId, String member) { return "{}"; }
+        @Override public long applyPendingCommit(long handle, String groupId) { return 0L; }
+        @Override public void discardPending(long handle, String groupId) {}
+        @Override public String members(long handle, String groupId) { return "[]"; }
+        @Override public void dropGroup(long handle, String groupId) {}
+        @Override public String parseJoinUri(String uri) { return "{}"; }
+        @Override public String certInfo(byte[] der) { return "{}"; }
     }
 
     @Test

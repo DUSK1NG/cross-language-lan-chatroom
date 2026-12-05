@@ -6,6 +6,7 @@ use jni::JNIEnv;
 use jni::errors::Error as JniError;
 use jni::objects::{JByteArray, JClass, JString};
 use jni::sys::{jbyteArray, jint, jlong, jlongArray, jstring};
+use lan_chat_client_core::lan_uri::{certificate_code, certificate_sha256_hex, parse_join_uri};
 use lan_chat_client_core::mls::Mls;
 use lan_chat_client_core::recovery::{
     RecoveryBackupBlob, generate_recovery_code, open_backup, seal_backup,
@@ -97,6 +98,77 @@ fn recovery_open_inner(
     let blob: RecoveryBackupBlob =
         serde_json::from_str(blob_json).map_err(|e| format!("聊天记录备份格式损坏: {e}"))?;
     open_backup(user_code, recovery_code, &blob).map_err(|e| format!("{e:#}"))
+}
+
+fn encode_base64_std(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn mls_add_staged_inner(
+    handle: i64,
+    group_id: &str,
+    key_package: &[u8],
+    expected_member: &str,
+) -> Result<String, String> {
+    let bundle = with_handle(handle, |mls| {
+        mls.add_staged(group_id, key_package, expected_member)
+            .map_err(|e| format!("{e:#}"))
+    })?;
+    serde_json::to_string(&serde_json::json!({
+        "epoch": bundle.epoch,
+        "proposal": encode_base64_std(&bundle.proposal),
+        "commit": encode_base64_std(&bundle.commit),
+        "welcome": encode_base64_std(&bundle.welcome),
+    }))
+    .map_err(|e| e.to_string())
+}
+
+fn mls_remove_staged_inner(handle: i64, group_id: &str, member: &str) -> Result<String, String> {
+    let bundle = with_handle(handle, |mls| {
+        mls.remove_staged(group_id, member)
+            .map_err(|e| format!("{e:#}"))
+    })?;
+    serde_json::to_string(&serde_json::json!({
+        "epoch": bundle.epoch,
+        "proposal": encode_base64_std(&bundle.proposal),
+        "commit": encode_base64_std(&bundle.commit),
+    }))
+    .map_err(|e| e.to_string())
+}
+
+fn parse_join_uri_inner(uri: &str) -> Result<String, String> {
+    let parsed = parse_join_uri(uri).map_err(|e| format!("{e:#}"))?;
+    serde_json::to_string(&parsed).map_err(|e| e.to_string())
+}
+
+fn cert_info_inner(der: &[u8]) -> Result<String, String> {
+    let sha256 = certificate_sha256_hex(der).map_err(|e| format!("{e:#}"))?;
+    let code = certificate_code(der).map_err(|e| format!("{e:#}"))?;
+    serde_json::to_string(&serde_json::json!({
+        "sha256": sha256,
+        "code": code,
+    }))
+    .map_err(|e| e.to_string())
 }
 
 fn frame_length(value: u32) -> Result<u32, String> {
@@ -497,6 +569,150 @@ pub extern "system" fn Java_dev_dusk1ng_lanchat_MlsCryptoBridge_nativeOpenBackup
     java_result(&mut env, result, ptr::null_mut())
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_dusk1ng_lanchat_MlsCryptoBridge_nativeAddStaged(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    group_id: JString,
+    key_package: JByteArray,
+    expected_member: JString,
+) -> jstring {
+    let result = (|| -> Result<jstring, String> {
+        let gid = get_string(&mut env, &group_id)?;
+        let expected = get_string(&mut env, &expected_member)?;
+        let kp = env
+            .convert_byte_array(&key_package)
+            .map_err(|e| e.to_string())?;
+        let json = mls_add_staged_inner(handle, &gid, &kp, &expected)?;
+        env.new_string(json)
+            .map(|s| s.into_raw())
+            .map_err(|e| e.to_string())
+    })();
+    java_result(&mut env, result, ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_dusk1ng_lanchat_MlsCryptoBridge_nativeRemoveStaged(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    group_id: JString,
+    member: JString,
+) -> jstring {
+    let result = (|| -> Result<jstring, String> {
+        let gid = get_string(&mut env, &group_id)?;
+        let target = get_string(&mut env, &member)?;
+        let json = mls_remove_staged_inner(handle, &gid, &target)?;
+        env.new_string(json)
+            .map(|s| s.into_raw())
+            .map_err(|e| e.to_string())
+    })();
+    java_result(&mut env, result, ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_dusk1ng_lanchat_MlsCryptoBridge_nativeApplyPendingCommit(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    group_id: JString,
+) -> jlong {
+    let result = get_string(&mut env, &group_id).and_then(|gid| {
+        with_handle(handle, |mls| {
+            mls.apply_pending_commit(&gid)
+                .map(|ep| ep as i64)
+                .map_err(|e| format!("{e:#}"))
+        })
+    });
+    java_result(&mut env, result, -1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_dusk1ng_lanchat_MlsCryptoBridge_nativeDiscardPending(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    group_id: JString,
+) {
+    let result = get_string(&mut env, &group_id).and_then(|gid| {
+        with_handle(handle, |mls| {
+            mls.discard_pending(&gid).map_err(|e| format!("{e:#}"))
+        })
+    });
+    java_result(&mut env, result, ());
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_dusk1ng_lanchat_MlsCryptoBridge_nativeMembers(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    group_id: JString,
+) -> jstring {
+    let result = (|| -> Result<jstring, String> {
+        let gid = get_string(&mut env, &group_id)?;
+        let list = with_handle(handle, |mls| {
+            mls.members(&gid).map_err(|e| format!("{e:#}"))
+        })?;
+        let json = serde_json::to_string(&list).map_err(|e| e.to_string())?;
+        env.new_string(json)
+            .map(|s| s.into_raw())
+            .map_err(|e| e.to_string())
+    })();
+    java_result(&mut env, result, ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_dusk1ng_lanchat_MlsCryptoBridge_nativeDropGroup(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    group_id: JString,
+) {
+    let result = get_string(&mut env, &group_id).and_then(|gid| {
+        with_handle(handle, |mls| {
+            mls.drop_group(&gid);
+            Ok(())
+        })
+    });
+    java_result(&mut env, result, ());
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_dusk1ng_lanchat_MlsCryptoBridge_nativeParseJoinUri(
+    mut env: JNIEnv,
+    _class: JClass,
+    uri: JString,
+) -> jstring {
+    let result = get_string(&mut env, &uri)
+        .and_then(|raw| parse_join_uri_inner(&raw))
+        .and_then(|json| {
+            env.new_string(json)
+                .map(|s| s.into_raw())
+                .map_err(|e| e.to_string())
+        });
+    java_result(&mut env, result, ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_dusk1ng_lanchat_MlsCryptoBridge_nativeCertInfo(
+    mut env: JNIEnv,
+    _class: JClass,
+    der: JByteArray,
+) -> jstring {
+    let result = env
+        .convert_byte_array(&der)
+        .map_err(|e| e.to_string())
+        .and_then(|bytes| cert_info_inner(&bytes))
+        .and_then(|json| {
+            env.new_string(json)
+                .map(|s| s.into_raw())
+                .map_err(|e| e.to_string())
+        });
+    java_result(&mut env, result, ptr::null_mut())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -590,5 +806,41 @@ mod tests {
         );
         assert!(recovery_open_inner("B002", &code, &blob_json).is_err());
         assert!(recovery_open_inner("A001", "WRONG-CODE-1234", &blob_json).is_err());
+    }
+
+    #[test]
+    fn staged_add_discard_and_join_uri_cert_helpers_work() {
+        let alice = mls_init_inner("a001#and1").unwrap();
+        let bob = mls_init_inner("b002#pc1").unwrap();
+        with_handle(alice, |m| m.create("lan-chat-dm/a001:b002").map_err(|e| e.to_string())).unwrap();
+        let bob_kp = with_handle(bob, |m| m.key_package().map_err(|e| e.to_string())).unwrap();
+
+        let staged_json = mls_add_staged_inner(alice, "lan-chat-dm/a001:b002", &bob_kp, "b002#pc1").unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&staged_json).unwrap();
+        assert_eq!(parsed["epoch"], 1);
+        assert!(!parsed["welcome"].as_str().unwrap().is_empty());
+
+        // Discard rolls back cleanly; re-stage and apply advances to epoch 1.
+        with_handle(alice, |m| m.discard_pending("lan-chat-dm/a001:b002").map_err(|e| e.to_string())).unwrap();
+        assert_eq!(with_handle(alice, |m| Ok(m.epoch("lan-chat-dm/a001:b002"))).unwrap(), Some(0));
+
+        let _ = mls_add_staged_inner(alice, "lan-chat-dm/a001:b002", &bob_kp, "b002#pc1").unwrap();
+        let ep = with_handle(alice, |m| m.apply_pending_commit("lan-chat-dm/a001:b002").map_err(|e| e.to_string())).unwrap();
+        assert_eq!(ep, 1);
+
+        let uri_json = parse_join_uri_inner("lanchat://join?v=1&host=192.168.1.9&port=8888&code=ab3d&fp=0429").unwrap();
+        let uri_val: serde_json::Value = serde_json::from_str(&uri_json).unwrap();
+        assert_eq!(uri_val["host"], "192.168.1.9");
+        assert_eq!(uri_val["code"], "AB3D");
+        assert_eq!(uri_val["fingerprint"], "0429");
+        assert!(parse_join_uri_inner("http://evil.invalid").is_err());
+
+        let cert_json = cert_info_inner(b"test-der-bytes").unwrap();
+        let cert_val: serde_json::Value = serde_json::from_str(&cert_json).unwrap();
+        assert_eq!(cert_val["sha256"].as_str().unwrap().len(), 64);
+        assert_eq!(cert_val["code"].as_str().unwrap().len(), 4);
+
+        free_handle(alice);
+        free_handle(bob);
     }
 }
