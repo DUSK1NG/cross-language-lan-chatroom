@@ -69,6 +69,34 @@ describe('ChatHeader', () => {
     rerender(header(headerState()));
     expect(screen.queryByRole('button', { name: '连接审批' })).not.toBeInTheDocument();
   });
+
+  it('shows an amber lock badge for private channels and an AI non-encrypted badge for bot chats', () => {
+    const { rerender } = render(header(headerState({
+      rooms: [{ roomName: 'secret', memberCount: 3, unreadCount: 0, private: true }],
+      navigation: { page: 'workspace', activeConversation: { kind: 'room', id: 'secret', title: 'secret' } }
+    })));
+
+    const privateBadge = screen.getByText('私密频道');
+    expect(privateBadge).toHaveClass('text-warning');
+    expect(privateBadge.querySelector('svg[data-icon="private-lock"]')).not.toBeNull();
+    expect(screen.queryByText('AI 对话 · 非加密')).not.toBeInTheDocument();
+
+    rerender(header(headerState({
+      edition: 'online',
+      navigation: { page: 'workspace', activeConversation: { kind: 'dm', id: 'botaa', title: '小鲸鱼', userCode: 'botaa' } }
+    })));
+    const aiBadge = screen.getByText('AI 对话 · 非加密');
+    expect(aiBadge.querySelector('svg[data-icon="ai-bot"]')).not.toBeNull();
+  });
+
+  it('pairs online and offline status text with an icon', () => {
+    const dm = { page: 'workspace' as const, activeConversation: { kind: 'dm' as const, id: 'B002', title: 'Bob', userCode: 'B002' } };
+    const { rerender } = render(header(headerState({ navigation: dm, members: [{ displayName: 'Bob', userCode: 'B002', online: true, admin: false }] })));
+    expect(screen.getByText('在线').closest('[data-status-badge]')?.querySelector('svg')).not.toBeNull();
+
+    rerender(header(headerState({ navigation: dm, members: [] })));
+    expect(screen.getByText('离线').closest('[data-status-badge]')?.querySelector('svg')).not.toBeNull();
+  });
 });
 
 describe('ConnectionBanner', () => {

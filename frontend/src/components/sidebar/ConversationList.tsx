@@ -10,6 +10,8 @@ const rowHeight = 48;
 type ConversationListProps = {
   entries: ConversationEntry[];
   active: ConversationRef | undefined;
+  mutedKeys?: Set<string>;
+  onToggleMute?: (key: string) => void;
   onSelect: (entry: ConversationEntry) => void;
   label: string;
 };
@@ -19,7 +21,7 @@ type ConversationListProps = {
  * jsdom has no layout: when the scroller reports 0 height the virtualiser renders
  * nothing, so we fall back to rendering every row (lists stay small in tests).
  */
-export function ConversationList({ entries, active, onSelect, label }: ConversationListProps) {
+export function ConversationList({ entries, active, mutedKeys, onToggleMute, onSelect, label }: ConversationListProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const virtualizer = useVirtualizer({
     count: entries.length,
@@ -40,14 +42,14 @@ export function ConversationList({ entries, active, onSelect, label }: Conversat
             const entry = entries[item.index];
             return (
               <div key={item.key} role="listitem" className="absolute left-0 top-0 w-full" style={{ transform: `translateY(${item.start}px)`, height: rowHeight }}>
-                <ConversationRow entry={entry} active={isActive(entry, active)} onSelect={select} />
+                <ConversationRow entry={entry} active={isActive(entry, active)} muted={mutedKeys?.has(entry.key)} onToggleMute={onToggleMute} onSelect={select} />
               </div>
             );
           })}
         </div>
       ) : entries.map((entry) => (
         <div key={entry.key} role="listitem" style={{ height: rowHeight }}>
-          <ConversationRow entry={entry} active={isActive(entry, active)} onSelect={select} />
+          <ConversationRow entry={entry} active={isActive(entry, active)} muted={mutedKeys?.has(entry.key)} onToggleMute={onToggleMute} onSelect={select} />
         </div>
       ))}
     </div>

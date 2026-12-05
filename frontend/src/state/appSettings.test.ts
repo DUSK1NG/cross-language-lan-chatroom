@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { getAppSettings, saveAppSettings } from './appSettings';
+import { getAppSettings, saveAppSettings, toggleConversationMuted } from './appSettings';
 
 describe('update source setting', () => {
   beforeEach(() => localStorage.clear());
@@ -18,5 +18,16 @@ describe('update source setting', () => {
   it('falls back to GitHub for a stored value it does not know', () => {
     localStorage.setItem('lan-chat.settings', JSON.stringify({ updateSource: 'somewhere-else' }));
     expect(getAppSettings().updateSource).toBe('github');
+  });
+
+  it('toggles and sanitizes muted conversation keys', () => {
+    expect(getAppSettings().mutedConversations).toEqual([]);
+    toggleConversationMuted('room:lobby');
+    expect(getAppSettings().mutedConversations).toEqual(['room:lobby']);
+    toggleConversationMuted('room:lobby');
+    expect(getAppSettings().mutedConversations).toEqual([]);
+
+    localStorage.setItem('lan-chat.settings', JSON.stringify({ mutedConversations: ['room:study', '', 42, 'room:study'] }));
+    expect(getAppSettings().mutedConversations).toEqual(['room:study']);
   });
 });

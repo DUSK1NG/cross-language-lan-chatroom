@@ -1,24 +1,30 @@
 import { memo } from 'react';
-import { Lock, ShieldCheck } from 'lucide-react';
+import { Bell, BellOff, Lock, ShieldCheck } from 'lucide-react';
 
 import { Avatar } from '../ui/avatar';
+import { ContextMenu } from '../ui/menu';
 import { cn } from '../../lib/cn';
 import { entryLabel, formatUnread, type ConversationEntry } from './conversations';
 
-type ConversationRowProps = { entry: ConversationEntry; active: boolean; onSelect: (entry: ConversationEntry) => void };
+type ConversationRowProps = {
+  entry: ConversationEntry;
+  active: boolean;
+  muted?: boolean;
+  onToggleMute?: (key: string) => void;
+  onSelect: (entry: ConversationEntry) => void;
+};
 
 /**
  * Conversation row: avatar · name and secondary line · unread badge (spec §3).
- * The bridge publishes no last-message preview, time, pin or mute, so line 2 shows
- * what is known (member count, private/E2EE, the user code) — see the plan, item 一.4.
+ * Right-clicking toggles per-conversation mute (仅 @我 提醒).
  */
-export const ConversationRow = memo(function ConversationRow({ entry, active, onSelect }: ConversationRowProps) {
+export const ConversationRow = memo(function ConversationRow({ entry, active, muted = false, onToggleMute, onSelect }: ConversationRowProps) {
   const label = entryLabel(entry);
   const mls = entry.kind === 'room' ? entry.room.mls : entry.kind === 'dm' && entry.direct.mls;
   const secondary = entry.kind === 'room'
     ? `${entry.room.memberCount} 人${entry.room.private ? ' · 私有' : ''}`
     : entry.kind === 'group' ? `${entry.group.memberCount} 人` : `#${entry.direct.userCode}`;
-  return (
+  const button = (
     <button type="button" aria-label={label} aria-current={active ? 'page' : undefined} onClick={() => onSelect(entry)}
       className={cn('press group flex h-full w-full cursor-pointer items-center gap-2.5 rounded-[6px] px-2 text-left',
         active ? 'bg-active' : 'hover:bg-hover')}>
@@ -37,13 +43,34 @@ export const ConversationRow = memo(function ConversationRow({ entry, active, on
             </span>
           )}
         </span>
-        <span className="truncate text-small leading-4 text-ink-3">{secondary}</span>
+        <span className="flex min-w-0 items-center gap-1.5 text-small leading-4 text-ink-3">
+          <span className="truncate">{secondary}</span>
+          {muted && (
+            <span className="inline-flex shrink-0 items-center gap-0.5 text-ink-3" title="已开启免打扰，仅 @我 时提醒">
+              <BellOff size={11} aria-hidden="true" data-icon="muted" />仅 @我
+            </span>
+          )}
+        </span>
       </span>
       {entry.unread > 0 && (
-        <span className="num inline-flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full bg-accent-strong px-1.5 text-[11px] font-medium leading-none text-on-accent">
+        <span className={cn(
+          'num inline-flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full px-1.5 text-[11px] font-medium leading-none',
+          muted ? 'bg-muted-badge text-ink-2' : 'bg-accent-strong text-on-accent'
+        )}>
           {formatUnread(entry.unread)}
         </span>
       )}
     </button>
+  );
+
+  if (!onToggleMute) return button;
+  return (
+    <ContextMenu items={[{
+      label: muted ? '取消免打扰' : '免打扰（仅 @我 提醒）',
+      icon: muted ? <Bell /> : <BellOff />,
+      onSelect: () => onToggleMute(entry.key)
+    }]}>
+      {button}
+    </ContextMenu>
   );
 });
