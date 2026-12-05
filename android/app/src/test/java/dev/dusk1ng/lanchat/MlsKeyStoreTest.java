@@ -171,7 +171,7 @@ public class MlsKeyStoreTest {
         FakeMlsBackend backend = new FakeMlsBackend();
 
         File unrelated = new File(context.getFilesDir(), "keep-other-user-data.txt");
-        Files.writeString(unrelated.toPath(), "must-stay-intact", StandardCharsets.UTF_8);
+        Files.write(unrelated.toPath(), "must-stay-intact".getBytes(StandardCharsets.UTF_8));
 
         MlsKeyStore.LoadResult first = MlsKeyStore.loadOrReset(context, "A001", keys, backend);
         String oldState = backend.stateOf(first.handle());
@@ -182,7 +182,7 @@ public class MlsKeyStoreTest {
         assertTrue("invalidated Keystore must trigger safe MLS reset", recovered.reset());
         assertNotEquals(oldState, backend.stateOf(recovered.handle()));
         assertTrue("broken alias must be deleted during self-recovery", keys.deleteCount >= 1);
-        assertEquals("must-stay-intact", Files.readString(unrelated.toPath(), StandardCharsets.UTF_8));
+        assertEquals("must-stay-intact", new String(Files.readAllBytes(unrelated.toPath()), StandardCharsets.UTF_8));
 
         // Subsequent launch reloads the freshly persisted snapshot cleanly without resetting again.
         MlsKeyStore.LoadResult steady = MlsKeyStore.loadOrReset(context, "A001", keys, backend);
