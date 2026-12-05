@@ -98,10 +98,7 @@ jobs:
       - run: cargo +stable test --locked --workspace --features lan-chat-desktop/desktop-updater,lan-chat-server/test-hooks
       - run: cargo +stable clippy --locked --workspace --all-targets --features lan-chat-desktop/desktop-updater,lan-chat-server/test-hooks -- -D warnings
       - run: ./scripts/package-unified-release.ps1
-      - run: ./scripts/package-unified-release.ps1 -Edition online
-      - run: ./scripts/package-installer.ps1 -Edition lan -ValidateOnly
-      - run: ./scripts/package-installer.ps1 -Edition online -ValidateOnly
-      - run: cargo +stable clippy --locked -p lan-chat-desktop --all-targets --features online,desktop-updater -- -D warnings
+      - run: ./scripts/package-installer.ps1 -ValidateOnly
       - run: node scripts/p10-tls-acceptance.mjs out/desktop/lan-chat-server.exe
 
   android:

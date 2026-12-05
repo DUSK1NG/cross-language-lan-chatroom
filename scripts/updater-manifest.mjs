@@ -74,7 +74,9 @@ export function buildManifest({
   };
 }
 
-export const ANDROID_APK = 'LANChat-Android-arm64.apk';
+export const DESKTOP_INSTALLER = 'LetsChat-Setup-x64.exe';
+export const DESKTOP_ZIP = 'LetsChat-Windows-x64.zip';
+export const ANDROID_APK = 'LetsChat-Android-arm64.apk';
 export const ANDROID_TARGET = 'android-arm64';
 
 /** RC tags publish `latest-android-rc.json`; final releases keep the bare name. */

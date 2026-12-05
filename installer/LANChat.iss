@@ -1,33 +1,25 @@
-; LAN Chat per-user Windows installer.
+; LetsChat per-user Windows installer.
 ; Build with scripts\package-installer.ps1 so SourceDir always points at the
 ; already security-validated unified runtime package.
 
 #ifndef SourceDir
-  #define SourceDir "..\release\LANChat-Desktop-Windows-x64"
+  #define SourceDir "..\release\LetsChat-Windows-x64"
 #endif
 #ifndef OutputDir
   #define OutputDir "..\release"
 #endif
 #ifndef AppVersion
-  #define AppVersion "2.0.0"
+  #define AppVersion "2.0.1"
 #endif
 #ifndef Edition
-  #define Edition "lan"
+  #define Edition "online"
 #endif
-#if Edition == "online"
-  #define DisplayName "LetsChat"
-  #define PackageName "LANChat-Online-Setup-x64"
-#else
-  #define DisplayName "LAN Chat"
-  #define PackageName "LANChat-Setup-x64"
-#endif
+#define DisplayName "LetsChat"
+#define PackageName "LetsChat-Setup-x64"
 
 [Setup]
-#if Edition == "online"
+; Keep the original AppId so upgrading over LetsChat / LANChat Online replaces in place without losing user data.
 AppId={{D8430C8E-C155-4D53-A708-73A98ADA144E}
-#else
-AppId={{B9E987BA-7785-40E1-9D12-2E3C1AC7E1F8}
-#endif
 AppName={#DisplayName}
 AppVersion={#AppVersion}
 VersionInfoVersion={#AppVersion}
@@ -114,16 +106,24 @@ end;
 
 function InstalledVersion: String;
 var
-  Key: String;
+  OnlineVer, LanVer: String;
 begin
   Result := '';
-#if Edition == "online"
-  Key := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{D8430C8E-C155-4D53-A708-73A98ADA144E}_is1';
-#else
-  Key := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{B9E987BA-7785-40E1-9D12-2E3C1AC7E1F8}_is1';
-#endif
-  if not RegQueryStringValue(HKCU, Key, 'DisplayVersion', Result) then
-    Result := '';
+  OnlineVer := '';
+  LanVer := '';
+  RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{D8430C8E-C155-4D53-A708-73A98ADA144E}_is1', 'DisplayVersion', OnlineVer);
+  RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{B9E987BA-7785-40E1-9D12-2E3C1AC7E1F8}_is1', 'DisplayVersion', LanVer);
+  if (OnlineVer <> '') and (LanVer <> '') then
+  begin
+    if CompareVersions(OnlineVer, LanVer) >= 0 then
+      Result := OnlineVer
+    else
+      Result := LanVer;
+  end
+  else if OnlineVer <> '' then
+    Result := OnlineVer
+  else
+    Result := LanVer;
 end;
 
 function InitializeSetup: Boolean;

@@ -38,8 +38,8 @@ export const TARGETS = {
 };
 
 export const INSTALLERS = {
-  lan: 'LANChat-Setup-x64.exe',
-  online: 'LANChat-Online-Setup-x64.exe'
+  lan: 'LetsChat-Setup-x64.exe',
+  online: 'LetsChat-Setup-x64.exe'
 };
 
 const VERSION = /^(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/;

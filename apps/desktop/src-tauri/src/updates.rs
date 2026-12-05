@@ -18,47 +18,17 @@ use mirror::{Prefix, Source};
 mod mirror;
 mod statement;
 
-const EDITION: &str = if cfg!(feature = "online") {
-    "online"
-} else {
-    "lan"
-};
-const TARGET: &str = if cfg!(feature = "online") {
-    "windows-x86_64-online"
-} else {
-    "windows-x86_64-lan"
-};
+const EDITION: &str = "online";
+const TARGET: &str = "windows-x86_64-online";
 #[cfg(test)]
-const INSTALLER: &str = if cfg!(feature = "online") {
-    "LANChat-Online-Setup-x64.exe"
-} else {
-    "LANChat-Setup-x64.exe"
-};
-const ACCEPTED_INSTALLERS: &[&str] = if cfg!(feature = "online") {
-    &["LANChat-Online-Setup-x64.exe", "LetsChat-Setup-x64.exe"]
-} else {
-    &["LANChat-Setup-x64.exe"]
-};
-const ZIP: &str = if cfg!(feature = "online") {
-    "LANChat-Online-Windows-x64.zip"
-} else {
-    "LANChat-Desktop-Windows-x64.zip"
-};
-const CHANNEL: &str = if cfg!(feature = "online") {
-    "https://github.com/DUSK1NG/LetsChat/releases/latest/download/latest-online.json"
-} else {
-    "https://github.com/DUSK1NG/LetsChat/releases/latest/download/latest-lan.json"
-};
-const LEGACY_CHANNEL_FALLBACK: Option<&str> = if cfg!(feature = "online") {
-    Some("https://github.com/DUSK1NG/LetsChat/releases/latest/download/latest-online.json")
-} else {
-    None
-};
-const PUBLIC_KEY: Option<&str> = if cfg!(feature = "online") {
-    option_env!("LANCHAT_ONLINE_UPDATER_PUBLIC_KEY")
-} else {
-    option_env!("LANCHAT_UPDATER_PUBLIC_KEY")
-};
+const INSTALLER: &str = "LetsChat-Setup-x64.exe";
+const ACCEPTED_INSTALLERS: &[&str] = &["LetsChat-Setup-x64.exe", "LANChat-Online-Setup-x64.exe"];
+const ZIP: &str = "LetsChat-Windows-x64.zip";
+const CHANNEL: &str =
+    "https://github.com/DUSK1NG/LetsChat/releases/latest/download/latest-online.json";
+const LEGACY_CHANNEL_FALLBACK: Option<&str> =
+    Some("https://github.com/DUSK1NG/LetsChat/releases/latest/download/latest-online.json");
+const PUBLIC_KEY: Option<&str> = option_env!("LANCHAT_ONLINE_UPDATER_PUBLIC_KEY");
 const MAX_INSTALLER_BYTES: u64 = 96 * 1024 * 1024;
 
 #[derive(Default)]
@@ -95,9 +65,8 @@ fn manifest_channel_candidates(override_endpoint: Option<&str>) -> Result<Vec<Ur
 fn floor_log(app: &AppHandle) -> Result<PathBuf> {
     let dir = app.path().app_local_data_dir()?;
     let primary = dir.join(format!("updater-floor-{EDITION}.log"));
-    if cfg!(feature = "online") {
-        let legacy = dir.join("updater-floor-letschat.log");
-        let _ = merge_floor_logs(&primary, &legacy);
+    for secondary in ["updater-floor-lan.log", "updater-floor-letschat.log"] {
+        let _ = merge_floor_logs(&primary, &dir.join(secondary));
     }
     Ok(primary)
 }
@@ -185,9 +154,12 @@ fn is_installed() -> Result<bool> {
     if !path.try_exists()? {
         return Ok(false);
     }
-    Ok(fs::read_to_string(path)?
-        .lines()
-        .any(|line| line.strip_prefix("Edition=") == Some(EDITION)))
+    Ok(fs::read_to_string(path)?.lines().any(|line| {
+        matches!(
+            line.strip_prefix("Edition="),
+            Some("online" | "lan" | "unified")
+        )
+    }))
 }
 
 fn https(url: &Url) -> Result<()> {
@@ -456,17 +428,11 @@ mod tests {
         let custom = "https://github.com/DUSK1NG/LetsChat/releases/latest/download/latest-letschat.json";
         let fallback_candidates = manifest_channel_candidates(Some(custom)).unwrap();
         assert_eq!(fallback_candidates[0].as_str(), custom);
-        if cfg!(feature = "online") {
-            assert_eq!(fallback_candidates.len(), 2);
-            assert_eq!(fallback_candidates[1].as_str(), CHANNEL);
-            assert!(is_accepted_installer("LANChat-Online-Setup-x64.exe"));
-            assert!(is_accepted_installer("LetsChat-Setup-x64.exe"));
-            assert!(!is_accepted_installer("LANChat-Setup-x64.exe"));
-        } else {
-            assert_eq!(fallback_candidates.len(), 1);
-            assert!(is_accepted_installer("LANChat-Setup-x64.exe"));
-            assert!(!is_accepted_installer("LetsChat-Setup-x64.exe"));
-        }
+        assert_eq!(fallback_candidates.len(), 2);
+        assert_eq!(fallback_candidates[1].as_str(), CHANNEL);
+        assert!(is_accepted_installer("LetsChat-Setup-x64.exe"));
+        assert!(is_accepted_installer("LANChat-Online-Setup-x64.exe"));
+        assert!(!is_accepted_installer("LANChat-Setup-x64.exe"));
     }
 
     #[test]
