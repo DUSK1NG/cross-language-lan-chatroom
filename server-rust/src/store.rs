@@ -115,6 +115,63 @@ CREATE TABLE IF NOT EXISTS online_group_members (
     PRIMARY KEY(group_id, user_code)
 );
 CREATE INDEX IF NOT EXISTS idx_online_group_members_user ON online_group_members(user_code);
+CREATE TABLE IF NOT EXISTS mls_key_packages (
+    user_code TEXT PRIMARY KEY,
+    key_package TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mls_groups (
+    group_id TEXT PRIMARY KEY,
+    room TEXT NOT NULL,
+    current_epoch INTEGER NOT NULL DEFAULT -1
+);
+CREATE TABLE IF NOT EXISTS mls_group_epochs (
+    group_id TEXT NOT NULL,
+    epoch INTEGER NOT NULL,
+    proposal_id TEXT NOT NULL DEFAULT '',
+    commit_data TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(group_id, epoch)
+);
+CREATE TABLE IF NOT EXISTS mls_group_proposals (
+    group_id TEXT NOT NULL,
+    epoch INTEGER NOT NULL,
+    proposal_id TEXT NOT NULL,
+    proposal_data TEXT NOT NULL,
+    proposal_digest TEXT NOT NULL,
+    action TEXT NOT NULL DEFAULT 'add',
+    target_code TEXT NOT NULL DEFAULT '',
+    member_snapshot TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(group_id, epoch, proposal_id),
+    UNIQUE(group_id, epoch, proposal_digest)
+);
+CREATE TABLE IF NOT EXISTS mls_group_welcomes (
+    group_id TEXT NOT NULL,
+    epoch INTEGER NOT NULL,
+    target_code TEXT NOT NULL,
+    welcome TEXT NOT NULL,
+    proposal_id TEXT NOT NULL DEFAULT '',
+    welcome_digest TEXT NOT NULL DEFAULT '',
+    accepted INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(group_id, epoch, target_code)
+);
+CREATE TABLE IF NOT EXISTS mls_group_members (
+    group_id TEXT NOT NULL,
+    user_code TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    joined_epoch INTEGER NOT NULL DEFAULT 0,
+    removed_epoch INTEGER,
+    PRIMARY KEY(group_id, user_code)
+);
+CREATE TABLE IF NOT EXISTS recovery_backups (
+    user_code TEXT PRIMARY KEY,
+    blob_json TEXT NOT NULL,
+    byte_size INTEGER NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL
+);
 ";
 
 const STORAGE_USAGE_TABLE: &str = "

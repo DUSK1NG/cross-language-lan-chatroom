@@ -200,8 +200,17 @@ impl Online {
         request: &Message,
         image: Option<&PublishedImage>,
     ) -> Result<bool> {
+        let has_crypto = request
+            .crypto
+            .as_ref()
+            .is_some_and(|value| value.as_object().is_some_and(|obj| !obj.is_empty()));
         ensure!(
-            is_valid_client_message_id(&request.message_id) && !request.content.trim().is_empty(),
+            is_valid_client_message_id(&request.message_id)
+                && if has_crypto && image.is_none() {
+                    request.content.is_empty()
+                } else {
+                    !request.content.trim().is_empty()
+                },
             Rejected("群消息正文或编号无效")
         );
         let profile = self.store.profile(&identity.code, &identity.code)?;
@@ -212,7 +221,16 @@ impl Online {
             message_id: request.message_id.clone(),
             user_code: identity.display_code.clone(),
             username: profile.display_name,
-            content: request.content.clone(),
+            content: if has_crypto && image.is_none() {
+                String::new()
+            } else {
+                request.content.clone()
+            },
+            crypto: if image.is_none() {
+                request.crypto.clone()
+            } else {
+                None
+            },
             image_size: image.map_or(0, |image| image.size),
             created_at: now(),
             delivery_state: "sent".into(),
@@ -241,12 +259,22 @@ impl Online {
                 Ok(true)
             }
             super::transfer::InsertOutcome::Duplicate { .. } => {
-                (message.username, message.content, message.created_at, message.image_size) = self.store.0.query_row(
-                    "SELECT sender_username,content,created_at,COALESCE(online_image_size,0) FROM chat_messages
+                let crypto_raw: Option<String>;
+                (
+                    message.username,
+                    message.content,
+                    message.created_at,
+                    message.image_size,
+                    crypto_raw,
+                ) = self.store.0.query_row(
+                    "SELECT sender_username,content,created_at,COALESCE(online_image_size,0),crypto_json FROM chat_messages
                      WHERE kind='online_group' AND conversation_key=? AND sender_code=? AND message_id=?",
                     params![group.id, identity.code, request.message_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
                 )?;
+                message.crypto = crypto_raw
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str(raw).ok());
                 self.deliver(id, message);
                 Ok(false)
             }

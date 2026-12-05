@@ -37,10 +37,13 @@ impl Hub {
             }
             "mls.key_package.publish"
             | "mls.key_package.fetch"
+            | "mls.group.create"
             | "mls.group.proposal"
             | "mls.group.commit"
             | "mls.group.welcome"
-            | "mls.group.welcome.accept" => {
+            | "mls.group.welcome.accept"
+            | "mls.group.sync"
+            | "mls.group.rejoin_request" => {
                 self.mls(id, request)?;
             }
             "dm_contacts" | "dm_lookup" | "dm_received" | "dm_ack_batch" | "dm_image_chunk"
@@ -211,7 +214,18 @@ impl Hub {
             user_code: sender.identity.display_code.clone(),
             room,
             target_user_code: target_code.clone(),
-            content: request.content.clone(),
+            content: if !private
+                && request
+                    .crypto
+                    .as_ref()
+                    .and_then(|v| v.get("alg"))
+                    .and_then(|v| v.as_str())
+                    == Some("mls-text-v1")
+            {
+                String::new()
+            } else {
+                request.content.clone()
+            },
             crypto: if private {
                 None
             } else {

@@ -70,6 +70,23 @@ impl Hub {
         );
     }
 
+    pub(super) fn error_stale_epoch(&mut self, id: Uuid, request: &Message, current_epoch: u64) {
+        self.deliver(
+            id,
+            Message {
+                kind: "error".into(),
+                message_id: request.message_id.clone(),
+                command_id: request.command_id.clone(),
+                error_code: lan_chat_protocol::MLS_EPOCH_STALE.into(),
+                group_id: request.group_id.clone(),
+                room: request.room.clone(),
+                epoch: current_epoch,
+                content: "MLS group epoch is stale; sync required".into(),
+                ..Message::default()
+            },
+        );
+    }
+
     pub(super) fn users(&mut self, id: Uuid) {
         let mut users = Vec::new();
         let mut details = Vec::new();
