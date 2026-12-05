@@ -211,4 +211,57 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn attachment_commands_only_accept_whitelisted_fields() {
+        let cases: &[(&str, serde_json::Value)] = &[
+            (
+                "attachment.init",
+                serde_json::json!({"type":"attachment.init","command_id":"c1","room":"lobby","logical_size":128}),
+            ),
+            (
+                "attachment.chunk",
+                serde_json::json!({"type":"attachment.chunk","command_id":"c2","upload_id":"u1","chunk_index":0,"ciphertext":"AA==","cipher_sha256":"00"}),
+            ),
+            (
+                "attachment.resume",
+                serde_json::json!({"type":"attachment.resume","command_id":"c3","upload_id":"u1"}),
+            ),
+            (
+                "attachment.commit",
+                serde_json::json!({"type":"attachment.commit","command_id":"c4","upload_id":"u1"}),
+            ),
+            (
+                "attachment.download",
+                serde_json::json!({"type":"attachment.download","command_id":"c5","attachment_id":"a1","chunk_index":0}),
+            ),
+        ];
+
+        for (kind, valid) in cases {
+            let mut valid_frame = Vec::new();
+            write_frame(&mut valid_frame, &serde_json::to_vec(valid).unwrap())
+                .await
+                .unwrap();
+            let parsed = read_lan_command(&mut valid_frame.as_slice())
+                .await
+                .expect("whitelisted fields must parse");
+            assert_eq!(parsed.kind, *kind);
+
+            let mut smuggled = valid.clone();
+            smuggled["file_name"] = serde_json::json!("secret.txt");
+            let mut bad_frame = Vec::new();
+            write_frame(&mut bad_frame, &serde_json::to_vec(&smuggled).unwrap())
+                .await
+                .unwrap();
+            let err = read_lan_command(&mut bad_frame.as_slice())
+                .await
+                .err()
+                .expect("unknown field on attachment command must be rejected");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(
+                err.to_string().contains("file_name"),
+                "unexpected error for {kind}: {err}"
+            );
+        }
+    }
 }
