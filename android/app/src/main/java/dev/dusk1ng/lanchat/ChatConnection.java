@@ -196,7 +196,7 @@ final class ChatConnection implements Closeable {
         request.put("capabilities", new JSONArray().put("online-group-management-v1")
                 .put("online-group-attachments-v1").put("online-bot-settings-v1").put("online-bot-key-sync-v1")
                 .put("online-bot-persona-sync-v1").put("recovery-backup-v1")
-                .put("e2ee-group-text-v1").put("e2ee-dm-text-v1"));
+                .put("e2ee-group-text-v1").put("e2ee-dm-text-v1").put("bot-platform-v1"));
         send(request);
         JSONObject response = receive();
         if (!response.getString("type").equals("login_ok")) {

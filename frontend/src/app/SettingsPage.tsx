@@ -14,6 +14,7 @@ import { cn } from '../lib/cn';
 import { DesktopUpdatePanel } from './DesktopUpdatePanel';
 import { BotPersonaSection } from './BotPersonaSection';
 import { BotSettingsSection } from './BotSettingsSection';
+import { MultiBotSection } from './MultiBotSection';
 import { RecoveryBackupSection } from './RecoveryBackupSection';
 
 type SettingsPageProps = { bridge: ChatBridgeClient; state: BridgeState; onBack(): void; onShowReleaseNotes?(): void };
@@ -131,6 +132,7 @@ export function SettingsPage({ bridge, state, onBack, onShowReleaseNotes }: Sett
             {category === 'privacy' && <PrivacySection bridge={bridge} state={state} settings={settings} onUpdate={update} />}
             {category === 'bot' && state.edition === 'online' && (
               <>
+                <MultiBotSection key={`multi-${state.identity.userCode}`} bridge={bridge} state={state} />
                 <BotSettingsSection key={state.identity.userCode} bridge={bridge} />
                 {state.botPersonaSync && <BotPersonaSection key={`persona-${state.identity.userCode}`} bridge={bridge} />}
               </>

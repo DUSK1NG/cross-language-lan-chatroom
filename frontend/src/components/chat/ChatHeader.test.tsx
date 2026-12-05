@@ -120,6 +120,30 @@ describe('ChatHeader', () => {
     expect(screen.getByText('端到端加密')).toBeInTheDocument();
     expect(screen.queryByText('AI 对话 · 非加密')).not.toBeInTheDocument();
   });
+
+  it('uses formal protocol isBot field instead of name/code heuristics when botPlatform is active', () => {
+    // Formal isBot: true drives the AI badge even when name and userCode contain no bot keywords.
+    const { rerender } = render(header(headerState({
+      edition: 'online',
+      botPlatform: true,
+      navigation: {
+        page: 'workspace',
+        activeConversation: { kind: 'dm', id: 'u999', title: '大肥鱼工作助手', userCode: 'u999', isBot: true, botType: 'dsh' }
+      }
+    })));
+    expect(screen.getByText('AI 对话 · 非加密')).toBeInTheDocument();
+
+    // Formal isBot: false on botPlatform prevents mislabeling a human whose nickname contains "AI".
+    rerender(header(headerState({
+      edition: 'online',
+      botPlatform: true,
+      navigation: {
+        page: 'workspace',
+        activeConversation: { kind: 'dm', id: 'bot99', title: 'AI 设计师', userCode: 'bot99', isBot: false }
+      }
+    })));
+    expect(screen.queryByText('AI 对话 · 非加密')).not.toBeInTheDocument();
+  });
 });
 
 describe('ConnectionBanner', () => {

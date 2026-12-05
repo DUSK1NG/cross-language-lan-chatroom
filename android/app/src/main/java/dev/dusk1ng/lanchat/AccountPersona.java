@@ -8,7 +8,7 @@ import java.nio.charset.StandardCharsets;
 /** Requests for the account personas the server stores for the AstrBot plugin; limits match the server's. */
 final class AccountPersona {
     static final int ID_MAX_BYTES = 256;
-    static final int PROMPT_MAX_BYTES = 16 * 1024;
+    static final int PROMPT_MAX_BYTES = 48 * 1024;
     static final int ERROR_MAX_BYTES = 1024;
 
     private AccountPersona() {}
@@ -24,7 +24,7 @@ final class AccountPersona {
             throw new IllegalArgumentException("人格编号须为 1–256 字节的单行文字");
         }
         if (systemPrompt.strip().isEmpty() || utf8Length(systemPrompt) > PROMPT_MAX_BYTES) {
-            throw new IllegalArgumentException("系统提示词须非空且不超过 16 KiB");
+            throw new IllegalArgumentException("系统提示词须非空且不超过 48 KiB");
         }
         if (utf8Length(customErrorMessage) > ERROR_MAX_BYTES) {
             throw new IllegalArgumentException("自定义出错回复不超过 1 KiB");

@@ -1,5 +1,5 @@
 import { memo, useEffect, useRef, useState, type ReactNode } from 'react';
-import { AlertCircle, Check, Clock3, Copy, CornerUpLeft, MoreHorizontal, RotateCcw, Trash2, Undo2, WifiOff } from 'lucide-react';
+import { AlertCircle, Check, Clock3, Copy, CornerUpLeft, EyeOff, MoreHorizontal, RotateCcw, ShieldAlert, Square, Trash2, Undo2, WifiOff } from 'lucide-react';
 
 import type { BridgeCommand, ChatBridgeClient, MessageItem as MessageItemData } from '../../bridge/types';
 import { createCommand } from '../../bridge/chatBridge';
@@ -28,6 +28,7 @@ export type MessageBubbleProps = {
   onLocalDelete?: (message: MessageItemData) => void;
   onRecall?: (message: MessageItemData) => void;
   onJumpToQuote?: (author: string, text: string) => void;
+  onRetryInterrupted?: (message: MessageItemData) => void;
   canRecall?: boolean;
   showTime?: boolean;
   /** New arrivals animate once, including the frosted-glass entry. */
@@ -88,7 +89,7 @@ export function parseQuote(content: string) {
 }
 
 export const MessageBubble = memo(function MessageBubble({
-  message, bridge, grouped = false, tail = true, isGroupChat = true, onQuote, onCopy, onLocalDelete, onRecall, onJumpToQuote,
+  message, bridge, grouped = false, tail = true, isGroupChat = true, onQuote, onCopy, onLocalDelete, onRecall, onJumpToQuote, onRetryInterrupted,
   canRecall = false, showTime = true, animateEntry = false, highlighted = false
 }: MessageBubbleProps) {
   const [feedback, setFeedback] = useState<Feedback>({ status: 'idle', message: '' });
@@ -176,9 +177,15 @@ export const MessageBubble = memo(function MessageBubble({
         <span className="w-9 shrink-0 self-end">{tail ? <Avatar name={message.displayName} seed={message.userCode} size={36} /> : null}</span>
       )}
       <div className={cn('cirrus-bubble-column relative flex min-w-0 flex-col', self ? 'items-end' : 'items-start')}>
-        {(showSender || visibleTime || delivery) && (
+        {(showSender || visibleTime || delivery || message.ephemeral) && (
           <div className="message-meta num mb-1 flex items-baseline gap-1.5 whitespace-nowrap px-1 text-small leading-none text-ink-3">
             {showSender && <span className="message-sender truncate text-small font-medium text-ink-2">{message.displayName}<span className="visually-hidden"> #{message.userCode}</span></span>}
+            {message.ephemeral && (
+              <span data-testid={`message-ephemeral-${message.messageId}`}
+                className="inline-flex items-center gap-1 rounded-sm bg-hover px-1.5 py-0.5 text-small text-ink-2">
+                <EyeOff size={12} aria-hidden="true" />仅你可见
+              </span>
+            )}
             {visibleTime && <time dateTime={message.createdAt || message.time}>{message.time}</time>}
             {delivery && <DeliveryMark state={delivery} onRetry={retry} />}
           </div>
@@ -190,6 +197,13 @@ export const MessageBubble = memo(function MessageBubble({
               delivery === 'waiting' && 'opacity-60')}>
               {message.attachment && <div className="mb-1"><FileCard attachment={message.attachment} bridge={bridge} self={self} /></div>}
               {message.imageSize && <OnlineImage message={message} bridge={bridge} />}
+              {message.reasoningContent && (
+                <details data-testid={`message-reasoning-${message.messageId}`}
+                  className="mb-2 rounded-md border border-divider bg-surface/60 px-2.5 py-1.5 text-small text-ink-2">
+                  <summary className="cursor-pointer select-none font-medium text-ink-2">思考过程</summary>
+                  <p className="mt-1 whitespace-pre-wrap break-words">{message.reasoningContent}</p>
+                </details>
+              )}
               {quote && (
                 <blockquote data-testid={`message-quote-${message.messageId}`}
                   className={cn('message-quote mb-1 cursor-pointer rounded-sm border-l-[3px] py-1 pl-2 pr-2 text-small', self ? 'border-read-tick bg-quote-out-bg' : 'border-accent bg-quote-in-bg')}
@@ -203,6 +217,56 @@ export const MessageBubble = memo(function MessageBubble({
                 <p data-testid={`message-content-${message.messageId}`} className="message-content message-content--wrap inline whitespace-pre-wrap break-words [overflow-wrap:anywhere] select-text">
                   <RichText text={body} self={self} onCopyPath={(path) => { bridge.dispatch(createCommand('message.copy', { text: path })); toast.success('路径已复制'); }} />
                 </p>
+              )}
+              {message.streamState === 'streaming' && (
+                <div data-testid={`message-streaming-${message.messageId}`} className="mt-2 flex items-center justify-between gap-2 border-t border-divider pt-1.5 text-small text-ink-2">
+                  <span>正在生成…</span>
+                  <button type="button" disabled={busy}
+                    onClick={() => run('bot.streamCancel', '停止生成', { messageId: message.messageId })}
+                    className="press inline-flex cursor-pointer items-center gap-1 rounded-sm border border-divider bg-surface px-2 py-0.5 text-small font-medium text-ink hover:bg-hover disabled:opacity-50">
+                    <Square size={11} aria-hidden="true" />停止生成
+                  </button>
+                </div>
+              )}
+              {message.streamState === 'interrupted' && (
+                <div data-testid={`message-interrupted-${message.messageId}`} className="mt-2 flex items-center justify-between gap-2 border-t border-danger-border/60 pt-1.5 text-small text-danger-text">
+                  <span className="inline-flex items-center gap-1"><AlertCircle size={13} aria-hidden="true" />回复已中断</span>
+                  <button type="button"
+                    onClick={() => (onRetryInterrupted ? onRetryInterrupted(message) : onQuote?.(message))}
+                    className="press inline-flex cursor-pointer items-center gap-1 rounded-sm border border-danger-border bg-danger-surface px-2 py-0.5 text-small font-medium text-danger-text hover:opacity-90">
+                    <RotateCcw size={12} aria-hidden="true" />回复中断，点击重试
+                  </button>
+                </div>
+              )}
+              {message.confirmCard && (
+                <div data-testid={`message-confirm-card-${message.confirmCard.card_id}`}
+                  className="mt-2 rounded-md border border-divider bg-surface p-2.5 text-small">
+                  <div className="flex items-center gap-1.5 font-semibold text-ink">
+                    <ShieldAlert size={14} aria-hidden="true" className="text-warning" />
+                    <span>{message.confirmCard.title}</span>
+                  </div>
+                  {message.confirmCard.description && (
+                    <p className="mt-1 whitespace-pre-wrap text-ink-2">{message.confirmCard.description}</p>
+                  )}
+                  {message.confirmCard.status === 'pending' ? (
+                    <div className="mt-2 flex flex-wrap gap-2">
+                      <button type="button" disabled={busy}
+                        onClick={() => run('bot.confirmRespond', '允许一次', { cardId: message.confirmCard!.card_id, decision: 'approve' })}
+                        className="press cursor-pointer rounded-sm bg-accent px-2.5 py-1 text-small font-medium text-white hover:opacity-90 disabled:opacity-50">
+                        {message.confirmCard.allow_label || '允许一次'}
+                      </button>
+                      <button type="button" disabled={busy}
+                        onClick={() => run('bot.confirmRespond', '拒绝', { cardId: message.confirmCard!.card_id, decision: 'reject' })}
+                        className="press cursor-pointer rounded-sm border border-danger-border bg-danger-surface px-2.5 py-1 text-small font-medium text-danger-text hover:opacity-90 disabled:opacity-50">
+                        {message.confirmCard.deny_label || '拒绝'}
+                      </button>
+                    </div>
+                  ) : (
+                    <p className="mt-1.5 font-medium text-ink-2">
+                      {message.confirmCard.status === 'approved' ? '已允许执行' : '已拒绝'}
+                    </p>
+                  )}
+                </div>
               )}
             </div>
           </ContextMenu>
@@ -372,9 +436,10 @@ function areEqual(previous: MessageBubbleProps, next: MessageBubbleProps) {
     && previous.isGroupChat === next.isGroupChat && previous.canRecall === next.canRecall && previous.showTime === next.showTime
     && previous.animateEntry === next.animateEntry && previous.highlighted === next.highlighted
     && previous.onQuote === next.onQuote && previous.onCopy === next.onCopy && previous.onLocalDelete === next.onLocalDelete
-    && previous.onRecall === next.onRecall && previous.onJumpToQuote === next.onJumpToQuote
+    && previous.onRecall === next.onRecall && previous.onJumpToQuote === next.onJumpToQuote && previous.onRetryInterrupted === next.onRetryInterrupted
     && a.messageId === b.messageId && a.content === b.content && a.time === b.time && a.createdAt === b.createdAt && a.displayName === b.displayName
     && a.userCode === b.userCode && a.selfMessage === b.selfMessage && a.systemMessage === b.systemMessage
-    && a.deliveryState === b.deliveryState && a.attachment === b.attachment && a.imageSize === b.imageSize && a.imagePeer === b.imagePeer && a.imageGroup === b.imageGroup;
+    && a.deliveryState === b.deliveryState && a.attachment === b.attachment && a.imageSize === b.imageSize && a.imagePeer === b.imagePeer && a.imageGroup === b.imageGroup
+    && a.reasoningContent === b.reasoningContent && a.streamState === b.streamState && a.ephemeral === b.ephemeral && a.confirmCard === b.confirmCard;
 }
 

@@ -275,6 +275,7 @@ public final class MainActivity extends Activity {
     private boolean recoveryBackupAvailable;
     private boolean e2eeGroupTextAvailable;
     private boolean e2eeDmTextAvailable;
+    private boolean botPlatformAvailable;
     private boolean lanMode;
     private boolean lanLoginTab;
     private String lanServerDraft = "";
@@ -369,8 +370,9 @@ public final class MainActivity extends Activity {
         }
     };
 
-    private record Contact(String code, String name, boolean group) {
-        Contact(String code, String name) { this(code, name, false); }
+    private record Contact(String code, String name, boolean group, Boolean formalBot) {
+        Contact(String code, String name) { this(code, name, false, null); }
+        Contact(String code, String name, boolean group) { this(code, name, group, null); }
     }
     private record Group(Contact contact, int memberCount, String role, String announcement,
                          String invitedBy, long joinedAfter) {}
@@ -737,6 +739,7 @@ public final class MainActivity extends Activity {
                 boolean supportsRecoveryBackup = supports(capabilities, "recovery-backup-v1");
                 boolean supportsE2eeGroup = supports(capabilities, "e2ee-group-text-v1");
                 boolean supportsE2eeDm = supports(capabilities, "e2ee-dm-text-v1");
+                boolean supportsBotPlatform = supports(capabilities, "bot-platform-v1");
                 main.post(() -> {
                     if (isDestroyed() || generation != attempt) {
                         closeConnection(session);
@@ -774,6 +777,7 @@ public final class MainActivity extends Activity {
                     recoveryBackupAvailable = supportsRecoveryBackup;
                     e2eeGroupTextAvailable = supportsE2eeGroup;
                     e2eeDmTextAvailable = supportsE2eeDm;
+                    botPlatformAvailable = supportsBotPlatform;
                     lanMode = false;
                     authenticating = false;
                     reconnectDelay = 2000;
@@ -918,7 +922,9 @@ public final class MainActivity extends Activity {
                     for (int i = 0; i < users.length(); i++) {
                         JSONObject user = users.getJSONObject(i);
                         String code = user.getString("user_code");
-                        Contact contact = new Contact(code, user.getString("username"));
+                        Boolean formalBot = user.has("is_bot") ? user.optBoolean("is_bot")
+                                : (botPlatformAvailable ? Boolean.FALSE : null);
+                        Contact contact = new Contact(code, user.getString("username"), false, formalBot);
                         Contact prior = contacts.put(key(code), contact);
                         changed |= !contact.equals(prior);
                     }
@@ -928,17 +934,20 @@ public final class MainActivity extends Activity {
             }
             case "dm_lookup" -> {
                 String code = packet.getString("user_code");
-                Contact contact = new Contact(code, packet.getString("username"));
+                Boolean formalBot = packet.has("is_bot") ? packet.optBoolean("is_bot")
+                        : (botPlatformAvailable ? Boolean.FALSE : null);
+                Contact contact = new Contact(code, packet.getString("username"), false, formalBot);
                 contacts.put(key(code), contact);
                 openChat(contact);
             }
-            case "private_chat", "offline_message", "dm_edited" -> {
+            case "private_chat", "offline_message", "dm_edited", "dm_edit" -> {
                 String author = packet.getString("user_code");
                 boolean self = ownCode.equalsIgnoreCase(author);
                 String peer = self ? packet.getString("target_user_code") : author;
                 ChatMessage row = message(packet);
                 if (self) confirmText(row.id());
-                contacts.putIfAbsent(key(peer), new Contact(peer, self ? peer : packet.getString("username")));
+                Boolean formalBot = !self && packet.has("is_bot") ? packet.optBoolean("is_bot") : null;
+                contacts.putIfAbsent(key(peer), new Contact(peer, self ? peer : packet.getString("username"), false, formalBot));
                 rememberPeerNames();
                 boolean live = packet.getString("type").equals("private_chat");
                 boolean fresh = addMessage(peer, row, live);
@@ -1137,6 +1146,13 @@ public final class MainActivity extends Activity {
         String decrypted = mls != null ? mls.decryptPacketContent(packet) : null;
         String body = recalled ? RECALLED_TEXT
                 : (decrypted != null ? decrypted : packet.optString("content", ""));
+        if (!recalled && packet.optBoolean("ephemeral")) {
+            body = "[仅你可见] " + body;
+        }
+        if (!recalled && "interrupted".equals(packet.optString("stream_state"))
+                && !body.contains("回复中断")) {
+            body = body.isEmpty() ? "回复中断，点击重试" : body + "\n\n回复中断，点击重试";
+        }
         return new ChatMessage(packet.getString("message_id"), author, packet.optString("username", author),
                 body, recalled ? 0 : size, time,
                 packet.optString("delivery_state"), packet.optLong("revision"), recalled, attachment);
@@ -1954,7 +1970,8 @@ public final class MainActivity extends Activity {
         page.addView(headerSlot);
 
         boolean isSelfHelper = !contact.group() && ownCode != null && ownCode.equalsIgnoreCase(contact.code());
-        boolean isAiBot = !contact.group() && !isSelfHelper && MlsSessionManager.isBotPeer(contact.code(), contact.name());
+        boolean isAiBot = !contact.group() && !isSelfHelper
+                && MlsSessionManager.isBotPeer(contact.formalBot(), botPlatformAvailable, contact.code(), contact.name());
         boolean isEncryptedChat = contact.group()
                 ? e2eeGroupTextAvailable
                 : (e2eeDmTextAvailable && !isAiBot);
@@ -2514,7 +2531,8 @@ public final class MainActivity extends Activity {
                 boolean group = pending.peer().group();
                 MlsSessionManager mls = mlsSession;
                 boolean isSelfHelper = !group && ownCode != null && ownCode.equalsIgnoreCase(pending.peer().code());
-                boolean isAiBot = !group && !isSelfHelper && MlsSessionManager.isBotPeer(pending.peer().code(), pending.peer().name());
+                boolean isAiBot = !group && !isSelfHelper
+                        && MlsSessionManager.isBotPeer(pending.peer().formalBot(), botPlatformAvailable, pending.peer().code(), pending.peer().name());
                 JSONObject wire;
                 if (lanMode && group) {
                     if (e2eeGroupTextAvailable && mls != null) {
@@ -5086,6 +5104,7 @@ public final class MainActivity extends Activity {
         lanMode = false;
         e2eeGroupTextAvailable = false;
         e2eeDmTextAvailable = false;
+        botPlatformAvailable = false;
         closeMlsSession();
         connectionStatus = "";
     }
@@ -5328,6 +5347,7 @@ public final class MainActivity extends Activity {
                     lanMode = true;
                     e2eeGroupTextAvailable = supportsE2eeGroup;
                     e2eeDmTextAvailable = supportsE2eeDm;
+                    botPlatformAvailable = false;
                     recoveryBackupAvailable = false;
                     authenticating = false;
                     connectionStatus = "";

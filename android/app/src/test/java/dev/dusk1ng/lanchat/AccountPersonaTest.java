@@ -33,12 +33,12 @@ public class AccountPersonaTest {
     @Test
     public void limitsAreMeasuredInUtf8BytesLikeTheServer() throws JSONException {
         save("é".repeat(128), "x", "é".repeat(512));
-        save("a", "é".repeat(8192), "");
+        save("a", "é".repeat(24576), "");
         assertThrows(IllegalArgumentException.class, () -> save("", "x", ""));
         assertThrows(IllegalArgumentException.class, () -> save("é".repeat(128) + "a", "x", ""));
         assertThrows(IllegalArgumentException.class, () -> save("a\nb", "x", ""));
         assertThrows(IllegalArgumentException.class, () -> save("a", " \n", ""));
-        assertThrows(IllegalArgumentException.class, () -> save("a", "é".repeat(8192) + "a", ""));
+        assertThrows(IllegalArgumentException.class, () -> save("a", "é".repeat(24576) + "a", ""));
         assertThrows(IllegalArgumentException.class, () -> save("a", "x", "é".repeat(512) + "a"));
     }
 
