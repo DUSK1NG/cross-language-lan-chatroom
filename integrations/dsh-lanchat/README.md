@@ -1,6 +1,6 @@
 # dsh-lanchat（大肥鱼轻量接入模板）
 
-面向 DSH（大肥鱼）的零外部依赖参考插件模板，用于接入 LetsChat / LAN Chat 开放 Bot 接口（`/bot/v1/ws` + `/bot/v1/*`）。
+面向 DSH（大肥鱼）的零外部依赖参考插件模板，用于接入 LetsChat 开放 Bot 接口（`/bot/v1/ws` + `/bot/v1/*`）。
 
 ## 特性
 
