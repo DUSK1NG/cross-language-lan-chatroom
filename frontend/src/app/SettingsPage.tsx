@@ -14,6 +14,7 @@ import { cn } from '../lib/cn';
 import { DesktopUpdatePanel } from './DesktopUpdatePanel';
 import { BotPersonaSection } from './BotPersonaSection';
 import { BotSettingsSection } from './BotSettingsSection';
+import { RecoveryBackupSection } from './RecoveryBackupSection';
 
 type SettingsPageProps = { bridge: ChatBridgeClient; state: BridgeState; onBack(): void; onShowReleaseNotes?(): void };
 type Category = 'account' | 'appearance' | 'notifications' | 'privacy' | 'bot' | 'about';
@@ -223,6 +224,7 @@ function PrivacySection({ bridge, state }: { bridge: ChatBridgeClient; state: Br
     <Group title="加密">
       {state.edition === 'online' ? <>
         <Row label="传输" hint="TLS，校验服务器证书" />
+        <Row label="群聊消息" hint="MLS 端到端加密，服务器仅保存与转发密文" />
         <Row label="私信历史" hint="由服务器保存，用于同步历史和投递离线消息" />
       </> : <>
         <Row label="传输" hint="TLS，并固定校验房主证书指纹" />
@@ -230,6 +232,7 @@ function PrivacySection({ bridge, state }: { bridge: ChatBridgeClient; state: Br
         <Row label="成员审批" hint="用户名和用户代码不是密码,请通过当面或电话等可信渠道核验" />
       </>}
     </Group>
+    <RecoveryBackupSection bridge={bridge} state={state} />
   </>;
 }
 

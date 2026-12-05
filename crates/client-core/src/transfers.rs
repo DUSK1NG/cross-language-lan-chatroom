@@ -6,8 +6,8 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use lan_chat_protocol::{
-    ATTACHMENT_CHUNK_BYTES, MAX_ATTACHMENT_BYTES, MAX_ONLINE_FILE_BYTES, MAX_ONLINE_IMAGE_BYTES,
-    Message, ONLINE_CHUNK_BYTES,
+    ATTACHMENT_CHUNK_BYTES, E2EE_GROUP_TEXT, MAX_ATTACHMENT_BYTES, MAX_ONLINE_FILE_BYTES,
+    MAX_ONLINE_IMAGE_BYTES, Message, ONLINE_CHUNK_BYTES,
 };
 use ring::{
     aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
@@ -23,19 +23,99 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
-    Client, Payload, checksum, filename,
-    mls::Mls,
-    session::{Network, TransportLost},
+    Client, Edition, Payload, checksum, filename,
+    mls::{Mls, derive_wrap_key},
+    session::{Network, StaleEpochError, TransportLost},
 };
 
 const MLS: &str = "mls-v1";
+pub(crate) const MLS_TEXT: &str = "mls-text-v1";
+pub(crate) const UNDECRYPTABLE_PLACEHOLDER: &str = "[加密消息 · 当前设备无此历史密钥]";
+
+pub(crate) fn room_mls_group_id(room: &str) -> String {
+    format!("lan-chat-room/{}", checksum(room.as_bytes()))
+}
+
+pub(crate) fn online_mls_group_id(group_id: &str) -> String {
+    format!("lan-chat-group/{group_id}")
+}
 
 pub struct Cryptography {
     pub mls: Mls,
-    identity: String,
+    pub(crate) identity: String,
+    storage_path: Option<PathBuf>,
+    cache_path: Option<PathBuf>,
+    wrap_key: Option<[u8; 32]>,
     groups: HashMap<String, Group>,
     manifests: HashMap<String, Manifest>,
     message_attachments: HashMap<(String, String), String>,
+    decrypted_texts: HashMap<(String, String), String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalCacheV1 {
+    v: u8,
+    manifests: HashMap<String, Manifest>,
+    message_attachments: Vec<(String, String, String)>,
+    decrypted_texts: Vec<(String, String, String)>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SealedLocalCache {
+    v: u8,
+    nonce: String,
+    ciphertext: String,
+}
+
+fn cache_aad(identity: &str) -> Vec<u8> {
+    format!("lan-chat/mls-cache/v1\nidentity={identity}\n").into_bytes()
+}
+
+fn seal_cache(identity: &str, wrap_key: &[u8; 32], cache: &LocalCacheV1) -> Result<Vec<u8>> {
+    let mut plaintext = serde_json::to_vec(cache)?;
+    let mut nonce_bytes = [0u8; 12];
+    SystemRandom::new()
+        .fill(&mut nonce_bytes)
+        .map_err(|_| anyhow::anyhow!("生成缓存随机数失败"))?;
+    let key = LessSafeKey::new(
+        UnboundKey::new(&AES_256_GCM, wrap_key).map_err(|_| anyhow::anyhow!("缓存密钥无效"))?,
+    );
+    key.seal_in_place_append_tag(
+        Nonce::assume_unique_for_key(nonce_bytes),
+        Aad::from(cache_aad(identity)),
+        &mut plaintext,
+    )
+    .map_err(|_| anyhow::anyhow!("本地缓存加密失败"))?;
+    Ok(serde_json::to_vec(&SealedLocalCache {
+        v: 1,
+        nonce: STANDARD.encode(nonce_bytes),
+        ciphertext: STANDARD.encode(plaintext),
+    })?)
+}
+
+fn open_cache(identity: &str, wrap_key: &[u8; 32], bytes: &[u8]) -> Result<LocalCacheV1> {
+    let sealed: SealedLocalCache = serde_json::from_slice(bytes)?;
+    ensure!(sealed.v == 1, "缓存版本不支持");
+    let nonce_vec = STANDARD.decode(&sealed.nonce)?;
+    let nonce_bytes: [u8; 12] = nonce_vec
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("缓存随机数无效"))?;
+    let mut data = STANDARD.decode(&sealed.ciphertext)?;
+    let key = LessSafeKey::new(
+        UnboundKey::new(&AES_256_GCM, wrap_key).map_err(|_| anyhow::anyhow!("缓存密钥无效"))?,
+    );
+    let plain = key
+        .open_in_place(
+            Nonce::assume_unique_for_key(nonce_bytes),
+            Aad::from(cache_aad(identity)),
+            &mut data,
+        )
+        .map_err(|_| anyhow::anyhow!("本地缓存解密失败"))?;
+    let parsed: LocalCacheV1 = serde_json::from_slice(plain)?;
+    ensure!(parsed.v == 1, "缓存内容版本不支持");
+    Ok(parsed)
 }
 
 struct Group {
@@ -45,15 +125,215 @@ struct Group {
 }
 
 impl Cryptography {
+    #[cfg(test)]
     pub fn new(identity: &str) -> Result<Self> {
         let identity = identity.to_ascii_lowercase();
         Ok(Self {
             mls: Mls::new(&identity)?,
             identity,
+            storage_path: None,
+            cache_path: None,
+            wrap_key: None,
             groups: HashMap::new(),
             manifests: HashMap::new(),
             message_attachments: HashMap::new(),
+            decrypted_texts: HashMap::new(),
         })
+    }
+
+    pub fn load_or_init(
+        dir: &Path,
+        edition: Edition,
+        identity: &str,
+        device_secret: &str,
+    ) -> Result<(Self, bool)> {
+        let identity_lower = identity.trim().to_ascii_lowercase();
+        let id_hash = checksum(identity_lower.as_bytes());
+        let storage_path = dir.join(format!("mls-state-{}-{id_hash}.enc", edition.as_str()));
+        let cache_path = dir.join(format!("mls-cache-{}-{id_hash}.enc", edition.as_str()));
+        let wrap_key = derive_wrap_key(
+            device_secret.as_bytes(),
+            &format!("mls-state/{}/{}", edition.as_str(), identity_lower),
+        )?;
+        let existing = std::fs::read(&storage_path).ok();
+        let (mls, was_reset) =
+            Mls::recover_or_reset(&identity_lower, existing.as_deref(), &wrap_key)?;
+        let mut groups = HashMap::new();
+        for group_id in mls.group_ids() {
+            let room = group_id
+                .strip_prefix("lan-chat-group/")
+                .unwrap_or("")
+                .to_owned();
+            groups.insert(
+                group_id.clone(),
+                Group {
+                    room,
+                    epoch: mls.epoch(&group_id).unwrap_or(0),
+                    welcome_digest: String::new(),
+                },
+            );
+        }
+        let mut manifests = HashMap::new();
+        let mut message_attachments = HashMap::new();
+        let mut decrypted_texts = HashMap::new();
+        if let Ok(cache_bytes) = std::fs::read(&cache_path)
+            && let Ok(cached) = open_cache(&identity_lower, &wrap_key, &cache_bytes)
+        {
+            manifests = cached.manifests;
+            for (sender, msg_id, att_id) in cached.message_attachments {
+                message_attachments.insert((sender, msg_id), att_id);
+            }
+            for (sender, msg_id, text) in cached.decrypted_texts {
+                decrypted_texts.insert((sender, msg_id), text);
+            }
+        }
+        let mut crypto = Self {
+            mls,
+            identity: identity_lower,
+            storage_path: Some(storage_path),
+            cache_path: Some(cache_path),
+            wrap_key: Some(wrap_key),
+            groups,
+            manifests,
+            message_attachments,
+            decrypted_texts,
+        };
+        if was_reset || existing.is_none() {
+            let _ = crypto.persist();
+        }
+        Ok((crypto, was_reset))
+    }
+
+    pub fn persist(&mut self) -> Result<()> {
+        let (Some(path), Some(wrap_key)) = (&self.storage_path, &self.wrap_key) else {
+            return Ok(());
+        };
+        let sealed = self.mls.export_snapshot(wrap_key)?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let temp = path.with_extension("enc.tmp");
+        std::fs::write(&temp, &sealed)?;
+        std::fs::rename(&temp, path)?;
+        if let Some(cache_path) = &self.cache_path {
+            let cache = LocalCacheV1 {
+                v: 1,
+                manifests: self.manifests.clone(),
+                message_attachments: self
+                    .message_attachments
+                    .iter()
+                    .map(|((s, m), a)| (s.clone(), m.clone(), a.clone()))
+                    .collect(),
+                decrypted_texts: self
+                    .decrypted_texts
+                    .iter()
+                    .map(|((s, m), t)| (s.clone(), m.clone(), t.clone()))
+                    .collect(),
+            };
+            let sealed_cache = seal_cache(&self.identity, wrap_key, &cache)?;
+            let cache_tmp = cache_path.with_extension("enc.tmp");
+            std::fs::write(&cache_tmp, &sealed_cache)?;
+            std::fs::rename(&cache_tmp, cache_path)?;
+        }
+        Ok(())
+    }
+
+    pub fn reset_identity(&mut self) -> Result<Vec<u8>> {
+        self.mls = Mls::new(&self.identity)?;
+        self.groups.clear();
+        self.persist()?;
+        self.mls.key_package()
+    }
+
+    pub fn export_mls_snapshot_for_backup(&mut self) -> Result<Option<String>> {
+        let Some(wrap_key) = self.wrap_key else {
+            return Ok(None);
+        };
+        let sealed = self.mls.export_snapshot(&wrap_key)?;
+        Ok(Some(STANDARD.encode(sealed)))
+    }
+
+    pub fn cache_plaintext(&mut self, sender_code: &str, message_id: &str, plaintext: &str) {
+        if !message_id.is_empty() {
+            self.decrypted_texts.insert(
+                (sender_code.to_ascii_lowercase(), message_id.to_owned()),
+                plaintext.to_owned(),
+            );
+        }
+    }
+
+    pub fn protect_group_text(
+        &mut self,
+        group_id: &str,
+        message_id: &str,
+        plaintext: &str,
+    ) -> Result<Value> {
+        let epoch = self.mls.epoch(group_id).context("MLS 群组尚未就绪")?;
+        let sealed = self.mls.protect(group_id, plaintext.as_bytes())?;
+        let envelope = Envelope {
+            v: 1,
+            alg: MLS_TEXT.into(),
+            group_id: group_id.into(),
+            epoch,
+            ciphertext: opaque(sealed)?,
+        };
+        let identity = self.identity.clone();
+        self.cache_plaintext(&identity, message_id, plaintext);
+        let _ = self.persist();
+        Ok(serde_json::to_value(envelope)?)
+    }
+
+    pub fn unprotect_group_text(&mut self, message: &Message) -> Result<Option<String>> {
+        let Some(encrypted) = &message.crypto else {
+            return Ok(None);
+        };
+        if encrypted.get("alg").and_then(Value::as_str) != Some(MLS_TEXT) {
+            return Ok(None);
+        }
+        if message.recalled {
+            return Ok(Some(lan_chat_protocol::RECALLED_MESSAGE.into()));
+        }
+        let key = (
+            message.user_code.to_ascii_lowercase(),
+            message.message_id.clone(),
+        );
+        if let Some(cached) = self.decrypted_texts.get(&key) {
+            return Ok(Some(cached.clone()));
+        }
+        let envelope: Envelope = serde_json::from_value(encrypted.clone())?;
+        ensure!(envelope.v == 1, "加密消息版本不受支持");
+        if !self.mls.has_group(&envelope.group_id) {
+            return Ok(Some(UNDECRYPTABLE_PLACEHOLDER.into()));
+        }
+        let decoded = STANDARD.decode(&envelope.ciphertext)?;
+        match self
+            .mls
+            .unprotect(&envelope.group_id, &decoded, &message.user_code)
+        {
+            Ok(plain_bytes) => {
+                let text = String::from_utf8(plain_bytes).context("解密后的消息不是有效 UTF-8")?;
+                self.decrypted_texts.insert(key, text.clone());
+                let _ = self.persist();
+                Ok(Some(text))
+            }
+            Err(_) => Ok(Some(UNDECRYPTABLE_PLACEHOLDER.into())),
+        }
+    }
+
+    pub fn track_group(&mut self, group_id: &str, scope: &str, epoch: u64) {
+        self.groups
+            .entry(group_id.to_owned())
+            .and_modify(|group| {
+                if !scope.is_empty() {
+                    group.room = scope.to_owned();
+                }
+                group.epoch = epoch;
+            })
+            .or_insert(Group {
+                room: scope.to_owned(),
+                epoch,
+                welcome_digest: String::new(),
+            });
     }
 }
 
@@ -80,7 +360,7 @@ impl Manifest {
                 && valid_name(&self.file_name)
                 && !self.room.is_empty()
                 && !self.group_id.is_empty()
-                && self.epoch > 0
+                && (self.epoch > 0 || self.group_id.starts_with("lan-chat-room/"))
                 && (1..=MAX_ATTACHMENT_BYTES).contains(&self.logical_size)
                 && self.chunk_size == ATTACHMENT_CHUNK_BYTES
                 && STANDARD.decode(&self.key)?.len() == 32,
@@ -128,10 +408,10 @@ struct Envelope {
 
 impl Client {
     pub(crate) fn mls_event(&self, network: &Network, message: &Message) -> Result<()> {
-        let Some(crypto) = &network.crypto else {
+        let mut guard = network.crypto.lock().expect("MLS state");
+        let Some(crypto) = guard.as_mut() else {
             return Ok(());
         };
-        let mut crypto = crypto.lock().expect("MLS state");
         let id = &message.group_id;
         match message.kind.as_str() {
             "mls.group.welcome" if !message.welcome.is_empty() => {
@@ -143,14 +423,16 @@ impl Client {
                         && message.welcome_digest == checksum(message.welcome.as_bytes()),
                     "MLS 邀请的目标、版本或校验值无效"
                 );
-                let new = if let Some(existing) = crypto.groups.get(id) {
-                    ensure!(
-                        existing.room == message.room
-                            && existing.welcome_digest == message.welcome_digest,
-                        "MLS 邀请与现有会话冲突"
-                    );
+                let new = if let Some(existing) = crypto.groups.get(id)
+                    && existing.welcome_digest == message.welcome_digest
+                    && !existing.welcome_digest.is_empty()
+                {
                     false
                 } else {
+                    if crypto.mls.has_group(id) {
+                        // Accepting a fresh welcome after a key reset replaces stale local group state.
+                        crypto.mls.drop_group(id);
+                    }
                     crypto.mls.join(id, &STANDARD.decode(&message.welcome)?)?;
                     crypto.groups.insert(
                         id.clone(),
@@ -160,6 +442,7 @@ impl Client {
                             welcome_digest: message.welcome_digest.clone(),
                         },
                     );
+                    let _ = crypto.persist();
                     true
                 };
                 network.send(Message {
@@ -180,6 +463,7 @@ impl Client {
                         key_package: opaque(crypto.mls.key_package()?)?,
                         ..Message::default()
                     })?;
+                    let _ = crypto.persist();
                 }
             }
             "mls.group.proposal" | "mls.group.commit" => {
@@ -188,27 +472,419 @@ impl Client {
                 } else {
                     &message.proposal
                 };
-                if value.is_empty() {
+                if value.is_empty() || !crypto.mls.has_group(id) {
                     return Ok(());
                 }
-                let Some(group) = crypto.groups.get(id) else {
+                let local_epoch = crypto.mls.epoch(id).unwrap_or(0);
+                if message.epoch <= local_epoch {
                     return Ok(());
-                };
-                ensure!(
-                    group.room == message.room && group.epoch.checked_add(1) == Some(message.epoch),
-                    "MLS 成员变更版本不连续"
-                );
+                }
+                if local_epoch.checked_add(1) != Some(message.epoch) {
+                    // Missed intermediate epochs: request sync catch-up asynchronously.
+                    let _ = network.send(Message {
+                        kind: "mls.group.sync".into(),
+                        group_id: id.clone(),
+                        room: message.room.clone(),
+                        epoch: local_epoch,
+                        ..Message::default()
+                    });
+                    return Ok(());
+                }
                 let body = STANDARD.decode(value)?;
                 if message.kind == "mls.group.commit" {
                     crypto.mls.handle_commit(id, &body)?;
-                    crypto.groups.get_mut(id).expect("known MLS group").epoch = message.epoch;
+                    crypto.track_group(id, &message.room, message.epoch);
                 } else {
                     crypto.mls.handle_proposal(id, &body)?;
                 }
+                let _ = crypto.persist();
+            }
+            "mls.group.rejoin_request" => {
+                if message.action.eq_ignore_ascii_case("reset") {
+                    crypto.mls.drop_group(id);
+                    crypto.groups.remove(id);
+                    let _ = crypto.persist();
+                    return Ok(());
+                }
+                if !crypto.mls.has_group(id) || message.target_user_code.is_empty() {
+                    return Ok(());
+                }
+                let target = message.target_user_code.to_ascii_lowercase();
+                if target == crypto.identity {
+                    return Ok(());
+                }
+                let scope = message.room.clone();
+                let group_id = id.clone();
+                let net = network.clone();
+                drop(guard);
+                tokio::spawn(async move {
+                    let _ = Self::readd_member_after_reset(&net, &scope, &group_id, &target).await;
+                });
             }
             _ => (),
         }
         Ok(())
+    }
+
+    async fn readd_member_after_reset(
+        network: &Network,
+        scope: &str,
+        group_id: &str,
+        target: &str,
+    ) -> Result<()> {
+        let already_in_roster = {
+            let guard = network.crypto.lock().expect("MLS state");
+            guard
+                .as_ref()
+                .and_then(|c| c.mls.members(group_id).ok())
+                .is_some_and(|list| list.iter().any(|m| m.eq_ignore_ascii_case(target)))
+        };
+        if already_in_roster {
+            let _ = Self::commit_remove_member(network, scope, group_id, target).await;
+        }
+        Self::commit_add_member(network, scope, group_id, target).await
+    }
+
+    async fn commit_add_member(
+        network: &Network,
+        scope: &str,
+        group_id: &str,
+        member: &str,
+    ) -> Result<()> {
+        for _ in 0..3 {
+            let pkg_reply = network
+                .request(Message {
+                    kind: "mls.key_package.fetch".into(),
+                    protocol_version: MLS.into(),
+                    room: scope.to_owned(),
+                    group_id: group_id.to_owned(),
+                    target_user_code: member.to_owned(),
+                    ..Message::default()
+                })
+                .await?;
+            let package_bytes = STANDARD.decode(&pkg_reply.key_package)?;
+            let proposal_id = format!("add-{}", Uuid::new_v4());
+            let staged = {
+                let mut guard = network.crypto.lock().expect("MLS state");
+                let crypto = guard.as_mut().context("加密组件未就绪")?;
+                if crypto
+                    .mls
+                    .members(group_id)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case(member))
+                {
+                    return Ok(());
+                }
+                crypto.mls.add_staged(group_id, &package_bytes, member)?
+            };
+            let base = Message {
+                protocol_version: MLS.into(),
+                room: scope.to_owned(),
+                group_id: group_id.to_owned(),
+                epoch: staged.epoch,
+                proposal_id,
+                ..Message::default()
+            };
+            let prop_res = network
+                .request(Message {
+                    kind: "mls.group.proposal".into(),
+                    action: "add".into(),
+                    target_user_code: member.to_owned(),
+                    proposal: opaque(staged.proposal)?,
+                    ..base.clone()
+                })
+                .await;
+            if let Err(err) = prop_res {
+                let _ = Self::rollback_and_sync(network, scope, group_id).await;
+                if err.is::<StaleEpochError>() {
+                    continue;
+                }
+                return Err(err);
+            }
+            let commit_res = network
+                .request(Message {
+                    kind: "mls.group.commit".into(),
+                    commit: opaque(staged.commit)?,
+                    ..base.clone()
+                })
+                .await;
+            if let Err(err) = commit_res {
+                let _ = Self::rollback_and_sync(network, scope, group_id).await;
+                if err.is::<StaleEpochError>() {
+                    continue;
+                }
+                return Err(err);
+            }
+            {
+                let mut guard = network.crypto.lock().expect("MLS state");
+                if let Some(crypto) = guard.as_mut() {
+                    let ep = crypto.mls.apply_pending_commit(group_id)?;
+                    crypto.track_group(group_id, scope, ep);
+                    let _ = crypto.persist();
+                }
+            }
+            let welcome = opaque(staged.welcome)?;
+            network
+                .request(Message {
+                    kind: "mls.group.welcome".into(),
+                    target_user_code: member.to_owned(),
+                    welcome_digest: checksum(welcome.as_bytes()),
+                    welcome,
+                    ..base
+                })
+                .await?;
+            return Ok(());
+        }
+        anyhow::bail!("并发成员变更重试次数已用尽，请稍后再试")
+    }
+
+    async fn commit_remove_member(
+        network: &Network,
+        scope: &str,
+        group_id: &str,
+        member: &str,
+    ) -> Result<()> {
+        for _ in 0..3 {
+            let proposal_id = format!("rm-{}", Uuid::new_v4());
+            let staged = {
+                let mut guard = network.crypto.lock().expect("MLS state");
+                let crypto = guard.as_mut().context("加密组件未就绪")?;
+                if !crypto
+                    .mls
+                    .members(group_id)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case(member))
+                {
+                    return Ok(());
+                }
+                crypto.mls.remove_staged(group_id, member)?
+            };
+            let base = Message {
+                protocol_version: MLS.into(),
+                room: scope.to_owned(),
+                group_id: group_id.to_owned(),
+                epoch: staged.epoch,
+                proposal_id,
+                ..Message::default()
+            };
+            let prop_res = network
+                .request(Message {
+                    kind: "mls.group.proposal".into(),
+                    action: "remove".into(),
+                    target_user_code: member.to_owned(),
+                    proposal: opaque(staged.proposal)?,
+                    ..base.clone()
+                })
+                .await;
+            if let Err(err) = prop_res {
+                let _ = Self::rollback_and_sync(network, scope, group_id).await;
+                if err.is::<StaleEpochError>() {
+                    continue;
+                }
+                return Err(err);
+            }
+            let commit_res = network
+                .request(Message {
+                    kind: "mls.group.commit".into(),
+                    commit: opaque(staged.commit)?,
+                    ..base
+                })
+                .await;
+            if let Err(err) = commit_res {
+                let _ = Self::rollback_and_sync(network, scope, group_id).await;
+                if err.is::<StaleEpochError>() {
+                    continue;
+                }
+                return Err(err);
+            }
+            {
+                let mut guard = network.crypto.lock().expect("MLS state");
+                if let Some(crypto) = guard.as_mut() {
+                    let ep = crypto.mls.apply_pending_commit(group_id)?;
+                    crypto.track_group(group_id, scope, ep);
+                    let _ = crypto.persist();
+                }
+            }
+            return Ok(());
+        }
+        anyhow::bail!("并发移除成员重试次数已用尽，请稍后再试")
+    }
+
+    async fn rollback_and_sync(network: &Network, scope: &str, group_id: &str) -> Result<()> {
+        let local_epoch = {
+            let mut guard = network.crypto.lock().expect("MLS state");
+            if let Some(crypto) = guard.as_mut() {
+                let _ = crypto.mls.discard_pending(group_id);
+                crypto.mls.epoch(group_id).unwrap_or(0)
+            } else {
+                0
+            }
+        };
+        let _ = network
+            .request(Message {
+                kind: "mls.group.sync".into(),
+                group_id: group_id.to_owned(),
+                room: scope.to_owned(),
+                epoch: local_epoch,
+                ..Message::default()
+            })
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn ensure_group_e2ee(
+        &self,
+        network: &Network,
+        scope: &str,
+        group_id: &str,
+        target_members: &[String],
+    ) -> Result<()> {
+        let (has_local, local_epoch, self_id) = {
+            let guard = network.crypto.lock().expect("MLS state");
+            let crypto = guard.as_ref().context("加密组件未就绪")?;
+            (
+                crypto.mls.has_group(group_id),
+                crypto.mls.epoch(group_id).unwrap_or(0),
+                crypto.identity.clone(),
+            )
+        };
+        let sync_reply = network
+            .request(Message {
+                kind: "mls.group.sync".into(),
+                group_id: group_id.to_owned(),
+                room: scope.to_owned(),
+                epoch: local_epoch,
+                ..Message::default()
+            })
+            .await?;
+        if sync_reply.content == "not_found" {
+            let create_reply = network
+                .request(Message {
+                    kind: "mls.group.create".into(),
+                    group_id: group_id.to_owned(),
+                    room: scope.to_owned(),
+                    ..Message::default()
+                })
+                .await?;
+            if create_reply.content == "created" {
+                let mut guard = network.crypto.lock().expect("MLS state");
+                let crypto = guard.as_mut().context("加密组件未就绪")?;
+                if crypto.mls.has_group(group_id) {
+                    crypto.mls.drop_group(group_id);
+                }
+                crypto.mls.create(group_id)?;
+                crypto.track_group(group_id, scope, 0);
+                let _ = crypto.persist();
+            } else if !has_local {
+                let _ = network
+                    .request(Message {
+                        kind: "mls.group.rejoin_request".into(),
+                        group_id: group_id.to_owned(),
+                        room: scope.to_owned(),
+                        ..Message::default()
+                    })
+                    .await;
+                anyhow::bail!("正在等待群内成员同步加密钥匙，请稍后重试");
+            }
+        } else {
+            let now_has = {
+                let guard = network.crypto.lock().expect("MLS state");
+                guard.as_ref().is_some_and(|c| c.mls.has_group(group_id))
+            };
+            if !now_has {
+                let sole_self = sync_reply.users.is_empty()
+                    || (sync_reply.users.len() == 1
+                        && sync_reply.users[0].eq_ignore_ascii_case(&self_id));
+                let _ = network
+                    .request(Message {
+                        kind: "mls.group.rejoin_request".into(),
+                        group_id: group_id.to_owned(),
+                        room: scope.to_owned(),
+                        action: if sole_self { "reset".into() } else { String::new() },
+                        ..Message::default()
+                    })
+                    .await?;
+                if sole_self {
+                    let create_reply = network
+                        .request(Message {
+                            kind: "mls.group.create".into(),
+                            group_id: group_id.to_owned(),
+                            room: scope.to_owned(),
+                            ..Message::default()
+                        })
+                        .await?;
+                    if create_reply.content == "created" {
+                        let mut guard = network.crypto.lock().expect("MLS state");
+                        let crypto = guard.as_mut().context("加密组件未就绪")?;
+                        crypto.mls.create(group_id)?;
+                        crypto.track_group(group_id, scope, 0);
+                        let _ = crypto.persist();
+                    }
+                } else {
+                    anyhow::bail!("正在等待群内在线成员同步加密钥匙，请稍后重试");
+                }
+            }
+        }
+
+        // Reconcile membership: remove departed/kicked members first (rotates key), then add new ones.
+        let current_roster = {
+            let guard = network.crypto.lock().expect("MLS state");
+            guard
+                .as_ref()
+                .and_then(|c| c.mls.members(group_id).ok())
+                .unwrap_or_default()
+        };
+        let desired_lower: std::collections::HashSet<String> = target_members
+            .iter()
+            .map(|m| m.to_ascii_lowercase())
+            .collect();
+        for existing in &current_roster {
+            let lower = existing.to_ascii_lowercase();
+            if lower != self_id && !desired_lower.is_empty() && !desired_lower.contains(&lower) {
+                let _ = Box::pin(Self::commit_remove_member(network, scope, group_id, &lower)).await;
+            }
+        }
+        let refreshed_roster: std::collections::HashSet<String> = {
+            let guard = network.crypto.lock().expect("MLS state");
+            guard
+                .as_ref()
+                .and_then(|c| c.mls.members(group_id).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|m| m.to_ascii_lowercase())
+                .collect()
+        };
+        for member in target_members {
+            let lower = member.to_ascii_lowercase();
+            if lower != self_id && !refreshed_roster.contains(&lower) {
+                let _ = Box::pin(Self::commit_add_member(network, scope, group_id, &lower)).await;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn decrypt_group_text(&self, network: &Network, message: &mut Message) {
+        if message
+            .crypto
+            .as_ref()
+            .and_then(|v| v.get("alg"))
+            .and_then(Value::as_str)
+            != Some(MLS_TEXT)
+        {
+            return;
+        }
+        let mut guard = network.crypto.lock().expect("MLS state");
+        let Some(crypto) = guard.as_mut() else {
+            message.content = UNDECRYPTABLE_PLACEHOLDER.into();
+            return;
+        };
+        match crypto.unprotect_group_text(message) {
+            Ok(Some(plain)) => message.content = plain,
+            Ok(None) => {}
+            Err(_) => message.content = UNDECRYPTABLE_PLACEHOLDER.into(),
+        }
     }
 
     pub(crate) fn attachment_summary(
@@ -216,13 +892,16 @@ impl Client {
         network: &Network,
         message: &Message,
     ) -> Result<Option<Value>> {
-        let (Some(crypto), Some(encrypted)) = (&network.crypto, &message.crypto) else {
+        let Some(encrypted) = &message.crypto else {
             return Ok(None);
         };
         if message.recalled || message.kind != "chat" {
             return Ok(None);
         }
-        let mut crypto = crypto.lock().expect("MLS state");
+        let mut guard = network.crypto.lock().expect("MLS state");
+        let Some(crypto) = guard.as_mut() else {
+            return Ok(None);
+        };
         let key = (
             message.user_code.to_ascii_lowercase(),
             message.message_id.clone(),
@@ -238,12 +917,19 @@ impl Client {
             return Ok(None);
         };
         ensure!(
-            envelope.v == 1 && group.room == message.room && envelope.epoch <= group.epoch,
+            envelope.v == 1
+                && (group.room.is_empty() || group.room == message.room)
+                && envelope.epoch <= group.epoch,
             "加密附件群组信息不匹配"
         );
-        let plain = crypto
-            .mls
-            .unprotect(&envelope.group_id, &STANDARD.decode(envelope.ciphertext)?, &message.user_code)?;
+        let plain = match crypto.mls.unprotect(
+            &envelope.group_id,
+            &STANDARD.decode(envelope.ciphertext)?,
+            &message.user_code,
+        ) {
+            Ok(plain) => plain,
+            Err(_) => return Ok(None),
+        };
         let manifest: Manifest = serde_json::from_slice(&plain)?;
         manifest.check()?;
         ensure!(
@@ -259,6 +945,7 @@ impl Client {
         crypto
             .manifests
             .insert(manifest.attachment_id.clone(), manifest);
+        let _ = crypto.persist();
         Ok(Some(summary))
     }
 
@@ -269,10 +956,9 @@ impl Client {
         room: &str,
         path: &Path,
     ) -> Result<()> {
-        let crypto = network.crypto.as_ref().context("加密组件未就绪")?;
-        let members = {
+        let (members, e2ee_text_supported) = {
             let state = self.state.lock().expect("client state");
-            state
+            let members = state
                 .members
                 .iter()
                 .filter(|member| {
@@ -282,7 +968,12 @@ impl Client {
                             .eq_ignore_ascii_case(&state.identity.user_code)
                 })
                 .map(|member| member.user_code.clone())
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            let e2ee = state
+                .session
+                .as_ref()
+                .is_some_and(|session| session.has(E2EE_GROUP_TEXT));
+            (members, e2ee)
         };
         ensure!(!members.is_empty(), "频道中没有可用的在线接收者");
         let mut file = File::open(path).await?;
@@ -291,59 +982,7 @@ impl Client {
             info.is_file() && (1..=MAX_ATTACHMENT_BYTES as u64).contains(&info.len()),
             "请选择大于 0 字节且不超过 5 GiB 的文件"
         );
-        let group = format!(
-            "lan-chat-attachment/{}",
-            checksum(format!("{room}\0{id}").as_bytes())
-        );
-        crypto.lock().expect("MLS state").mls.create(&group)?;
-        for (index, member) in members.iter().enumerate() {
-            let request = Message {
-                room: room.into(),
-                group_id: group.clone(),
-                epoch: index as u64 + 1,
-                proposal_id: format!("{id}-m{index}"),
-                protocol_version: MLS.into(),
-                ..Message::default()
-            };
-            let package = network
-                .request(Message {
-                    kind: "mls.key_package.fetch".into(),
-                    target_user_code: member.clone(),
-                    ..request.clone()
-                })
-                .await?;
-            let add = crypto
-                .lock()
-                .expect("MLS state")
-                .mls
-                .add(&group, &STANDARD.decode(package.key_package)?, member)?;
-            network
-                .request(Message {
-                    kind: "mls.group.proposal".into(),
-                    action: "add".into(),
-                    target_user_code: member.clone(),
-                    proposal: opaque(add.proposal)?,
-                    ..request.clone()
-                })
-                .await?;
-            network
-                .request(Message {
-                    kind: "mls.group.commit".into(),
-                    commit: opaque(add.commit)?,
-                    ..request.clone()
-                })
-                .await?;
-            let welcome = opaque(add.welcome)?;
-            network
-                .request(Message {
-                    kind: "mls.group.welcome".into(),
-                    target_user_code: member.clone(),
-                    welcome_digest: checksum(welcome.as_bytes()),
-                    welcome,
-                    ..request
-                })
-                .await?;
-        }
+
         let init = network
             .request(Message {
                 kind: "attachment.init".into(),
@@ -356,10 +995,87 @@ impl Client {
             Uuid::parse_str(&init.upload_id).is_ok(),
             "服务端返回了无效的上传编号"
         );
-        let mut key = [0; 32];
-        SystemRandom::new()
-            .fill(&mut key)
-            .map_err(|_| anyhow::anyhow!("附件密钥生成失败"))?;
+
+        // Subtraction: when the room has a persistent MLS session (`e2ee-group-text-v1`), reuse it
+        // and derive the 32-byte attachment key from the MLS group secret instead of creating a
+        // redundant 24h temporary `lan-chat-attachment/<hash>` group.
+        let (group, epoch, key) = if e2ee_text_supported {
+            let persistent_group = room_mls_group_id(room);
+            Box::pin(self.ensure_group_e2ee(network, room, &persistent_group, &members)).await?;
+            let guard = network.crypto.lock().expect("MLS state");
+            let crypto = guard.as_ref().context("加密组件未就绪")?;
+            let key = crypto
+                .mls
+                .export_file_key(&persistent_group, &init.attachment_id)?;
+            let epoch = crypto.mls.epoch(&persistent_group).unwrap_or(0);
+            (persistent_group, epoch, key)
+        } else {
+            let group = format!(
+                "lan-chat-attachment/{}",
+                checksum(format!("{room}\0{id}").as_bytes())
+            );
+            {
+                let mut guard = network.crypto.lock().expect("MLS state");
+                guard.as_mut().context("加密组件未就绪")?.mls.create(&group)?;
+            }
+            for (index, member) in members.iter().enumerate() {
+                let request = Message {
+                    room: room.into(),
+                    group_id: group.clone(),
+                    epoch: index as u64 + 1,
+                    proposal_id: format!("{id}-m{index}"),
+                    protocol_version: MLS.into(),
+                    ..Message::default()
+                };
+                let package = network
+                    .request(Message {
+                        kind: "mls.key_package.fetch".into(),
+                        target_user_code: member.clone(),
+                        ..request.clone()
+                    })
+                    .await?;
+                let add = {
+                    let mut guard = network.crypto.lock().expect("MLS state");
+                    guard.as_mut().context("加密组件未就绪")?.mls.add(
+                        &group,
+                        &STANDARD.decode(package.key_package)?,
+                        member,
+                    )?
+                };
+                network
+                    .request(Message {
+                        kind: "mls.group.proposal".into(),
+                        action: "add".into(),
+                        target_user_code: member.clone(),
+                        proposal: opaque(add.proposal)?,
+                        ..request.clone()
+                    })
+                    .await?;
+                network
+                    .request(Message {
+                        kind: "mls.group.commit".into(),
+                        commit: opaque(add.commit)?,
+                        ..request.clone()
+                    })
+                    .await?;
+                let welcome = opaque(add.welcome)?;
+                network
+                    .request(Message {
+                        kind: "mls.group.welcome".into(),
+                        target_user_code: member.clone(),
+                        welcome_digest: checksum(welcome.as_bytes()),
+                        welcome,
+                        ..request
+                    })
+                    .await?;
+            }
+            let mut key = [0; 32];
+            SystemRandom::new()
+                .fill(&mut key)
+                .map_err(|_| anyhow::anyhow!("附件密钥生成失败"))?;
+            (group, members.len() as u64, key)
+        };
+
         let manifest = Manifest {
             v: 1,
             attachment_id: init.attachment_id,
@@ -368,7 +1084,7 @@ impl Client {
             group_id: group.clone(),
             logical_size: info.len() as i64,
             chunk_size: init.chunk_size,
-            epoch: members.len() as u64,
+            epoch,
             key: STANDARD.encode(key),
         };
         manifest.check()?;
@@ -449,7 +1165,8 @@ impl Client {
         );
         let message_id = format!("am-{}", &checksum(manifest.attachment_id.as_bytes())[..56]);
         let envelope = {
-            let mut crypto = crypto.lock().expect("MLS state");
+            let mut guard = network.crypto.lock().expect("MLS state");
+            let crypto = guard.as_mut().context("加密组件未就绪")?;
             let sealed = crypto
                 .mls
                 .protect(&group, &serde_json::to_vec(&manifest)?)?;
@@ -460,14 +1177,7 @@ impl Client {
                 epoch: manifest.epoch,
                 ciphertext: opaque(sealed)?,
             };
-            crypto.groups.insert(
-                group,
-                Group {
-                    room: room.into(),
-                    epoch: manifest.epoch,
-                    welcome_digest: String::new(),
-                },
-            );
+            crypto.track_group(&group, room, manifest.epoch);
             let identity = crypto.identity.clone();
             crypto.message_attachments.insert(
                 (identity, message_id.clone()),
@@ -476,6 +1186,7 @@ impl Client {
             crypto
                 .manifests
                 .insert(manifest.attachment_id.clone(), manifest);
+            let _ = crypto.persist();
             envelope
         };
         network.send(Message {
@@ -492,10 +1203,10 @@ impl Client {
     pub(crate) async fn download(&self, network: &Network, id: &str) -> Result<()> {
         let manifest = network
             .crypto
-            .as_ref()
-            .context("加密组件未就绪")?
             .lock()
             .expect("MLS state")
+            .as_ref()
+            .context("加密组件未就绪")?
             .manifests
             .get(id)
             .cloned()
@@ -866,5 +1577,84 @@ mod tests {
         let mut smuggled = manifest();
         smuggled["path"] = json!("/etc/passwd");
         assert!(serde_json::from_value::<Manifest>(smuggled).is_err());
+    }
+
+    #[test]
+    fn group_text_e2ee_round_trip_persistence_and_corrupt_reset() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("cc-mls-persist-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        let (mut alice, alice_reset) =
+            Cryptography::load_or_init(&dir, Edition::Online, "A001", "alice-device-secret-1234")?;
+        let (mut bob, bob_reset) =
+            Cryptography::load_or_init(&dir, Edition::Online, "B001", "bob-device-secret-5678")?;
+        assert!(!alice_reset);
+        assert!(!bob_reset);
+
+        let gid = online_mls_group_id("grp-42");
+        alice.mls.create(&gid)?;
+        let add = alice.mls.add(&gid, &bob.mls.key_package()?, "b001")?;
+        bob.mls.join(&gid, &add.welcome)?;
+        alice.persist()?;
+        bob.persist()?;
+
+        let envelope = alice.protect_group_text(&gid, "m-1", "绝密群聊正文")?;
+        assert!(!envelope.to_string().contains("绝密群聊正文"));
+
+        let wire = Message {
+            kind: "group_message".into(),
+            message_id: "m-1".into(),
+            group_id: "grp-42".into(),
+            user_code: "A001".into(),
+            crypto: Some(envelope),
+            ..Message::default()
+        };
+        // Bob decrypts and caches; re-decrypting reads cache cleanly.
+        assert_eq!(bob.unprotect_group_text(&wire)?, Some("绝密群聊正文".into()));
+        assert_eq!(bob.unprotect_group_text(&wire)?, Some("绝密群聊正文".into()));
+
+        // Reload Bob from disk after restart and decrypt a new message from Alice.
+        let (mut bob_reloaded, was_reset) =
+            Cryptography::load_or_init(&dir, Edition::Online, "B001", "bob-device-secret-5678")?;
+        assert!(!was_reset);
+        let env2 = alice.protect_group_text(&gid, "m-2", "重启后继续加密")?;
+        let wire2 = Message {
+            kind: "group_message".into(),
+            message_id: "m-2".into(),
+            group_id: "grp-42".into(),
+            user_code: "A001".into(),
+            crypto: Some(env2),
+            ..Message::default()
+        };
+        assert_eq!(
+            bob_reloaded.unprotect_group_text(&wire2)?,
+            Some("重启后继续加密".into())
+        );
+
+        // Corrupt Bob's on-disk snapshot -> load_or_init safely resets without panicking.
+        std::fs::write(bob_reloaded.storage_path.as_ref().unwrap(), b"broken-bytes")?;
+        let (fresh_bob, corrupt_reset) =
+            Cryptography::load_or_init(&dir, Edition::Online, "B001", "bob-device-secret-5678")?;
+        assert!(corrupt_reset);
+        assert!(!fresh_bob.mls.has_group(&gid));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn persistent_room_group_derives_attachment_file_key_without_temp_group() -> Result<()> {
+        let mut alice = Cryptography::new("A001")?;
+        let mut bob = Cryptography::new("B001")?;
+        let room_gid = room_mls_group_id("研发频道");
+        assert!(room_gid.starts_with("lan-chat-room/"));
+        alice.mls.create(&room_gid)?;
+        let add = alice.mls.add(&room_gid, &bob.mls.key_package()?, "b001")?;
+        bob.mls.join(&room_gid, &add.welcome)?;
+
+        let att_id = Uuid::new_v4().to_string();
+        let key_a = alice.mls.export_file_key(&room_gid, &att_id)?;
+        let key_b = bob.mls.export_file_key(&room_gid, &att_id)?;
+        assert_eq!(key_a, key_b);
+        Ok(())
     }
 }

@@ -13,10 +13,11 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use lan_chat_protocol::{
-    HEARTBEAT, HEARTBEAT_INTERVAL_SECS, HEARTBEAT_TIMEOUT_SECS, LAN_DIRECTORY_PAGE,
-    LAN_HISTORY_PAGES, LAN_JOIN_CODE, LAN_ROOM_ROLES, LocalHostCredentials, MAX_FRAME_BYTES,
-    Message, ONLINE_ACCOUNTS, ONLINE_BOT_KEY_SYNC, ONLINE_BOT_PERSONA_SYNC, ONLINE_BOT_SETTINGS,
-    ONLINE_GROUP_ATTACHMENTS, ONLINE_GROUP_MANAGEMENT, ONLINE_GROUPS, ONLINE_SOCIAL, ROOM_PASSWORD,
+    E2EE_GROUP_TEXT, HEARTBEAT, HEARTBEAT_INTERVAL_SECS, HEARTBEAT_TIMEOUT_SECS,
+    LAN_DIRECTORY_PAGE, LAN_HISTORY_PAGES, LAN_JOIN_CODE, LAN_ROOM_ROLES, LocalHostCredentials,
+    MAX_FRAME_BYTES, MLS_EPOCH_STALE, Message, ONLINE_ACCOUNTS, ONLINE_BOT_KEY_SYNC,
+    ONLINE_BOT_PERSONA_SYNC, ONLINE_BOT_SETTINGS, ONLINE_GROUP_ATTACHMENTS,
+    ONLINE_GROUP_MANAGEMENT, ONLINE_GROUPS, ONLINE_SOCIAL, RECOVERY_BACKUP, ROOM_PASSWORD,
     read_message, write_message,
 };
 use ring::rand::{SecureRandom, SystemRandom};
@@ -64,12 +65,25 @@ impl Session {
 #[derive(Clone)]
 pub struct Network {
     pub(crate) generation: Uuid,
-    pub(crate) crypto: Option<Arc<Mutex<Cryptography>>>,
+    pub(crate) crypto: Arc<Mutex<Option<Cryptography>>>,
     pub(crate) transfer: Arc<tokio::sync::Mutex<()>>,
     sender: mpsc::Sender<Message>,
     epoch: watch::Receiver<Option<u64>>,
     requests: Arc<Mutex<HashMap<String, oneshot::Sender<Message>>>>,
 }
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StaleEpochError {
+    pub current: u64,
+}
+
+impl std::fmt::Display for StaleEpochError {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(output, "MLS 群组纪元已过期（服务端当前纪元 {}）", self.current)
+    }
+}
+
+impl std::error::Error for StaleEpochError {}
 
 #[derive(Debug)]
 pub(crate) struct TransportLost;
@@ -127,6 +141,12 @@ impl Network {
                 }
                 _ = connected.wait_for(|value| *value != Some(epoch)) => return Err(TransportLost.into()),
             };
+            if message.kind == "error" && message.error_code == MLS_EPOCH_STALE {
+                return Err(StaleEpochError {
+                    current: message.epoch,
+                }
+                .into());
+            }
             ensure!(message.kind != "error", "{}", message.content);
             ensure!(
                 message.kind == kind,
@@ -226,7 +246,7 @@ impl Client {
             login.form.tls_server_name.is_empty() || login.form.tls_server_name == "localhost",
             "TLS 证书名称无效"
         );
-        let crypto = if self.edition == Edition::Online {
+        if self.edition == Edition::Online {
             ensure!(
                 (8..=72).contains(&login.password.len())
                     && (!login.register || !login.form.user_code.is_empty()),
@@ -234,7 +254,6 @@ impl Client {
             );
             login.form.tls_server_name.clear();
             login.form.ca_file.clear();
-            None
         } else {
             ensure!(!login.form.user_code.is_empty(), "请填写用户代码");
             ensure!(
@@ -248,10 +267,8 @@ impl Client {
                     "房主密码不能为空，最多 72 字节"
                 );
             }
-            Some(Arc::new(Mutex::new(Cryptography::new(
-                &login.form.user_code,
-            )?)))
-        };
+        }
+        let crypto = Arc::new(Mutex::new(None));
         let generation = Uuid::new_v4();
         let (sender, outgoing) = mpsc::channel(256);
         let (connectivity, epoch) = watch::channel(None);
@@ -439,6 +456,8 @@ impl Client {
                     ONLINE_BOT_SETTINGS.into(),
                     ONLINE_BOT_KEY_SYNC.into(),
                     ONLINE_BOT_PERSONA_SYNC.into(),
+                    E2EE_GROUP_TEXT.into(),
+                    RECOVERY_BACKUP.into(),
                 ],
                 ..Message::default()
             }
@@ -457,6 +476,7 @@ impl Client {
                     LAN_ROOM_ROLES.into(),
                     LAN_DIRECTORY_PAGE.into(),
                     LAN_JOIN_CODE.into(),
+                    E2EE_GROUP_TEXT.into(),
                 ],
                 ..Message::default()
             }
@@ -561,8 +581,46 @@ impl Client {
             );
         }
 
-        if let Some(crypto) = &network.crypto {
-            let package = crypto.lock().expect("MLS state").mls.key_package()?;
+        let e2ee_enabled = self.edition == Edition::Lan
+            || self
+                .state
+                .lock()
+                .expect("client state")
+                .session
+                .as_ref()
+                .is_some_and(|session| session.has(E2EE_GROUP_TEXT));
+        if e2ee_enabled {
+            let identity_code = self
+                .state
+                .lock()
+                .expect("client state")
+                .identity
+                .user_code
+                .clone();
+            let (package, was_reset) = {
+                let mut guard = network.crypto.lock().expect("MLS state");
+                let mut was_reset = false;
+                if guard.is_none() {
+                    let (loaded, reset) = Cryptography::load_or_init(
+                        &self.dir,
+                        self.edition,
+                        &identity_code,
+                        &self.device_secret,
+                    )?;
+                    was_reset = reset;
+                    *guard = Some(loaded);
+                }
+                let crypto = guard.as_mut().expect("MLS state initialized");
+                let package = crypto.mls.key_package()?;
+                let _ = crypto.persist();
+                (package, was_reset)
+            };
+            if was_reset {
+                self.ui.emit(
+                    "chat:presence",
+                    json!("本地加密钥匙已损坏并自动重置，正在同步最新群聊密钥。"),
+                );
+            }
             network.send(Message {
                 kind: "mls.key_package.publish".into(),
                 protocol_version: "mls-v1".into(),

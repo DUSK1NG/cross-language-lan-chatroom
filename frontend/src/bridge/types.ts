@@ -2,7 +2,7 @@ export type ConnectionPhase = 'idle' | 'connecting' | 'connected' | 'reconnectin
 
 export type ConversationRef =
   | { kind: 'room'; id: string; title: string; mls?: boolean }
-  | { kind: 'group'; id: string; title: string; mls?: false }
+  | { kind: 'group'; id: string; title: string; mls?: boolean }
   | { kind: 'dm'; id: string; title: string; userCode: string; mls?: boolean };
 
 export type GroupSummary = {
@@ -14,6 +14,7 @@ export type GroupSummary = {
   announcement: string;
   ownerUserCode: string;
   invitedByUserCode: string;
+  mls?: boolean;
 };
 
 export type OnlineProfile = { displayName: string; userCode: string; role: string; friendship: string };
@@ -163,6 +164,8 @@ export type BridgeState = {
   groupManagement?: boolean;
   groupAttachments?: boolean;
   groupHasMore?: boolean;
+  e2eeGroupText?: boolean;
+  recoveryBackup?: boolean;
   connection: {
     phase: ConnectionPhase;
     statusText: string;
@@ -239,6 +242,15 @@ export type CommandResult = {
     personas?: BotPersonaSummary[];
     persona?: BotPersonaBody;
     revision?: number;
+  };
+  recoveryCode?: string;
+  recoveryBackup?: {
+    revision?: number;
+    byteSize?: number;
+    updatedAt?: string;
+    restoredMessages?: number;
+    restoredGroups?: number;
+    deleted?: boolean;
   };
 };
 

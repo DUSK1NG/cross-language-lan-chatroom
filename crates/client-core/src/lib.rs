@@ -30,11 +30,12 @@ use chrono::{SecondsFormat, Utc};
 #[cfg(feature = "desktop")]
 use lan_chat_protocol::{
     BOT_PERSONA_ERROR_MAX_BYTES, BOT_PERSONA_ID_MAX_BYTES, BOT_PERSONA_PROMPT_MAX_BYTES,
-    BotPersona, BotPersonaRef, BotPersonaSummary, JoinUri, LAN_DIRECTORY_PAGE, LAN_HISTORY_PAGES,
-    LAN_ROOM_ROLES, MAX_FRAME_BYTES, Message, ONLINE_BOT_KEY_SYNC, ONLINE_BOT_PERSONA_SYNC,
-    ONLINE_BOT_SETTINGS, ONLINE_FILES, ONLINE_GROUP_ATTACHMENTS, ONLINE_GROUP_MANAGEMENT,
-    ONLINE_GROUPS, ONLINE_HISTORY_PAGES, ONLINE_IMAGES, ONLINE_SOCIAL, OnlineBotSettings,
-    OnlineBotSettingsWithKey, ROOM_PASSWORD,
+    BotPersona, BotPersonaRef, BotPersonaSummary, E2EE_GROUP_TEXT, JoinUri, LAN_DIRECTORY_PAGE,
+    LAN_HISTORY_PAGES, LAN_ROOM_ROLES, MAX_FRAME_BYTES, Message, ONLINE_BOT_KEY_SYNC,
+    ONLINE_BOT_PERSONA_SYNC, ONLINE_BOT_SETTINGS, ONLINE_CHUNK_BYTES, ONLINE_FILES,
+    ONLINE_GROUP_ATTACHMENTS, ONLINE_GROUP_MANAGEMENT, ONLINE_GROUPS, ONLINE_HISTORY_PAGES,
+    ONLINE_IMAGES, ONLINE_SOCIAL, OnlineBotSettings, OnlineBotSettingsWithKey, RECOVERY_BACKUP,
+    ROOM_PASSWORD,
 };
 #[cfg(feature = "desktop")]
 use ring::digest::{SHA256, digest};
@@ -139,6 +140,8 @@ pub(crate) struct Payload {
     mode: String,
     enabled: bool,
     revision: i64,
+    recovery_code: String,
+    force_reset: bool,
 }
 
 /// 在线版首次启动预置的服务器地址。
@@ -230,7 +233,7 @@ impl Client {
         );
         let payload =
             serde_json::from_value(command.payload.clone()).context("读取桌面命令参数")?;
-        match self.execute(&command, payload).await {
+        match Box::pin(self.execute(&command, payload)).await {
             Ok(Some(mut fields)) => {
                 fields["id"] = json!(command.id);
                 fields["ok"] = json!(true);
@@ -391,6 +394,180 @@ impl Client {
                 }})));
             }
             "message.copy" => self.ui.copy(&payload.text)?,
+            "recovery.backup.generateCode" => {
+                let code = crate::recovery::generate_recovery_code()?;
+                return Ok(Some(json!({ "recoveryCode": code })));
+            }
+            "recovery.backup.create" => {
+                let session = self.active_session()?;
+                ensure!(
+                    self.edition == Edition::Online && session.has(RECOVERY_BACKUP),
+                    "当前服务器不支持聊天记录云端恢复备份"
+                );
+                let result = Box::pin(
+                    self.create_recovery_backup(&session.connection, &payload.recovery_code),
+                )
+                .await?;
+                return Ok(Some(json!({ "recoveryBackup": result })));
+            }
+            "recovery.backup.restore" => {
+                let session = self.active_session()?;
+                ensure!(
+                    self.edition == Edition::Online && session.has(RECOVERY_BACKUP),
+                    "当前服务器不支持聊天记录云端恢复备份"
+                );
+                let result = Box::pin(
+                    self.restore_recovery_backup(&session.connection, &payload.recovery_code),
+                )
+                .await?;
+                return Ok(Some(json!({ "recoveryBackup": result })));
+            }
+            "recovery.backup.delete" => {
+                let session = self.active_session()?;
+                ensure!(
+                    self.edition == Edition::Online && session.has(RECOVERY_BACKUP),
+                    "当前服务器不支持聊天记录云端恢复备份"
+                );
+                session
+                    .connection
+                    .request(Message {
+                        kind: "recovery_backup_delete".into(),
+                        ..Message::default()
+                    })
+                    .await?;
+                return Ok(Some(json!({ "recoveryBackup": { "deleted": true } })));
+            }
+            "e2ee.resetKeys" => {
+                let session = self.active_session()?;
+                Box::pin(self.reset_e2ee_keys(&session, payload.force_reset)).await?;
+                return Ok(Some(json!({})));
+            }
+            "chat.sendRoom" | "chat.sendGroup" => {
+                ensure!(
+                    !payload.content.trim().is_empty() && payload.content.len() <= MAX_FRAME_BYTES,
+                    "消息为空或超过长度上限"
+                );
+                let session = self.active_session()?;
+                let encrypt_group = session.has(E2EE_GROUP_TEXT);
+                if encrypt_group {
+                    let (scope, mls_group_id, target_members) = {
+                        let state = self.state.lock().expect("client state");
+                        if kind == "chat.sendGroup" {
+                            ensure!(
+                                session.has(ONLINE_GROUPS)
+                                    && state.groups.contains_key(&payload.group_id),
+                                "这个群聊已不可访问"
+                            );
+                            let members = state
+                                .group_members
+                                .iter()
+                                .map(|member| member.user_code.clone())
+                                .collect::<Vec<_>>();
+                            (
+                                payload.group_id.clone(),
+                                transfers::online_mls_group_id(&payload.group_id),
+                                members,
+                            )
+                        } else {
+                            let room_name = if payload.room.is_empty() {
+                                "lobby".to_owned()
+                            } else {
+                                payload.room.clone()
+                            };
+                            let members = state
+                                .members
+                                .iter()
+                                .filter(|member| member.room == room_name)
+                                .map(|member| member.user_code.clone())
+                                .collect::<Vec<_>>();
+                            (
+                                room_name.clone(),
+                                transfers::room_mls_group_id(&room_name),
+                                members,
+                            )
+                        }
+                    };
+                    Box::pin(self.ensure_group_e2ee(
+                        &session.connection,
+                        &scope,
+                        &mls_group_id,
+                        &target_members,
+                    ))
+                    .await?;
+                    let message_id = if lan_chat_protocol::is_valid_client_message_id(id) {
+                        id.to_owned()
+                    } else {
+                        Uuid::new_v4().to_string()
+                    };
+                    let crypto_envelope = {
+                        let mut guard = session.connection.crypto.lock().expect("MLS state");
+                        guard
+                            .as_mut()
+                            .context("加密组件未就绪")?
+                            .protect_group_text(&mls_group_id, &message_id, &payload.content)?
+                    };
+                    let mut wire = Message {
+                        kind: if kind == "chat.sendRoom" {
+                            "chat"
+                        } else {
+                            "group_send"
+                        }
+                        .into(),
+                        message_id: message_id.clone(),
+                        command_id: id.clone(),
+                        room: payload.room.clone(),
+                        group_id: payload.group_id.clone(),
+                        content: String::new(),
+                        crypto: Some(crypto_envelope),
+                        ..Message::default()
+                    };
+                    session.connection.send(wire.clone())?;
+                    let mut state = self.state.lock().expect("client state");
+                    state.outgoing.insert(message_id, wire.clone());
+                    wire.content = payload.content;
+                    wire.username.clone_from(&state.identity.username);
+                    wire.user_code.clone_from(&state.identity.user_code);
+                    wire.created_at = now();
+                    wire.delivery_state = "queued".into();
+                    state.add(wire, self.edition, None, false);
+                    self.publish(&state);
+                    return Ok(Some(json!({})));
+                }
+                let mut state = self.state.lock().expect("client state");
+                let msg_kind = if kind == "chat.sendRoom" {
+                    "chat"
+                } else {
+                    ensure!(
+                        session.has(ONLINE_GROUPS)
+                            && state.groups.contains_key(&payload.group_id),
+                        "这个群聊已不可访问"
+                    );
+                    "group_send"
+                };
+                let message_id = if lan_chat_protocol::is_valid_client_message_id(id) {
+                    id.to_owned()
+                } else {
+                    Uuid::new_v4().to_string()
+                };
+                let mut message = Message {
+                    kind: msg_kind.into(),
+                    room: payload.room,
+                    group_id: payload.group_id,
+                    content: payload.content,
+                    message_id: message_id.clone(),
+                    command_id: id.clone(),
+                    ..Message::default()
+                };
+                session.connection.send(message.clone())?;
+                state.outgoing.insert(message_id, message.clone());
+                message.username.clone_from(&state.identity.username);
+                message.user_code.clone_from(&state.identity.user_code);
+                message.created_at = now();
+                message.delivery_state = "queued".into();
+                state.add(message, self.edition, None, false);
+                self.publish(&state);
+                return Ok(Some(json!({})));
+            }
             "settings.setPerformanceMode" => {
                 ensure!(
                     matches!(
@@ -452,9 +629,10 @@ impl Client {
                         .try_lock()
                         .context("正在发送附件")?;
                     if let Some(path) = self.choose(Pick::Attachment).await?.into_iter().next() {
-                        let result = self
-                            .upload(&session.connection, id, &payload.room, &path)
-                            .await;
+                        let result = Box::pin(
+                            self.upload(&session.connection, id, &payload.room, &path),
+                        )
+                        .await;
                         if let Err(error) = &result {
                             self.attachment_event(id, json!({"type":"error","code":"attachment_upload","message":error.to_string()}));
                         }
@@ -468,11 +646,10 @@ impl Client {
                 } else if kind == "attachment.download" {
                     let result = if self.edition == Edition::Online {
                         ensure!(session.has(ONLINE_FILES), "服务器尚未支持文件传输");
-                        self.download_online(&session.connection, &payload.attachment_id)
+                        Box::pin(self.download_online(&session.connection, &payload.attachment_id))
                             .await
                     } else {
-                        self.download(&session.connection, &payload.attachment_id)
-                            .await
+                        Box::pin(self.download(&session.connection, &payload.attachment_id)).await
                     };
                     if let Err(error) = &result {
                         self.report("attachment_download", &error.to_string(), "controller", id);
@@ -729,6 +906,46 @@ impl Client {
                             .context("没有更早的群消息")?;
                     }
                     "history.search" | "history.searchMore" => {
+                        let (local_e2ee_search, ref_key) = {
+                            let reference = state.active.as_ref().context("请选择会话")?;
+                            (
+                                session.has(E2EE_GROUP_TEXT)
+                                    && matches!(reference.kind, "room" | "group"),
+                                reference.key(),
+                            )
+                        };
+                        if local_e2ee_search {
+                            let append = kind == "history.searchMore";
+                            if !append {
+                                let trimmed = payload.query.trim();
+                                state.query = trimmed.into();
+                                state.search_before = None;
+                                state.search_request = None;
+                                if trimmed.is_empty() {
+                                    state.search.clear();
+                                } else {
+                                    let needle = trimmed.to_lowercase();
+                                    state.search = state
+                                        .histories
+                                        .get(&ref_key)
+                                        .map(|rows| {
+                                            rows.iter()
+                                                .filter(|row| {
+                                                    row.content.to_lowercase().contains(&needle)
+                                                        || row
+                                                            .display_name
+                                                            .to_lowercase()
+                                                            .contains(&needle)
+                                                })
+                                                .cloned()
+                                                .collect()
+                                        })
+                                        .unwrap_or_default();
+                                }
+                            }
+                            self.publish(&state);
+                            return Ok(Some(json!({})));
+                        }
                         let reference = state.active.as_ref().context("请选择会话")?;
                         let paged =
                             session.has(LAN_HISTORY_PAGES) || session.has(ONLINE_HISTORY_PAGES);
@@ -762,25 +979,13 @@ impl Client {
                         self.publish(&state);
                         return Ok(Some(json!({})));
                     }
-                    "chat.sendRoom" | "chat.sendPrivate" | "chat.sendGroup" => {
+                    "chat.sendPrivate" => {
                         ensure!(
                             !payload.content.trim().is_empty()
                                 && payload.content.len() <= MAX_FRAME_BYTES,
                             "消息为空或超过长度上限"
                         );
-                        message.kind = match kind {
-                            "chat.sendRoom" => "chat",
-                            "chat.sendGroup" => {
-                                ensure!(
-                                    session.has(ONLINE_GROUPS)
-                                        && state.groups.contains_key(&payload.group_id),
-                                    "这个群聊已不可访问"
-                                );
-                                "group_send"
-                            }
-                            _ => "private_chat",
-                        }
-                        .into();
+                        message.kind = "private_chat".into();
                         message.room = payload.room;
                         message.target_user_code = payload.target_user_code;
                         message.group_id = payload.group_id;
@@ -890,6 +1095,7 @@ impl Client {
     fn apply(&self, state: &mut State, network: &Network, message: &mut Message) -> Result<()> {
         match message.kind.as_str() {
             "chat" | "private_chat" | "offline_message" | "dm_edited" | "group_message" => {
+                self.decrypt_group_text(network, message);
                 let attachment = self.received_attachment(network, message);
                 let offline = message.kind == "offline_message";
                 if self.edition == Edition::Online
@@ -1109,7 +1315,8 @@ impl Client {
                 let key = reference.key();
                 let online = self.edition == Edition::Online;
                 let mut rows = Vec::new();
-                for item in std::mem::take(&mut message.messages) {
+                for mut item in std::mem::take(&mut message.messages) {
+                    self.decrypt_group_text(network, &mut item);
                     let attachment = self.received_attachment(network, &item);
                     let row = state.row(item, attachment);
                     merge(&mut rows, row, online);
@@ -1205,9 +1412,10 @@ impl Client {
                     &message.command_id,
                 );
             }
-            "mls.group.welcome" | "mls.group.proposal" | "mls.group.commit" => {
-                self.mls_event(network, message)?
-            }
+            "mls.group.welcome"
+            | "mls.group.proposal"
+            | "mls.group.commit"
+            | "mls.group.rejoin_request" => self.mls_event(network, message)?,
             _ => (),
         }
         Ok(())
@@ -1328,6 +1536,234 @@ impl Client {
             json!({"type":"attachment.event","id":id,"payload":payload}),
         );
     }
+
+    async fn create_recovery_backup(
+        &self,
+        network: &Network,
+        recovery_code: &str,
+    ) -> Result<Value> {
+        crate::recovery::validate_recovery_code(recovery_code)?;
+        let (user_code, histories) = {
+            let state = self.state.lock().expect("client state");
+            let user_code = state.identity.user_code.clone();
+            let mut histories = std::collections::HashMap::new();
+            for (conv_key, rows) in &state.histories {
+                let backed: Vec<RecoveryBackupRow> = rows
+                    .iter()
+                    .filter(|row| !row.content.is_empty() && row.content != transfers::UNDECRYPTABLE_PLACEHOLDER)
+                    .map(|row| RecoveryBackupRow {
+                        message_id: row.message_id.clone(),
+                        display_name: row.display_name.clone(),
+                        user_code: row.user_code.clone(),
+                        time: row.time.clone(),
+                        created_at: row.created_at.clone(),
+                        content: row.content.clone(),
+                        self_message: row.self_message,
+                        system_message: row.system_message,
+                    })
+                    .collect();
+                if !backed.is_empty() {
+                    histories.insert(conv_key.clone(), backed);
+                }
+            }
+            (user_code, histories)
+        };
+        let mls_snapshot_b64 = {
+            let mut guard = network.crypto.lock().expect("MLS state");
+            match guard.as_mut() {
+                Some(crypto) => crypto.export_mls_snapshot_for_backup()?,
+                None => None,
+            }
+        };
+        let payload = RecoveryPayloadV1 {
+            v: 1,
+            mls_snapshot_b64,
+            histories,
+        };
+        let plaintext = serde_json::to_vec(&payload)?;
+        let blob = crate::recovery::seal_backup(&user_code, recovery_code, &plaintext)?;
+        let blob_json = serde_json::to_string(&blob)?;
+        let chunk_size = ONLINE_CHUNK_BYTES as usize;
+        let reply = if blob_json.len() <= chunk_size {
+            network
+                .request(Message {
+                    kind: "recovery_backup_put".into(),
+                    content: blob_json,
+                    ..Message::default()
+                })
+                .await?
+        } else {
+            let total = blob_json.len() as i64;
+            let mut last = Message::default();
+            for (idx, chunk) in blob_json.as_bytes().chunks(chunk_size).enumerate() {
+                last = network
+                    .request(Message {
+                        kind: "recovery_backup_put".into(),
+                        chunk_index: Some(idx as i64),
+                        logical_size: total,
+                        content: String::from_utf8(chunk.to_vec())?,
+                        ..Message::default()
+                    })
+                    .await?;
+            }
+            last
+        };
+        Ok(json!({
+            "revision": reply.revision,
+            "byteSize": reply.logical_size,
+            "updatedAt": reply.created_at
+        }))
+    }
+
+    async fn restore_recovery_backup(
+        &self,
+        network: &Network,
+        recovery_code: &str,
+    ) -> Result<Value> {
+        crate::recovery::validate_recovery_code(recovery_code)?;
+        let user_code = self
+            .state
+            .lock()
+            .expect("client state")
+            .identity
+            .user_code
+            .clone();
+        let mut blob_json = String::new();
+        let mut chunk_index = 0i64;
+        let revision = loop {
+            let part = network
+                .request(Message {
+                    kind: "recovery_backup_get".into(),
+                    chunk_index: Some(chunk_index),
+                    ..Message::default()
+                })
+                .await?;
+            if part.revision == 0 || part.content.is_empty() {
+                bail!("云端尚无聊天记录备份");
+            }
+            blob_json.push_str(&part.content);
+            if !part.has_more {
+                break part.revision;
+            }
+            chunk_index += 1;
+        };
+        let blob: crate::recovery::RecoveryBackupBlob =
+            serde_json::from_str(&blob_json).context("云端聊天记录备份格式损坏")?;
+        let plaintext = crate::recovery::open_backup(&user_code, recovery_code, &blob)?;
+        let payload: RecoveryPayloadV1 =
+            serde_json::from_slice(&plaintext).context("解密后的聊天记录备份格式无效")?;
+        ensure!(payload.v == 1, "不支持的聊天记录备份内容版本");
+
+        let mut restored_messages = 0usize;
+        let restored_groups = payload.histories.len();
+        {
+            let mut state = self.state.lock().expect("client state");
+            let mut crypto_guard = network.crypto.lock().expect("MLS state");
+            let online = self.edition == Edition::Online;
+            for (conv_key, rows) in payload.histories {
+                let entry = state.histories.entry(conv_key).or_default();
+                for item in rows {
+                    if let Some(crypto) = crypto_guard.as_mut() {
+                        crypto.cache_plaintext(&item.user_code, &item.message_id, &item.content);
+                    }
+                    let row = state::Row {
+                        message_id: item.message_id,
+                        display_name: item.display_name,
+                        user_code: item.user_code,
+                        time: item.time,
+                        created_at: item.created_at,
+                        content: item.content,
+                        self_message: item.self_message,
+                        system_message: item.system_message,
+                        delivery_state: "delivered".into(),
+                        attachment: None,
+                        image_size: None,
+                        image_peer: String::new(),
+                        image_group: String::new(),
+                        revision: 0,
+                    };
+                    merge(entry, row, online);
+                    restored_messages += 1;
+                }
+            }
+            self.publish(&state);
+        }
+        Ok(json!({
+            "restoredMessages": restored_messages,
+            "restoredGroups": restored_groups,
+            "revision": revision
+        }))
+    }
+
+    async fn reset_e2ee_keys(&self, session: &session::Session, force_reset: bool) -> Result<()> {
+        let package = {
+            let mut guard = session.connection.crypto.lock().expect("MLS state");
+            let crypto = guard.as_mut().context("加密组件未就绪")?;
+            crypto.reset_identity()?
+        };
+        session
+            .connection
+            .request(Message {
+                kind: "mls.key_package.publish".into(),
+                protocol_version: "mls-v1".into(),
+                key_package: base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    package,
+                ),
+                ..Message::default()
+            })
+            .await?;
+        if session.has(E2EE_GROUP_TEXT) {
+            let active = self.state.lock().expect("client state").active.clone();
+            if let Some(conv) = active {
+                let target = match conv.kind {
+                    "room" => Some((transfers::room_mls_group_id(&conv.id), conv.id)),
+                    "group" => Some((transfers::online_mls_group_id(&conv.id), conv.id)),
+                    _ => None,
+                };
+                if let Some((mls_gid, scope)) = target {
+                    let _ = session
+                        .connection
+                        .request(Message {
+                            kind: "mls.group.rejoin_request".into(),
+                            group_id: mls_gid,
+                            room: scope,
+                            action: if force_reset {
+                                "reset".into()
+                            } else {
+                                String::new()
+                            },
+                            ..Message::default()
+                        })
+                        .await;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "desktop")]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryPayloadV1 {
+    v: u8,
+    mls_snapshot_b64: Option<String>,
+    histories: std::collections::HashMap<String, Vec<RecoveryBackupRow>>,
+}
+
+#[cfg(feature = "desktop")]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryBackupRow {
+    message_id: String,
+    display_name: String,
+    user_code: String,
+    time: String,
+    created_at: String,
+    content: String,
+    self_message: bool,
+    system_message: bool,
 }
 
 /// 按服务端 `personas.rs` 的相同限制构造账号人格请求，超限在发送前报错。
@@ -1865,7 +2301,7 @@ mod tests {
             "error",
             "diagnostics.frontendError",
             json!({"name":"TypeError","stack":"at Composer","message":"我邀请了 42 位成员",
-                "token":"bot-live-9876543210","reason":"room-password-7788"}),
+                "token":"bot-live-9876543210","reason":"room-password-7788","recoveryCode":"ABCD-EFGH-JKLM-NPQR-STVW-9999"}),
         )
         .await;
 
@@ -1899,10 +2335,30 @@ mod tests {
             "我邀请了 42 位成员",
             "bot-live-9876543210",
             "room-password-7788",
+            "ABCD-EFGH-JKLM-NPQR-STVW-9999",
             device_secret.trim(),
         ] {
             assert!(!text.contains(secret), "a log file contains {secret}");
         }
+        fs::remove_dir_all(dir).expect("清理临时目录");
+    }
+
+    #[tokio::test]
+    async fn recovery_generate_code_returns_valid_high_entropy_code() {
+        let (client, ui, dir) = client(Edition::Online);
+        dispatch(&client, "gen1", "recovery.backup.generateCode", json!({})).await;
+        let result = ui
+            .0
+            .lock()
+            .expect("events")
+            .iter()
+            .find(|(event, payload)| event == "chat:result" && payload["id"] == "gen1")
+            .map(|(_, payload)| payload.clone())
+            .expect("generateCode result");
+        assert_eq!(result["ok"], true);
+        let code = result["recoveryCode"].as_str().expect("recoveryCode string");
+        crate::recovery::validate_recovery_code(code).expect("generated code must be valid");
+        assert_eq!(code.split('-').count(), 6);
         fs::remove_dir_all(dir).expect("清理临时目录");
     }
 }
