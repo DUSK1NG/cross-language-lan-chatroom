@@ -94,6 +94,8 @@ tasks.matching { it.name == 'packageRelease' }.configureEach {
 def buildRust = tasks.register('buildRustTransport', Exec) {
     inputs.files(fileTree(rustProject) { include 'Cargo.toml', 'Cargo.lock', 'src/**/*.rs' })
             .withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.files(fileTree(rootProject.file('../crates/client-core')) { include 'Cargo.toml', 'src/**/*.rs' })
+            .withPathSensitivity(PathSensitivity.RELATIVE)
     outputs.file(rustJni.map { it.file('arm64-v8a/liblanchat_transport.so') })
     workingDir rustProject
     commandLine 'cargo', 'build', '--locked', '--release', '--target', 'aarch64-linux-android'

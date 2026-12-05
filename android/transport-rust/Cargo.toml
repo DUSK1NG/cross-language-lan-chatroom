@@ -8,6 +8,8 @@ crate-type = ["cdylib"]
 
 [dependencies]
 jni = "=0.21.1"
+lan-chat-client-core = { path = "../../crates/client-core", default-features = false }
+serde_json = "=1.0.154"
 
 [profile.release]
 strip = "symbols"
