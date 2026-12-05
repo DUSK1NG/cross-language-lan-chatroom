@@ -37,14 +37,16 @@ export function ChatHeader({ state, infoOpen, onToggleInfo, canManage = false, o
   const group = conversation?.kind === 'group' ? state.groups?.find(({ id }) => id === conversation.id) : undefined;
   const online = state.members.filter((member) => member.online).length;
   const peer = conversation?.kind === 'dm' ? state.members.find((member) => member.userCode === conversation.userCode) : undefined;
+  const isSelfDevice = conversation?.kind === 'dm' && conversation.selfDevice === true;
   const isAiConversation = Boolean(
-    conversation?.kind === 'dm' && !conversation.mls
+    conversation?.kind === 'dm' && !isSelfDevice && !conversation.mls
     && (/^bot/i.test(conversation.userCode) || /\b(ai|bot)\b|机器人/i.test(conversation.title))
   );
-  const showDmPresence = conversation?.kind === 'dm' && !onlineEdition;
+  const showDmPresence = conversation?.kind === 'dm' && !onlineEdition && !isSelfDevice;
   const subtitle = isRoom
     ? `${state.members.length} 名成员，${online} 人在线`
     : group ? `${group.memberCount} 名成员`
+    : isSelfDevice ? '我的设备 · 跨设备互传'
     : onlineEdition && conversation?.kind === 'dm' ? `#${conversation.userCode}` : peer?.online ? '在线' : '离线';
   const approvals = state.connectionApprovals?.length ?? 0;
   const searchId = useId();

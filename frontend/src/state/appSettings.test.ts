@@ -30,4 +30,13 @@ describe('update source setting', () => {
     localStorage.setItem('lan-chat.settings', JSON.stringify({ mutedConversations: ['room:study', '', 42, 'room:study'] }));
     expect(getAppSettings().mutedConversations).toEqual(['room:study']);
   });
+
+  it('defaults autoReceiveOwnDevices to false and persists opt-in cleanly', () => {
+    expect(getAppSettings().autoReceiveOwnDevices).toBe(false);
+    saveAppSettings({ ...getAppSettings(), autoReceiveOwnDevices: true });
+    expect(getAppSettings().autoReceiveOwnDevices).toBe(true);
+
+    localStorage.setItem('lan-chat.settings', JSON.stringify({ autoReceiveOwnDevices: 'yes' }));
+    expect(getAppSettings().autoReceiveOwnDevices).toBe(false);
+  });
 });

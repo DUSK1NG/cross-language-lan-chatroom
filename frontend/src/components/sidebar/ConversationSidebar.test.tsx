@@ -118,6 +118,27 @@ describe('ConversationSidebar', () => {
     expect(onSelected).toHaveBeenCalledTimes(2);
   });
 
+  it('pins File Transfer Helper at the top of all/direct lists and distinguishes E2EE vs AI bot DMs', () => {
+    const richState: BridgeState = {
+      ...sidebarState,
+      directMessages: [
+        { displayName: 'Bob', userCode: 'B002', unreadCount: 0, mls: true },
+        { displayName: '小鲸鱼', userCode: 'botaa', unreadCount: 0, mls: false },
+        { displayName: '我的设备 · 文件传输助手', userCode: 'A001', unreadCount: 0, selfDevice: true, mls: true }
+      ]
+    };
+
+    expect(buildEntries(richState, 'all', '').map((entry) => entry.key)).toEqual([
+      'dm:A001', 'room:lobby', 'room:study', 'dm:B002', 'dm:botaa'
+    ]);
+    renderSidebar(richState, { filter: 'all' });
+    expect(screen.getByRole('img', { name: '我的设备' })).toBeInTheDocument();
+    expect(screen.getByText('跨设备传文件与备忘')).toBeInTheDocument();
+    expect(screen.getByLabelText('Bob 端到端加密')).toBeInTheDocument();
+    expect(screen.getByLabelText('小鲸鱼 AI 对话')).toBeInTheDocument();
+    expect(screen.queryByLabelText('小鲸鱼 端到端加密')).not.toBeInTheDocument();
+  });
+
   it('hides the search field while there are only a few conversations and shows it for many', () => {
     renderSidebar();
     expect(screen.queryByRole('searchbox', { name: '搜索' })).not.toBeInTheDocument();

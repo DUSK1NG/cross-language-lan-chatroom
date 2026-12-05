@@ -97,6 +97,29 @@ describe('ChatHeader', () => {
     rerender(header(headerState({ navigation: dm, members: [] })));
     expect(screen.getByText('离线').closest('[data-status-badge]')?.querySelector('svg')).not.toBeNull();
   });
+
+  it('shows File Transfer Helper subtitle and E2EE badge for encrypted self-device and DM chats', () => {
+    const { rerender } = render(header(headerState({
+      edition: 'online',
+      navigation: {
+        page: 'workspace',
+        activeConversation: { kind: 'dm', id: 'a001', title: '我的设备 · 文件传输助手', userCode: 'A001', selfDevice: true, mls: true }
+      }
+    })));
+    expect(screen.getByText('我的设备 · 跨设备互传')).toBeInTheDocument();
+    expect(screen.getByText('端到端加密')).toBeInTheDocument();
+    expect(screen.queryByText('AI 对话 · 非加密')).not.toBeInTheDocument();
+
+    rerender(header(headerState({
+      edition: 'online',
+      navigation: {
+        page: 'workspace',
+        activeConversation: { kind: 'dm', id: 'b002', title: 'Bob', userCode: 'B002', mls: true }
+      }
+    })));
+    expect(screen.getByText('端到端加密')).toBeInTheDocument();
+    expect(screen.queryByText('AI 对话 · 非加密')).not.toBeInTheDocument();
+  });
 });
 
 describe('ConnectionBanner', () => {

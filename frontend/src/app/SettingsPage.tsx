@@ -3,7 +3,7 @@ import { ArrowLeft, Bell, Bot, Info, Palette, Shield, Sparkles, UserRound } from
 
 import { createCommand } from '../bridge/chatBridge';
 import type { BridgeState, ChatBridgeClient } from '../bridge/types';
-import { accentPresets, saveAppSettings, useAppSettings, type AccentPreset, type BubbleMotion, type NewTextMotion, type ScrollMotion, type SizePreference, type ThemePreference } from '../state/appSettings';
+import { accentPresets, saveAppSettings, useAppSettings, type AccentPreset, type AppSettings, type BubbleMotion, type NewTextMotion, type ScrollMotion, type SizePreference, type ThemePreference } from '../state/appSettings';
 import { currentRelease } from '../changelog/releaseNotes';
 import catBrandMark from '../assets/lan-chat-cat.png';
 import { Avatar } from '../components/ui/avatar';
@@ -128,7 +128,7 @@ export function SettingsPage({ bridge, state, onBack, onShowReleaseNotes }: Sett
                 <p className="px-4 py-4 text-body text-ink-2">桌面通知暂未开放。</p>
               </Group>
             )}
-            {category === 'privacy' && <PrivacySection bridge={bridge} state={state} />}
+            {category === 'privacy' && <PrivacySection bridge={bridge} state={state} settings={settings} onUpdate={update} />}
             {category === 'bot' && state.edition === 'online' && (
               <>
                 <BotSettingsSection key={state.identity.userCode} bridge={bridge} />
@@ -212,9 +212,20 @@ function AccountSection({ state, onSignOut }: { state: BridgeState; onSignOut: (
   </>;
 }
 
-function PrivacySection({ bridge, state }: { bridge: ChatBridgeClient; state: BridgeState }) {
+function PrivacySection({ bridge, state, settings, onUpdate }: {
+  bridge: ChatBridgeClient;
+  state: BridgeState;
+  settings: AppSettings;
+  onUpdate: <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => void;
+}) {
   const diagnostics = state.diagnostics;
   return <>
+    <Group title="文件传输助手">
+      <Row label="本账号常用设备免确认直收" hint="开启后，来自当前账号常用设备（含「我的设备 · 文件传输助手」）的新文件将自动下载到本地，仍严格执行加密校验与大小限制。">
+        <Switch label="本账号常用设备免确认直收" checked={settings.autoReceiveOwnDevices}
+          onCheckedChange={(checked) => onUpdate('autoReceiveOwnDevices', checked)} />
+      </Row>
+    </Group>
     <Group title="连接日志">
       <Row label="记录连接日志" hint="仅记录时间、服务器端点、重连次数和 TLS/审批结果；不记录消息内容、证书或私钥。">
         <Switch label="记录连接日志" checked={diagnostics?.enabled === true}
@@ -224,11 +235,10 @@ function PrivacySection({ bridge, state }: { bridge: ChatBridgeClient; state: Br
     <Group title="加密">
       {state.edition === 'online' ? <>
         <Row label="传输" hint="TLS，校验服务器证书" />
-        <Row label="群聊消息" hint="MLS 端到端加密，服务器仅保存与转发密文" />
-        <Row label="私信历史" hint="由服务器保存，用于同步历史和投递离线消息" />
+        <Row label="群聊与私聊消息" hint="MLS 端到端加密（2 人多设备与文件传输助手同步），服务器仅保存与转发密文；AI 对话除外" />
       </> : <>
         <Row label="传输" hint="TLS，并固定校验房主证书指纹" />
-        <Row label="频道与附件" hint="MLS 端到端加密，服务器只转发密文" />
+        <Row label="频道、私聊与附件" hint="MLS 端到端加密，服务器只转发密文" />
         <Row label="成员审批" hint="用户名和用户代码不是密码,请通过当面或电话等可信渠道核验" />
       </>}
     </Group>

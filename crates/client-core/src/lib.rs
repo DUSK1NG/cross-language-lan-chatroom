@@ -30,12 +30,12 @@ use chrono::{SecondsFormat, Utc};
 #[cfg(feature = "desktop")]
 use lan_chat_protocol::{
     BOT_PERSONA_ERROR_MAX_BYTES, BOT_PERSONA_ID_MAX_BYTES, BOT_PERSONA_PROMPT_MAX_BYTES,
-    BotPersona, BotPersonaRef, BotPersonaSummary, E2EE_GROUP_TEXT, JoinUri, LAN_DIRECTORY_PAGE,
-    LAN_HISTORY_PAGES, LAN_ROOM_ROLES, MAX_FRAME_BYTES, Message, ONLINE_BOT_KEY_SYNC,
-    ONLINE_BOT_PERSONA_SYNC, ONLINE_BOT_SETTINGS, ONLINE_CHUNK_BYTES, ONLINE_FILES,
-    ONLINE_GROUP_ATTACHMENTS, ONLINE_GROUP_MANAGEMENT, ONLINE_GROUPS, ONLINE_HISTORY_PAGES,
-    ONLINE_IMAGES, ONLINE_SOCIAL, OnlineBotSettings, OnlineBotSettingsWithKey, RECOVERY_BACKUP,
-    ROOM_PASSWORD,
+    BotPersona, BotPersonaRef, BotPersonaSummary, E2EE_DM_TEXT, E2EE_GROUP_TEXT, JoinUri,
+    LAN_DIRECTORY_PAGE, LAN_HISTORY_PAGES, LAN_ROOM_ROLES, MAX_FRAME_BYTES, Message,
+    ONLINE_BOT_KEY_SYNC, ONLINE_BOT_PERSONA_SYNC, ONLINE_BOT_SETTINGS, ONLINE_CHUNK_BYTES,
+    ONLINE_FILES, ONLINE_GROUP_ATTACHMENTS, ONLINE_GROUP_MANAGEMENT, ONLINE_GROUPS,
+    ONLINE_HISTORY_PAGES, ONLINE_IMAGES, ONLINE_SOCIAL, OnlineBotSettings,
+    OnlineBotSettingsWithKey, RECOVERY_BACKUP, ROOM_PASSWORD,
 };
 #[cfg(feature = "desktop")]
 use ring::digest::{SHA256, digest};
@@ -442,6 +442,103 @@ impl Client {
                 Box::pin(self.reset_e2ee_keys(&session, payload.force_reset)).await?;
                 return Ok(Some(json!({})));
             }
+            "chat.sendPrivate" => {
+                ensure!(
+                    !payload.content.trim().is_empty()
+                        && payload.content.len() <= MAX_FRAME_BYTES,
+                    "消息为空或超过长度上限"
+                );
+                ensure!(
+                    !payload.target_user_code.trim().is_empty(),
+                    "私信对象代码不能为空"
+                );
+                let session = self.active_session()?;
+                let (self_code, peer_title) = {
+                    let state = self.state.lock().expect("client state");
+                    let self_code = state.identity.user_code.clone();
+                    let lower = payload.target_user_code.to_ascii_lowercase();
+                    let title = state
+                        .direct
+                        .get(&lower)
+                        .map(|c| c.title.clone())
+                        .unwrap_or_default();
+                    (self_code, title)
+                };
+                let is_self = !self_code.is_empty()
+                    && self_code.eq_ignore_ascii_case(&payload.target_user_code);
+                let encrypt_dm = session.has(E2EE_DM_TEXT)
+                    && (is_self || !transfers::is_bot_peer(&payload.target_user_code, &peer_title));
+                let message_id = if lan_chat_protocol::is_valid_client_message_id(id) {
+                    id.to_owned()
+                } else {
+                    Uuid::new_v4().to_string()
+                };
+                if encrypt_dm {
+                    let dm_gid = transfers::dm_mls_group_id(&self_code, &payload.target_user_code);
+                    let targets = if is_self {
+                        vec![self_code.to_ascii_lowercase()]
+                    } else {
+                        vec![
+                            self_code.to_ascii_lowercase(),
+                            payload.target_user_code.to_ascii_lowercase(),
+                        ]
+                    };
+                    Box::pin(self.ensure_group_e2ee(
+                        &session.connection,
+                        "",
+                        &dm_gid,
+                        &targets,
+                    ))
+                    .await?;
+                    let crypto_envelope = {
+                        let mut guard = session.connection.crypto.lock().expect("MLS state");
+                        let crypto = guard.as_mut().context("加密组件未就绪")?;
+                        crypto.protect_group_text(&dm_gid, &message_id, &payload.content)?
+                    };
+                    let mut wire = Message {
+                        kind: "private_chat".into(),
+                        message_id: message_id.clone(),
+                        command_id: id.clone(),
+                        room: payload.room.clone(),
+                        target_user_code: payload.target_user_code.clone(),
+                        group_id: payload.group_id.clone(),
+                        content: String::new(),
+                        crypto: Some(crypto_envelope),
+                        ..Message::default()
+                    };
+                    session.connection.send(wire.clone())?;
+                    let mut state = self.state.lock().expect("client state");
+                    state.outgoing.insert(message_id, wire.clone());
+                    wire.username.clone_from(&state.identity.username);
+                    wire.user_code.clone_from(&state.identity.user_code);
+                    wire.content = payload.content;
+                    wire.created_at = now();
+                    wire.delivery_state = "queued".into();
+                    state.add(wire, self.edition, None, false);
+                    self.publish(&state);
+                    return Ok(Some(json!({})));
+                }
+                let mut state = self.state.lock().expect("client state");
+                let mut message = Message {
+                    kind: "private_chat".into(),
+                    message_id: message_id.clone(),
+                    command_id: id.clone(),
+                    room: payload.room,
+                    target_user_code: payload.target_user_code,
+                    group_id: payload.group_id,
+                    content: payload.content,
+                    ..Message::default()
+                };
+                session.connection.send(message.clone())?;
+                state.outgoing.insert(message_id, message.clone());
+                message.username.clone_from(&state.identity.username);
+                message.user_code.clone_from(&state.identity.user_code);
+                message.created_at = now();
+                message.delivery_state = "queued".into();
+                state.add(message, self.edition, None, false);
+                self.publish(&state);
+                return Ok(Some(json!({})));
+            }
             "chat.sendRoom" | "chat.sendGroup" => {
                 ensure!(
                     !payload.content.trim().is_empty() && payload.content.len() <= MAX_FRAME_BYTES,
@@ -769,14 +866,28 @@ impl Client {
                     }
                     "conversation.selectDirect" | "conversation.openPrivate" => {
                         ensure!(!payload.form.user_code.is_empty(), "私信对象代码不能为空");
-                        if self.edition == Edition::Online && kind == "conversation.openPrivate" {
+                        let is_self = !state.identity.user_code.is_empty()
+                            && state
+                                .identity
+                                .user_code
+                                .eq_ignore_ascii_case(&payload.form.user_code);
+                        if self.edition == Edition::Online
+                            && kind == "conversation.openPrivate"
+                            && !is_self
+                        {
                             message.kind = "dm_lookup".into();
                             message.target_user_code = payload.form.user_code;
                             message.command_id = id.clone();
                             delayed = true;
                         } else {
-                            let code = payload.form.user_code;
-                            let name = if payload.display_name.is_empty() {
+                            let code = if is_self {
+                                state.identity.user_code.clone()
+                            } else {
+                                payload.form.user_code
+                            };
+                            let name = if is_self {
+                                state::FILE_HELPER_TITLE
+                            } else if payload.display_name.is_empty() {
                                 &code
                             } else {
                                 &payload.display_name
@@ -908,11 +1019,18 @@ impl Client {
                     "history.search" | "history.searchMore" => {
                         let (local_e2ee_search, ref_key) = {
                             let reference = state.active.as_ref().context("请选择会话")?;
-                            (
-                                session.has(E2EE_GROUP_TEXT)
-                                    && matches!(reference.kind, "room" | "group"),
-                                reference.key(),
-                            )
+                            let is_e2ee_group = session.has(E2EE_GROUP_TEXT)
+                                && matches!(reference.kind, "room" | "group");
+                            let is_e2ee_dm = session.has(E2EE_DM_TEXT)
+                                && reference.kind == "dm"
+                                && (reference
+                                    .user_code
+                                    .eq_ignore_ascii_case(&state.identity.user_code)
+                                    || !transfers::is_bot_peer(
+                                        &reference.user_code,
+                                        &reference.title,
+                                    ));
+                            (is_e2ee_group || is_e2ee_dm, reference.key())
                         };
                         if local_e2ee_search {
                             let append = kind == "history.searchMore";
@@ -976,34 +1094,6 @@ impl Client {
                             state.search_before = None;
                         }
                         state.search_request = track.then(|| (id.clone(), append));
-                        self.publish(&state);
-                        return Ok(Some(json!({})));
-                    }
-                    "chat.sendPrivate" => {
-                        ensure!(
-                            !payload.content.trim().is_empty()
-                                && payload.content.len() <= MAX_FRAME_BYTES,
-                            "消息为空或超过长度上限"
-                        );
-                        message.kind = "private_chat".into();
-                        message.room = payload.room;
-                        message.target_user_code = payload.target_user_code;
-                        message.group_id = payload.group_id;
-                        message.content = payload.content;
-                        let message_id = if lan_chat_protocol::is_valid_client_message_id(id) {
-                            id.to_owned()
-                        } else {
-                            Uuid::new_v4().to_string()
-                        };
-                        message.message_id = message_id.clone();
-                        message.command_id = id.clone();
-                        session.connection.send(message.clone())?;
-                        state.outgoing.insert(message_id, message.clone());
-                        message.username.clone_from(&state.identity.username);
-                        message.user_code.clone_from(&state.identity.user_code);
-                        message.created_at = now();
-                        message.delivery_state = "queued".into();
-                        state.add(message, self.edition, None, false);
                         self.publish(&state);
                         return Ok(Some(json!({})));
                     }

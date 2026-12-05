@@ -1,5 +1,5 @@
 import { memo } from 'react';
-import { Bell, BellOff, Lock, ShieldCheck } from 'lucide-react';
+import { Bell, BellOff, Bot, Lock, MonitorSmartphone, ShieldCheck } from 'lucide-react';
 
 import { Avatar } from '../ui/avatar';
 import { ContextMenu } from '../ui/menu';
@@ -20,10 +20,14 @@ type ConversationRowProps = {
  */
 export const ConversationRow = memo(function ConversationRow({ entry, active, muted = false, onToggleMute, onSelect }: ConversationRowProps) {
   const label = entryLabel(entry);
-  const mls = entry.kind === 'room' ? entry.room.mls : entry.kind === 'dm' && entry.direct.mls;
+  const isSelfDevice = entry.kind === 'dm' && entry.direct.selfDevice === true;
+  const isAiBot = entry.kind === 'dm' && !isSelfDevice && !entry.direct.mls
+    && (/^bot/i.test(entry.direct.userCode) || /\b(ai|bot)\b|机器人/i.test(entry.direct.displayName));
+  const mls = entry.kind === 'room' ? entry.room.mls : entry.kind === 'group' ? entry.group.mls : entry.kind === 'dm' && entry.direct.mls;
   const secondary = entry.kind === 'room'
     ? `${entry.room.memberCount} 人${entry.room.private ? ' · 私有' : ''}`
-    : entry.kind === 'group' ? `${entry.group.memberCount} 人` : `#${entry.direct.userCode}`;
+    : entry.kind === 'group' ? `${entry.group.memberCount} 人`
+    : isSelfDevice ? '跨设备传文件与备忘' : `#${entry.direct.userCode}`;
   const button = (
     <button type="button" aria-label={label} aria-current={active ? 'page' : undefined} onClick={() => onSelect(entry)}
       className={cn('press group flex h-full w-full cursor-pointer items-center gap-2.5 rounded-[6px] px-2 text-left',
@@ -33,6 +37,9 @@ export const ConversationRow = memo(function ConversationRow({ entry, active, mu
         ringClass={active ? 'ring-active' : 'ring-sidebar group-hover:ring-hover'} />
       <span className="flex min-w-0 flex-1 flex-col">
         <span className="flex min-w-0 items-center gap-1">
+          {isSelfDevice && (
+            <span role="img" aria-label="我的设备" title="我的设备 · 文件传输助手" className="inline-flex shrink-0 text-accent-text"><MonitorSmartphone size={14} aria-hidden="true" /></span>
+          )}
           {entry.kind === 'room' && entry.room.private && (
             <span role="img" aria-label="私密频道" title="私密频道" className="inline-flex shrink-0 text-warning"><Lock size={14} aria-hidden="true" /></span>
           )}
@@ -40,6 +47,11 @@ export const ConversationRow = memo(function ConversationRow({ entry, active, mu
           {mls && (
             <span title="端到端加密" aria-label={`${entry.title} 端到端加密`} className="inline-flex shrink-0 text-ink-3">
               <ShieldCheck size={14} aria-hidden="true" />
+            </span>
+          )}
+          {isAiBot && (
+            <span title="AI 对话 · 非加密" aria-label={`${entry.title} AI 对话`} className="inline-flex shrink-0 text-ink-3">
+              <Bot size={14} aria-hidden="true" />
             </span>
           )}
         </span>

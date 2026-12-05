@@ -465,6 +465,81 @@ async fn lan_desktop_hosts_approves_and_transfers_encrypted_attachment() -> Resu
     .await?;
     await_error(&guest_ui, "private channel").await?;
 
+    // End-to-end DM E2EE + File Transfer Helper (self-chat) verification!
+    assert_eq!(owner.state()["e2eeDmText"], true);
+    assert!(
+        owner.state()["directMessages"]
+            .as_array()
+            .unwrap()
+            .first()
+            .is_some_and(|dm| dm["selfDevice"] == true && dm["mls"] == true),
+        "owner snapshot must pin encrypted File Transfer Helper at top of directMessages"
+    );
+    dispatch(
+        &owner,
+        "conversation.selectDirect",
+        json!({"userCode":"Guest1","displayName":"Guest"}),
+    )
+    .await?;
+    dispatch(
+        &guest,
+        "conversation.selectDirect",
+        json!({"userCode":"Owner1","displayName":"Owner"}),
+    )
+    .await?;
+    dispatch(
+        &owner,
+        "chat.sendPrivate",
+        json!({"targetUserCode":"Guest1","content":"端到端加密私聊内容-DM-SECRET"}),
+    )
+    .await?;
+    await_state(&guest, &guest_ui, |state| {
+        state["activeMessages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["content"] == "端到端加密私聊内容-DM-SECRET")
+    })
+    .await;
+    // File Transfer Helper (self-chat) encrypted note!
+    dispatch(
+        &owner,
+        "conversation.selectDirect",
+        json!({"userCode":"Owner1"}),
+    )
+    .await?;
+    dispatch(
+        &owner,
+        "chat.sendPrivate",
+        json!({"targetUserCode":"Owner1","content":"文件传输助手私密备忘-SELF-SECRET"}),
+    )
+    .await?;
+    await_state(&owner, &owner_ui, |state| {
+        state["activeMessages"].as_array().unwrap().iter().any(|row| {
+            row["content"] == "文件传输助手私密备忘-SELF-SECRET"
+                && (row["deliveryState"] == "sent" || row["deliveryState"] == "delivered")
+        })
+    })
+    .await;
+    {
+        let store = rusqlite::Connection::open_with_flags(
+            host_dir.join("chat.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let leaked_plaintext: i64 = store.query_row(
+            "SELECT COUNT(*) FROM chat_messages WHERE content LIKE '%DM-SECRET%' OR content LIKE '%SELF-SECRET%'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(leaked_plaintext, 0, "E2EE DM/self plaintext must never be stored on server");
+        let encrypted_dms: i64 = store.query_row(
+            "SELECT COUNT(*) FROM chat_messages WHERE kind='private' AND content='' AND crypto_json LIKE '%mls-text-v1%'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert!(encrypted_dms >= 2, "both DM and self-chat must persist ciphertext envelopes");
+    }
+
     guest.close().await?;
     dispatch(&owner, "session.disconnect", json!({})).await?;
     {

@@ -21,6 +21,7 @@ export type AppSettings = {
   caretMotion: boolean;
   updateSource: UpdateSource;
   mutedConversations: string[];
+  autoReceiveOwnDevices: boolean;
 };
 
 const STORAGE_KEY = 'lan-chat.settings';
@@ -28,7 +29,7 @@ const SETTINGS_EVENT = 'lan-chat-settings-changed';
 const defaults: AppSettings = {
   showSendTime: true, theme: 'system', accent: 'orange', messageSize: 'medium', bubbleRadius: 'medium',
   newText: 'fade', bubbleMotion: 'fly', scrollMotion: 'smooth', caretMotion: true, updateSource: 'github',
-  mutedConversations: []
+  mutedConversations: [], autoReceiveOwnDevices: false
 };
 const themes: ThemePreference[] = ['system', 'light', 'dark'];
 export const accentPresets: AccentPreset[] = ['blue', 'green', 'violet', 'orange', 'rose'];
@@ -54,7 +55,8 @@ function sanitize(settings: AppSettings): AppSettings {
     updateSource: updateSources.includes(settings.updateSource) ? settings.updateSource : defaults.updateSource,
     mutedConversations: Array.isArray(settings.mutedConversations)
       ? Array.from(new Set(settings.mutedConversations.filter((key): key is string => typeof key === 'string' && key.trim().length > 0)))
-      : defaults.mutedConversations
+      : defaults.mutedConversations,
+    autoReceiveOwnDevices: settings.autoReceiveOwnDevices === true
   };
 }
 

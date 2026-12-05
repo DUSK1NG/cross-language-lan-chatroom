@@ -17,11 +17,13 @@ export function buildEntries(state: BridgeState, filter: ConversationFilter, que
     .map((room) => ({ kind: 'room', key: `room:${room.roomName}`, title: room.roomName, seed: room.roomName, unread: room.unreadCount, room }));
   const dms: ConversationEntry[] = filter === 'rooms' ? [] : state.directMessages
     .filter((direct) => `${direct.displayName} ${direct.userCode}`.toLowerCase().includes(q))
-    .map((direct) => ({ kind: 'dm', key: `dm:${direct.userCode}`, title: direct.displayName, seed: direct.userCode, unread: direct.unreadCount, direct, online: presence.get(direct.userCode) }));
+    .map((direct) => ({ kind: 'dm', key: `dm:${direct.userCode}`, title: direct.displayName, seed: direct.userCode, unread: direct.unreadCount, direct, online: direct.selfDevice ? true : presence.get(direct.userCode) }));
+  const pinnedSelf = dms.filter((entry) => entry.kind === 'dm' && entry.direct.selfDevice);
+  const otherDms = dms.filter((entry) => entry.kind !== 'dm' || !entry.direct.selfDevice);
   const groups: ConversationEntry[] = filter === 'direct' ? [] : (state.groups ?? [])
     .filter((group) => group.name.toLowerCase().includes(q))
     .map((group) => ({ kind: 'group', key: `group:${group.id}`, title: group.name, seed: group.id, unread: group.unreadCount, group }));
-  return [...rooms, ...groups, ...dms];
+  return [...pinnedSelf, ...rooms, ...groups, ...otherDms];
 }
 
 export function isActive(entry: ConversationEntry, active: ConversationRef | undefined): boolean {
