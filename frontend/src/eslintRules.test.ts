@@ -29,7 +29,11 @@ describe('frontend lint boundaries', () => {
     for (const name of ['@tauri-apps/plugin-http', '@tauri-apps/plugin-sql', '@tauri-apps/plugin-fs', 'node:fs', 'tls', 'ws', 'better-sqlite3']) {
       expect(await restrictions('no-restricted-imports', 'src/components/Example.tsx', importFrom(name)), name).toHaveLength(1);
     }
-    expect(await restrictions('no-restricted-imports', 'src/bridge/chatBridge.ts', importFrom('better-sqlite3'))).toHaveLength(1);
+    for (const bridgeFile of ['src/bridge/chatBridge.ts', 'src/app/runtimeBridge.ts']) {
+      for (const name of ['@tauri-apps/plugin-http', '@tauri-apps/plugin-sql', '@tauri-apps/plugin-fs', 'better-sqlite3']) {
+        expect(await restrictions('no-restricted-imports', bridgeFile, importFrom(name)), `${bridgeFile} -> ${name}`).toHaveLength(1);
+      }
+    }
   });
 
   it('keeps direct network calls out of the frontend', async () => {

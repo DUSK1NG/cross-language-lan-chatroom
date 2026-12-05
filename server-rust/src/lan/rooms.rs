@@ -718,4 +718,60 @@ mod tests {
         assert!(hub.clients.contains_key(&owner_id));
         let _ = std::fs::remove_dir_all(root);
     }
+
+    #[test]
+    fn chinese_and_unicode_room_names_are_validated_safely() {
+        let root = std::env::temp_dir().join(format!("lan-hub-cn-room-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut hub = test_hub(&root).unwrap();
+        let id = Uuid::new_v4();
+        let (tx, _rx) = tokio::sync::mpsc::channel(32);
+        let (close_tx, _close_rx) = tokio::sync::oneshot::channel();
+        hub.clients.insert(
+            id,
+            test_peer("Owner", "OWNER1", "owner", LOBBY, tx, close_tx, true),
+        );
+
+        let create = |room: &str| Message {
+            kind: "room_create".into(),
+            room: room.into(),
+            command_id: Uuid::new_v4().to_string(),
+            ..Message::default()
+        };
+
+        for valid in ["产品讨论", "设计-1组", "release_2026"] {
+            hub.create_room(id, &create(valid))
+                .unwrap_or_else(|error| panic!("expected '{valid}' to succeed: {error:#}"));
+            assert!(hub.rooms.contains_key(valid));
+        }
+
+        let too_many_chars = "中".repeat(33);
+        let too_many_bytes = "😀".repeat(25); // 25 chars, 100 UTF-8 bytes (> 96)
+        for invalid in [
+            "",
+            "   ",
+            "产品 讨论",
+            "a/b",
+            "a\\b",
+            "a:b",
+            "a*b",
+            "a?b",
+            "a\"b",
+            "a<b",
+            "a>b",
+            "a|b",
+            "room\nname",
+            " leading",
+            too_many_chars.as_str(),
+            too_many_bytes.as_str(),
+        ] {
+            let err = hub.create_room(id, &create(invalid)).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("Invalid room name"),
+                "expected '{invalid}' to fail with Invalid room name, got {err:#}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

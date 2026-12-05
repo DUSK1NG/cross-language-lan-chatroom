@@ -425,11 +425,16 @@ pub(crate) async fn run(args: Args) -> Result<()> {
 }
 
 fn validate_room_name(name: &str) -> Result<()> {
+    let char_count = name.chars().count();
     ensure!(
-        (1..=32).contains(&name.len())
-            && name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'),
+        name == name.trim()
+            && (1..=32).contains(&char_count)
+            && name.len() <= 96
+            && name.chars().all(|ch| {
+                !ch.is_whitespace()
+                    && !ch.is_control()
+                    && !matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            }),
         Rejected("Invalid room name")
     );
     Ok(())

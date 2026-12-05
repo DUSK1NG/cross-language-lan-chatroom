@@ -195,7 +195,18 @@ function AccountSection({ state, onSignOut }: { state: BridgeState; onSignOut: (
       <Row label="连接状态"><Value>{state.connection.statusText}</Value></Row>
     </Group>
     {state.edition === 'online'
-      ? <div className="flex justify-end"><Button variant="outline" onClick={onSignOut}>退出登录</Button></div>
+      ? (
+        <section aria-label="危险操作" className="flex flex-col gap-2">
+          <h3 className="px-1 text-small font-medium text-danger-text">危险操作</h3>
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-danger-border bg-danger-surface px-4 py-3.5">
+            <span className="flex min-w-0 flex-col">
+              <span className="text-body font-medium text-ink">退出当前账号</span>
+              <small className="text-small text-ink-2">退出后会断开在线连接并返回登录页。</small>
+            </span>
+            <Button variant="danger-outline" onClick={onSignOut}>退出登录</Button>
+          </div>
+        </section>
+      )
       : <p className="px-4 text-small text-ink-2">用户名和用户代码由启动页面管理，断开后可重新选择。</p>}
   </>;
 }

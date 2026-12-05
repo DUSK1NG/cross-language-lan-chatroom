@@ -559,7 +559,8 @@ describe('WorkspacePage', () => {
     fireEvent.click(screen.getByRole('button', { name: '新建频道' }));
     fireEvent.change(screen.getByLabelText('频道名称'), { target: { value: 'bad name' } });
 
-    expect(screen.getByText('只能使用字母、数字和下划线，长度 1-32 位')).toBeInTheDocument();
+    expect(screen.getByLabelText('频道名称')).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.getByText(/支持中文、字母、数字、下划线和连字符/)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '确认新建频道' })).toBeDisabled();
     expect(bridge.commands).toHaveLength(0);
   });
