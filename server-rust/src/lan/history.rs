@@ -40,10 +40,6 @@ impl Hub {
         let mut request = request.clone();
         let (conversation, room_generation, after_id) = if request.private {
             let target = user_code(&request.target_user_code)?;
-            ensure!(
-                peer.identity.code != target,
-                Rejected("Invalid private conversation")
-            );
             let key = conversation(&peer.identity.code, &target);
             request.target_user_code = target;
             request.room.clear();
