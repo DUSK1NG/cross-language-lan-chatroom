@@ -1,8 +1,10 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { usePrefersReducedMotion } from '../lib/motion';
 
 export type ThemePreference = 'system' | 'light' | 'dark';
 export type AccentPreset = 'blue' | 'green' | 'violet' | 'orange' | 'rose';
 export type SizePreference = 'small' | 'medium' | 'large';
+export type MotionPreference = 'system' | 'on' | 'off';
 export type NewTextMotion = 'fade' | 'instant';
 export type BubbleMotion = 'pop' | 'morph' | 'rise' | 'fly';
 export type ScrollMotion = 'smooth' | 'jump';
@@ -15,6 +17,7 @@ export type AppSettings = {
   accent: AccentPreset;
   messageSize: SizePreference;
   bubbleRadius: SizePreference;
+  motionPreference: MotionPreference;
   newText: NewTextMotion;
   bubbleMotion: BubbleMotion;
   scrollMotion: ScrollMotion;
@@ -28,16 +31,36 @@ const STORAGE_KEY = 'lan-chat.settings';
 const SETTINGS_EVENT = 'lan-chat-settings-changed';
 const defaults: AppSettings = {
   showSendTime: true, theme: 'system', accent: 'orange', messageSize: 'medium', bubbleRadius: 'medium',
+  motionPreference: 'system',
   newText: 'fade', bubbleMotion: 'fly', scrollMotion: 'smooth', caretMotion: true, updateSource: 'github',
   mutedConversations: [], autoReceiveOwnDevices: false
 };
 const themes: ThemePreference[] = ['system', 'light', 'dark'];
 export const accentPresets: AccentPreset[] = ['blue', 'green', 'violet', 'orange', 'rose'];
 const sizes: SizePreference[] = ['small', 'medium', 'large'];
+const motionPreferences: MotionPreference[] = ['system', 'on', 'off'];
 const newTextMotions: NewTextMotion[] = ['fade', 'instant'];
 const bubbleMotions: BubbleMotion[] = ['pop', 'morph', 'rise', 'fly'];
 const scrollMotions: ScrollMotion[] = ['smooth', 'jump'];
 const updateSources: UpdateSource[] = ['github', 'mirror'];
+
+/** Resolves whether UI animations/effects should play, allowing explicit in-app override over OS reduced motion. */
+export function resolveEffectiveEffects(
+  preference: MotionPreference,
+  performanceEffectsEnabled: boolean,
+  systemReducedMotion: boolean
+): boolean {
+  if (!performanceEffectsEnabled) return false;
+  if (preference === 'off') return false;
+  if (preference === 'on') return true;
+  return !systemReducedMotion;
+}
+
+/** Reactive effective motion gate shared by App, MessageList, and Settings. */
+export function useResolvedEffects(preference: MotionPreference, performanceEffectsEnabled: boolean): boolean {
+  const reducedMotion = usePrefersReducedMotion();
+  return resolveEffectiveEffects(preference, performanceEffectsEnabled, reducedMotion);
+}
 
 /** Drops unknown values from storage so a hand-edited or older entry cannot break the UI. */
 function sanitize(settings: AppSettings): AppSettings {
@@ -47,6 +70,7 @@ function sanitize(settings: AppSettings): AppSettings {
     accent: accentPresets.includes(settings.accent) ? settings.accent : defaults.accent,
     messageSize: sizes.includes(settings.messageSize) ? settings.messageSize : defaults.messageSize,
     bubbleRadius: sizes.includes(settings.bubbleRadius) ? settings.bubbleRadius : defaults.bubbleRadius,
+    motionPreference: motionPreferences.includes(settings.motionPreference) ? settings.motionPreference : defaults.motionPreference,
     newText: newTextMotions.includes(settings.newText) ? settings.newText : defaults.newText,
     bubbleMotion: bubbleMotions.includes(settings.bubbleMotion) ? settings.bubbleMotion
       : (settings.bubbleMotion as string) === 'grow' ? 'pop' : defaults.bubbleMotion,

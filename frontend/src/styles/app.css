@@ -562,18 +562,24 @@ html[data-bubble-motion='morph'] .message--peer[data-entering='true'] .cirrus-bu
   to { transform: none; opacity: 1; }
 }
 
-html[data-scroll-motion='jump'] .cirrus-history { scroll-behavior: auto; }
+html[data-scroll-motion='jump'] .cirrus-history,
+html[data-effects='off'] .cirrus-history { scroll-behavior: auto; }
 
-/* 服从系统「减弱动态效果」：直接呈现终态，不保留悬空位移或淡出遮挡。 */
-@media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
-    scroll-behavior: auto !important;
-  }
-  :root {
-    --press-scale: 1;
-    --press-icon-scale: 1;
-  }
+/* 统一由应用内解析后的 html[data-effects='off'] 控制减弱动效：
+   移除空间位移、缩放与入场动画并干净直达终态，避免使用裸 @media (prefers-reduced-motion: reduce)
+   加 0.01ms !important 锁死用户在设置页手动开启「始终开启」。 */
+html[data-effects='off'] .view-enter,
+html[data-effects='off'] .menu-surface[data-state='open'],
+html[data-effects='off'] .menu-surface[data-state='closed'],
+html[data-effects='off'] .message[data-entering='true'] .cirrus-bubble,
+html[data-effects='off'] .message[data-entering='true'] .message-content,
+html[data-effects='off'] .message[data-entering='true'] .cirrus-word {
+  animation: none;
+}
+html[data-effects='off'] .conversation-filter::before,
+html[data-effects='off'] .chat-search-field,
+html[data-effects='off'] .chat-search-toggle > svg,
+html[data-effects='off'] .input-motion-overlay[data-caret='true'] .input-motion-caret,
+html[data-effects='off'] .cirrus-bubble {
+  transition: none;
 }

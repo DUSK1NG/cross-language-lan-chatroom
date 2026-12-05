@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createFakeBridge } from '../../bridge/chatBridge';
 import type { BridgeState, MessageItem as MessageItemData } from '../../bridge/types';
+import { getAppSettings, saveAppSettings } from '../../state/appSettings';
 import { MessageList } from './MessageList';
 
 const baseState: BridgeState = {
@@ -106,6 +107,28 @@ describe('MessageList', () => {
       expect(timeline.scrollTop).toBe(1000);
       expect(scrollToSpy).not.toHaveBeenCalledWith(expect.objectContaining({ behavior: 'smooth' }));
     } finally {
+      media.mockRestore();
+    }
+  });
+
+  it('restores entry animation when motionPreference is explicitly set to on despite OS prefers-reduced-motion', () => {
+    const matchMedia = window.matchMedia.bind(window);
+    const media = vi.spyOn(window, 'matchMedia').mockImplementation((query) => ({
+      ...matchMedia(query), matches: query === '(prefers-reduced-motion: reduce)'
+    }));
+    const previous = getAppSettings();
+    try {
+      saveAppSettings({ ...previous, motionPreference: 'on' });
+      document.documentElement.dataset.effects = 'on';
+      const first = withMessages([receivedMessage('old')]);
+      const bridge = createFakeBridge(first);
+      const { rerender } = render(<MessageList bridge={bridge} state={first} />);
+
+      rerender(<MessageList bridge={bridge} state={withMessages([...first.activeMessages, receivedMessage('new')])} />);
+      expect(screen.getByTestId('message-new')).toHaveAttribute('data-entering', 'true');
+    } finally {
+      delete document.documentElement.dataset.effects;
+      saveAppSettings(previous);
       media.mockRestore();
     }
   });

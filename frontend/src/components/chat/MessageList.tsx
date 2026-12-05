@@ -7,8 +7,8 @@ import { createCommand } from '../../bridge/chatBridge';
 import type { BridgeState, ChatBridgeClient, MessageItem } from '../../bridge/types';
 import { groupPositions, isRenderable, messageDate } from '../../lib/messageGroups';
 import { cn } from '../../lib/cn';
-import { ease, scaled, usePrefersReducedMotion } from '../../lib/motion';
-import { useAppSettings } from '../../state/appSettings';
+import { ease, scaled } from '../../lib/motion';
+import { useAppSettings, useResolvedEffects } from '../../state/appSettings';
 import { Button } from '../ui/button';
 import { EmptyState, Skeleton } from '../ui/states';
 import { toast } from '../ui/toast';
@@ -137,8 +137,7 @@ function observeClientRect(instance: Virtualizer<HTMLDivElement, Element>, callb
  */
 export function MessageList({ state, bridge, onQuote, canRecall, entryUnread = 0, sendAnchor, onShowJoinQr }: MessageListProps) {
   const settings = useAppSettings();
-  const reducedMotion = usePrefersReducedMotion();
-  const effectsEnabled = state.performance?.effectsEnabled !== false && !reducedMotion;
+  const effectsEnabled = useResolvedEffects(settings.motionPreference, state.performance?.effectsEnabled !== false);
   const smooth = settings.scrollMotion === 'smooth' && effectsEnabled;
   const key = conversationKey(state);
   const isGroupChat = state.navigation.activeConversation?.kind !== 'dm';

@@ -87,9 +87,6 @@ export function EmojiPopover({ onSelect, onClose, theme }: EmojiPopoverProps) {
           from { opacity: 0.65; transform: scaleX(0.75); }
           to { opacity: 1; transform: scaleX(1); }
         }
-        @media (prefers-reduced-motion: reduce) {
-          #nav button[aria-selected='true']::after { animation: none; }
-        }
       `;
       const shadow = picker.shadowRoot;
       if (!shadow) throw new Error('Emoji picker did not create its shadow root');

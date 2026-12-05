@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { getAppSettings, saveAppSettings, toggleConversationMuted } from './appSettings';
+import { getAppSettings, resolveEffectiveEffects, saveAppSettings, toggleConversationMuted } from './appSettings';
 
 describe('update source setting', () => {
   beforeEach(() => localStorage.clear());
@@ -38,5 +38,22 @@ describe('update source setting', () => {
 
     localStorage.setItem('lan-chat.settings', JSON.stringify({ autoReceiveOwnDevices: 'yes' }));
     expect(getAppSettings().autoReceiveOwnDevices).toBe(false);
+  });
+
+  it('persists 3-way motionPreference and resolves effective effects against OS reduced motion', () => {
+    expect(getAppSettings().motionPreference).toBe('system');
+    saveAppSettings({ ...getAppSettings(), motionPreference: 'on' });
+    expect(getAppSettings().motionPreference).toBe('on');
+    saveAppSettings({ ...getAppSettings(), motionPreference: 'off' });
+    expect(getAppSettings().motionPreference).toBe('off');
+
+    localStorage.setItem('lan-chat.settings', JSON.stringify({ motionPreference: 'invalid' }));
+    expect(getAppSettings().motionPreference).toBe('system');
+
+    expect(resolveEffectiveEffects('system', true, false)).toBe(true);
+    expect(resolveEffectiveEffects('system', true, true)).toBe(false);
+    expect(resolveEffectiveEffects('on', true, true)).toBe(true);
+    expect(resolveEffectiveEffects('on', false, true)).toBe(false);
+    expect(resolveEffectiveEffects('off', true, false)).toBe(false);
   });
 });
