@@ -17,7 +17,7 @@ pub fn edition_display_name(edition: Edition) -> &'static str {
     }
 }
 
-/// Resolves the per-edition data directory under `%LOCALAPPDATA%\DUSK1NG\` (or platform equivalent).
+/// Resolves the per-edition data directory under the caller-provided local app data base directory.
 /// For the Online edition (rebranded from `LAN Chat Online` to `LetsChat`), smoothly migrates any
 /// legacy data directory without ever deleting user data on failure or overwriting newer files.
 pub fn resolve_edition_data_dir(base: &Path, edition: Edition) -> Result<PathBuf> {
