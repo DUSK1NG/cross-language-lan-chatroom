@@ -98,7 +98,7 @@ state_directory="${state_directory%/}"
 cat <<EOF
 [Unit]
 Description=LAN Chat online server ($service)
-Documentation=https://github.com/DUSK1NG/cross-language-lan-chatroom
+Documentation=https://github.com/DUSK1NG/LetsChat
 After=network-online.target
 Wants=network-online.target
 

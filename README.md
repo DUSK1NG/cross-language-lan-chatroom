@@ -4,8 +4,8 @@
   <img src="assets/brand/lchat-wordmark.svg" alt="LChat Wordmark" height="44" />
 </p>
 
-[![CI](https://github.com/DUSK1NG/cross-language-lan-chatroom/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/DUSK1NG/cross-language-lan-chatroom/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/DUSK1NG/cross-language-lan-chatroom?label=release)](https://github.com/DUSK1NG/cross-language-lan-chatroom/releases/latest)
+[![CI](https://github.com/DUSK1NG/LetsChat/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/DUSK1NG/LetsChat/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/DUSK1NG/LetsChat?label=release)](https://github.com/DUSK1NG/LetsChat/releases/latest)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Android-4a4a4a)
 
 **LetsChat**（原 `LANChat Online`）是一个自托管加密聊天工具，提供桌面端（Windows）与手机端（Android），不依赖任何第三方云服务：
@@ -56,14 +56,14 @@
 
 ## 下载与安装
 
-到 [Releases](https://github.com/DUSK1NG/cross-language-lan-chatroom/releases/latest) 下载：
+到 [Releases](https://github.com/DUSK1NG/LetsChat/releases/latest) 下载：
 
 | 文件 | 说明 |
 | --- | --- |
-| [LANChat-Setup-x64.exe](https://github.com/DUSK1NG/cross-language-lan-chatroom/releases/latest/download/LANChat-Setup-x64.exe) | 局域网版安装包 |
-| [LANChat-Online-Setup-x64.exe](https://github.com/DUSK1NG/cross-language-lan-chatroom/releases/latest/download/LANChat-Online-Setup-x64.exe) | 在线版安装包 |
-| [LANChat-Android-arm64.apk](https://github.com/DUSK1NG/cross-language-lan-chatroom/releases/latest/download/LANChat-Android-arm64.apk) | Android 手机版（支持在线版与局域网模式） |
-| [SHA256SUMS](https://github.com/DUSK1NG/cross-language-lan-chatroom/releases/latest/download/SHA256SUMS) | 所有文件的校验码，用来确认下载没被改过 |
+| [LANChat-Setup-x64.exe](https://github.com/DUSK1NG/LetsChat/releases/latest/download/LANChat-Setup-x64.exe) | 局域网版安装包 |
+| [LANChat-Online-Setup-x64.exe](https://github.com/DUSK1NG/LetsChat/releases/latest/download/LANChat-Online-Setup-x64.exe) | 在线版安装包 |
+| [LANChat-Android-arm64.apk](https://github.com/DUSK1NG/LetsChat/releases/latest/download/LANChat-Android-arm64.apk) | Android 手机版（支持在线版与局域网模式） |
+| [SHA256SUMS](https://github.com/DUSK1NG/LetsChat/releases/latest/download/SHA256SUMS) | 所有文件的校验码，用来确认下载没被改过 |
 
 系统要求：Windows 10 或 11（64 位），并安装 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)（Windows 11 自带）。两个桌面版本可以同时装。
 

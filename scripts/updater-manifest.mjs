@@ -2,7 +2,7 @@
 // download links. `make-updater-manifest.mjs` reads files and runs PowerShell; this module only
 // turns values into values, so it can be tested without a release directory.
 
-export const REPOSITORY = 'DUSK1NG/cross-language-lan-chatroom';
+export const REPOSITORY = 'DUSK1NG/LetsChat';
 
 /** Prefix mirror: `<prefix><official https URL>`. Override with `LETSCHAT_MIRROR_PREFIX`. */
 export const DEFAULT_MIRROR_PREFIX = 'https://dl.dusk1ng.dev/';

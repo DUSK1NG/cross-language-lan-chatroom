@@ -92,7 +92,7 @@ cargo run --locked -p lan-chat-release-verify -- verify `
 
 ```powershell
 git rev-parse HEAD
-gh api repos/DUSK1NG/cross-language-lan-chatroom/commits/$(git rev-parse HEAD)/check-runs --jq '.check_runs[] | [.name,.conclusion] | @tsv'
+gh api repos/DUSK1NG/LetsChat/commits/$(git rev-parse HEAD)/check-runs --jq '.check_runs[] | [.name,.conclusion] | @tsv'
 ```
 
 `Rust LAN and online server`、`React frontend`、`Windows desktop host` 和 `Windows source launcher` 全部为 `success` 才继续。

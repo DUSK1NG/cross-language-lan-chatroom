@@ -101,7 +101,7 @@ cargo run --locked -p lan-chat-release-verify -- verify `
 
 | 场景 | 结果 |
 | --- | --- |
-| S0 干净 CI | [四项检查通过](https://github.com/DUSK1NG/cross-language-lan-chatroom/actions/runs/45168616334) |
+| S0 干净 CI | [四项检查通过](https://github.com/DUSK1NG/LetsChat/actions/runs/45168616334) |
 | 本机编译与回归 | 工作区测试和 Clippy、前端 188 项、版本校验 4 项、TLS 11 项通过。LAN ZIP 启动检查和 Inno Setup 编译通过 |
 | 心跳与历史搜索 | 应用层心跳超时、重新审批、旧连接兼容、中文短词与长词、分页、撤回后搜索、FTS 回退及修复均通过。以 1.3 建立的 10,000 条测试消息迁移后行数一致，迁移及启动约 0.11 秒，库从 3.35 MB 增至 4.57 MB |
 | 房间权限与兼容 | 旧密码房迁移、重启后的密码与权限、再次审批、同名重建及数据库写失败用例通过。实际 1.3 与 1.4 Windows 客户端在同机通过双向 TLS、发消息和历史搜索 |
@@ -121,7 +121,7 @@ cargo run --locked -p lan-chat-release-verify -- verify `
 | 本地 Windows 包 | 两版 ZIP 启动检查和 Inno Setup 编译通过。标准安装的注册项与快捷方式写入收到 Windows 拒绝访问，本轮采用隔离验收 |
 | 隔离签名更新 | 两版使用独立测试签名完成 1.4.0 到 1.4.1 的 HTTPS 下载、退出、覆盖安装、自动启动和卸载，设置保留。拒绝另一版资产、另一版签名和版本不符。两版 RC 与稳定更新清单均成功生成 |
 | Android APK | `dev.dusk1ng.lanchat` 0.4.0 / 16，ARM64，APK v2 签名校验通过，签名证书与原 0.3.3 本地调试 APK 一致 |
-| 候选 CI 与交付 | `1c3ca6d` 的五项干净 CI 全部通过。GitHub 草稿资产仅含经过文件清单验证的无数据 LAN 便携 ZIP。[候选 CI](https://github.com/DUSK1NG/cross-language-lan-chatroom/actions/runs/45328095138) · [局域网便携版草稿](https://github.com/DUSK1NG/cross-language-lan-chatroom/releases/tag/untagged-6e6a970c9066964acb15) |
+| 候选 CI 与交付 | `1c3ca6d` 的五项干净 CI 全部通过。GitHub 草稿资产仅含经过文件清单验证的无数据 LAN 便携 ZIP。[候选 CI](https://github.com/DUSK1NG/LetsChat/actions/runs/45328095138) · [局域网便携版草稿](https://github.com/DUSK1NG/LetsChat/releases/tag/untagged-6e6a970c9066964acb15) |
 
 ## Android 真机补充验收
 

@@ -134,7 +134,7 @@ describe('android manifest', () => {
 
   it('describes the APK for the android-arm64 target with both download links', () => {
     const manifest = buildAndroidManifest(android);
-    const official = 'https://github.com/DUSK1NG/cross-language-lan-chatroom/releases/download/v1.4.9/LANChat-Android-arm64.apk';
+    const official = 'https://github.com/DUSK1NG/LetsChat/releases/download/v1.4.9/LANChat-Android-arm64.apk';
     const platform = manifest.platforms['android-arm64'];
 
     assert.deepEqual(Object.keys(manifest.platforms), ['android-arm64']);
@@ -177,7 +177,7 @@ describe('v2.0.0 LetsChat release notes and official/mirror manifests', () => {
       keyId: '0123456789abcdef',
       now: new Date('2026-12-05T00:00:00Z')
     });
-    const officialOnline = 'https://github.com/DUSK1NG/cross-language-lan-chatroom/releases/download/v2.0.0/LANChat-Online-Setup-x64.exe';
+    const officialOnline = 'https://github.com/DUSK1NG/LetsChat/releases/download/v2.0.0/LANChat-Online-Setup-x64.exe';
     assert.equal(online.platforms['windows-x86_64-online'].url, officialOnline);
     assert.equal(online.platforms['windows-x86_64-online'].mirror_url, `${DEFAULT_MIRROR_PREFIX}${officialOnline}`);
 
@@ -192,7 +192,7 @@ describe('v2.0.0 LetsChat release notes and official/mirror manifests', () => {
       keyId: '0123456789abcdef',
       now: new Date('2026-12-05T00:00:00Z')
     });
-    const officialLan = 'https://github.com/DUSK1NG/cross-language-lan-chatroom/releases/download/v2.0.0/LANChat-Setup-x64.exe';
+    const officialLan = 'https://github.com/DUSK1NG/LetsChat/releases/download/v2.0.0/LANChat-Setup-x64.exe';
     assert.equal(lan.platforms['windows-x86_64-lan'].url, officialLan);
     assert.equal(lan.platforms['windows-x86_64-lan'].mirror_url, `${DEFAULT_MIRROR_PREFIX}${officialLan}`);
   });

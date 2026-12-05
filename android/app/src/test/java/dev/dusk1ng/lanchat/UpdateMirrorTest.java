@@ -13,9 +13,9 @@ import java.net.URI;
 /** The same rules as the desktop updater's mirror module: a mirror is only a transport. */
 public class UpdateMirrorTest {
     private static final URI OFFICIAL = URI.create(
-            "https://github.com/DUSK1NG/cross-language-lan-chatroom/releases/download/v1.5.0/LANChat-Android-arm64.apk");
+            "https://github.com/DUSK1NG/LetsChat/releases/download/v1.5.0/LANChat-Android-arm64.apk");
     private static final URI CHANNEL = URI.create(
-            "https://github.com/DUSK1NG/cross-language-lan-chatroom/releases/latest/download/latest-android.json");
+            "https://github.com/DUSK1NG/LetsChat/releases/latest/download/latest-android.json");
 
     @Test
     public void sourceNamesAreExact() throws IOException {

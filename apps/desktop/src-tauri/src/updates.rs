@@ -45,12 +45,12 @@ const ZIP: &str = if cfg!(feature = "online") {
     "LANChat-Desktop-Windows-x64.zip"
 };
 const CHANNEL: &str = if cfg!(feature = "online") {
-    "https://github.com/DUSK1NG/cross-language-lan-chatroom/releases/latest/download/latest-online.json"
+    "https://github.com/DUSK1NG/LetsChat/releases/latest/download/latest-online.json"
 } else {
-    "https://github.com/DUSK1NG/cross-language-lan-chatroom/releases/latest/download/latest-lan.json"
+    "https://github.com/DUSK1NG/LetsChat/releases/latest/download/latest-lan.json"
 };
 const LEGACY_CHANNEL_FALLBACK: Option<&str> = if cfg!(feature = "online") {
-    Some("https://github.com/DUSK1NG/cross-language-lan-chatroom/releases/latest/download/latest-online.json")
+    Some("https://github.com/DUSK1NG/LetsChat/releases/latest/download/latest-online.json")
 } else {
     None
 };
@@ -453,7 +453,7 @@ mod tests {
         assert!(is_accepted_installer(INSTALLER));
         assert!(!is_accepted_installer("Evil-Setup-x64.exe"));
 
-        let custom = "https://github.com/DUSK1NG/cross-language-lan-chatroom/releases/latest/download/latest-letschat.json";
+        let custom = "https://github.com/DUSK1NG/LetsChat/releases/latest/download/latest-letschat.json";
         let fallback_candidates = manifest_channel_candidates(Some(custom)).unwrap();
         assert_eq!(fallback_candidates[0].as_str(), custom);
         if cfg!(feature = "online") {

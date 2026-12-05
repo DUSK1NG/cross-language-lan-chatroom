@@ -108,7 +108,7 @@ mod tests {
 
     fn official() -> Url {
         Url::parse(
-            "https://github.com/DUSK1NG/cross-language-lan-chatroom/releases/download/v1.5.0/LANChat-Setup-x64.exe",
+            "https://github.com/DUSK1NG/LetsChat/releases/download/v1.5.0/LANChat-Setup-x64.exe",
         )
         .unwrap()
     }
@@ -186,7 +186,7 @@ mod tests {
         // Sibling files (the signed statement) resolve beside the installer on the mirror too.
         assert_eq!(
             url.join("release-lan.json").unwrap().as_str(),
-            "https://dl.dusk1ng.dev/https://github.com/DUSK1NG/cross-language-lan-chatroom/releases/download/v1.5.0/release-lan.json"
+            "https://dl.dusk1ng.dev/https://github.com/DUSK1NG/LetsChat/releases/download/v1.5.0/release-lan.json"
         );
     }
 
