@@ -1,11 +1,12 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { effectsDisabled, scaled, setMotionScale } from './motion';
+import { effectsDisabled, prefersReducedMotion, scaled, setMotionScale } from './motion';
 
 describe('motion gate', () => {
   afterEach(() => {
     delete document.documentElement.dataset.effects;
     setMotionScale(undefined);
+    vi.restoreAllMocks();
   });
 
   it('reports motion as allowed while the effects gate is unset', () => {
@@ -15,6 +16,17 @@ describe('motion gate', () => {
 
   it('blocks motion and zeroes durations when data-effects is off', () => {
     document.documentElement.dataset.effects = 'off';
+    expect(effectsDisabled()).toBe(true);
+    expect(scaled(0.2)).toBe(0);
+  });
+
+  it('honors OS prefers-reduced-motion: reduce by disabling motion and zeroing durations', () => {
+    const original = window.matchMedia.bind(window);
+    vi.spyOn(window, 'matchMedia').mockImplementation((query) => ({
+      ...original(query),
+      matches: query === '(prefers-reduced-motion: reduce)'
+    }));
+    expect(prefersReducedMotion()).toBe(true);
     expect(effectsDisabled()).toBe(true);
     expect(scaled(0.2)).toBe(0);
   });

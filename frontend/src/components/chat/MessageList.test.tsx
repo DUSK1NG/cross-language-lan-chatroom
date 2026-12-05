@@ -66,9 +66,29 @@ describe('MessageList', () => {
     expect(screen.getByTestId('message-new-1')).toHaveAttribute('data-entering', 'true');
   });
 
-  it('uses the configured smooth scrolling when following a new message', () => {
+  it('uses a single smooth glide without conflicting native scrollTo and stops on user wheel or pointerdown', () => {
+    const first = withMessages([receivedMessage('old')]);
+    const bridge = createFakeBridge(first);
+    const { rerender } = render(<MessageList bridge={bridge} state={first} />);
+    const timeline = screen.getByTestId('message-timeline');
+    setScrollableGeometry(timeline, 780);
+    const scrollToSpy = vi.spyOn(timeline, 'scrollTo');
+
+    rerender(<MessageList bridge={bridge} state={withMessages([...first.activeMessages, receivedMessage('new')])} />);
+    expect(scrollToSpy).not.toHaveBeenCalledWith(expect.objectContaining({ behavior: 'smooth' }));
+
+    // Interrupt immediately with user wheel & pointerdown (scrollbar drag)
+    timeline.scrollTop = 320;
+    fireEvent.wheel(timeline);
+    fireEvent.pointerDown(timeline);
+    fireEvent.scroll(timeline);
+    expect(timeline.scrollTop).toBe(320);
+    expect(screen.getByRole('button', { name: '回到底部' })).toBeInTheDocument();
+  });
+
+  it('honors prefers-reduced-motion by jumping directly without smooth glide or entry animations', () => {
     const matchMedia = window.matchMedia.bind(window);
-    const media = vi.spyOn(window, 'matchMedia').mockImplementation(query => ({
+    const media = vi.spyOn(window, 'matchMedia').mockImplementation((query) => ({
       ...matchMedia(query), matches: query === '(prefers-reduced-motion: reduce)'
     }));
     try {
@@ -76,11 +96,15 @@ describe('MessageList', () => {
       const bridge = createFakeBridge(first);
       const { rerender } = render(<MessageList bridge={bridge} state={first} />);
       const timeline = screen.getByTestId('message-timeline');
-      setScrollableGeometry(timeline, 800);
-      const scroll = vi.spyOn(timeline, 'scrollTo');
+      const scrollToSpy = vi.spyOn(timeline, 'scrollTo');
+
       rerender(<MessageList bridge={bridge} state={withMessages([...first.activeMessages, receivedMessage('new')])} />);
+      expect(screen.getByTestId('message-new')).not.toHaveAttribute('data-entering');
+
+      setScrollableGeometry(timeline, 800);
+      rerender(<MessageList bridge={bridge} state={withMessages([...first.activeMessages, receivedMessage('new'), receivedMessage('newer')])} />);
       expect(timeline.scrollTop).toBe(1000);
-      expect(scroll).toHaveBeenCalledWith({ top: 1000, behavior: 'smooth' });
+      expect(scrollToSpy).not.toHaveBeenCalledWith(expect.objectContaining({ behavior: 'smooth' }));
     } finally {
       media.mockRestore();
     }
@@ -225,5 +249,48 @@ describe('MessageList', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('shows an empty-room welcome guide card with large tabular join code and QR trigger for the host', () => {
+    const onShowJoinQr = vi.fn();
+    const hostState: BridgeState = {
+      ...baseState,
+      identity: { ...baseState.identity, admin: true },
+      joinCode: { code: '4829', secondsLeft: 180, open: true, manualApproval: false }
+    };
+    const bridge = createFakeBridge(hostState);
+    render(<MessageList bridge={bridge} state={hostState} onShowJoinQr={onShowJoinQr} />);
+
+    const card = screen.getByTestId('empty-room-welcome');
+    expect(card).toHaveTextContent('4829');
+    expect(card.querySelector('.tabular-nums')).not.toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '复制入房码' }));
+    expect(bridge.commands).toContainEqual(expect.objectContaining({ type: 'message.copy', payload: { text: '4829' } }));
+    fireEvent.click(screen.getByRole('button', { name: '显示二维码' }));
+    expect(onShowJoinQr).toHaveBeenCalledOnce();
+  });
+
+  it('keeps the final room, unread divider and scroll state accurate after rapid room switches', () => {
+    const roomA = withMessages([receivedMessage('a1')]);
+    const roomB: BridgeState = {
+      ...baseState,
+      navigation: { page: 'workspace', activeConversation: { kind: 'room', id: 'design', title: 'design' } },
+      activeMessages: [receivedMessage('b1'), receivedMessage('b2')]
+    };
+    const roomC: BridgeState = {
+      ...baseState,
+      navigation: { page: 'workspace', activeConversation: { kind: 'room', id: '产品讨论', title: '产品讨论' } },
+      activeMessages: [receivedMessage('c1'), receivedMessage('c2'), receivedMessage('c3')]
+    };
+    const bridge = createFakeBridge(roomA);
+    const { rerender } = render(<MessageList bridge={bridge} state={roomA} entryUnread={0} />);
+    rerender(<MessageList bridge={bridge} state={roomB} entryUnread={1} />);
+    rerender(<MessageList bridge={bridge} state={roomC} entryUnread={2} />);
+
+    expect(screen.getByTestId('message-c1')).toBeInTheDocument();
+    expect(screen.queryByTestId('message-a1')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('message-b1')).not.toBeInTheDocument();
+    expect(screen.getByRole('separator', { name: '以下为新消息' }).nextElementSibling).toBe(screen.getByTestId('message-c2'));
+    expect(document.querySelector('[data-entering]')).toBeNull();
   });
 });

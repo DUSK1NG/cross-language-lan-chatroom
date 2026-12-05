@@ -1,14 +1,17 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { useVirtualizer, type Virtualizer } from '@tanstack/react-virtual';
-import { animate, AnimatePresence, motion, type AnimationPlaybackControls } from 'framer-motion';
-import { ChevronDown, MessageCircle } from 'lucide-react';
+import { animate, AnimatePresence, motion, MotionGlobalConfig, type AnimationPlaybackControls } from 'framer-motion';
+import { ChevronDown, Copy, MessageCircle, QrCode } from 'lucide-react';
 
+import { createCommand } from '../../bridge/chatBridge';
 import type { BridgeState, ChatBridgeClient, MessageItem } from '../../bridge/types';
 import { groupPositions, isRenderable, messageDate } from '../../lib/messageGroups';
 import { cn } from '../../lib/cn';
-import { ease, scaled } from '../../lib/motion';
+import { ease, scaled, usePrefersReducedMotion } from '../../lib/motion';
 import { useAppSettings } from '../../state/appSettings';
+import { Button } from '../ui/button';
 import { EmptyState, Skeleton } from '../ui/states';
+import { toast } from '../ui/toast';
 import { MessageBubble, parseQuote } from './MessageBubble';
 
 const bottomThresholdPx = 32;
@@ -16,23 +19,73 @@ const estimatedRowPx = 54;
 const highlightMs = 1000;
 const enterMs = 1020;
 
-const glides = new WeakMap<HTMLElement, AnimationPlaybackControls>();
-/** Browser smooth scrolling is a short fixed ease; this glide is slower and tracks rows that are still growing. */
-function glideToBottom(element: HTMLElement) {
+type ActiveGlide = { stop: () => void };
+const glides = new WeakMap<HTMLElement, ActiveGlide>();
+
+function cancelGlide(element: HTMLElement | null) {
+  if (!element) return;
   glides.get(element)?.stop();
+  glides.delete(element);
+}
+
+/**
+ * Single smooth-scroll controller (no competing native scrollTo smooth animation).
+ * Interrupts immediately on wheel, touchstart, pointerdown (scrollbar drag), or upward keys.
+ */
+function glideToBottom(element: HTMLElement, onInterrupt: () => void, onSettled: () => void) {
+  cancelGlide(element);
   const from = element.scrollTop;
-  if (element.scrollHeight - element.clientHeight - from < 2) return;
-  const cancel = () => glides.get(element)?.stop();
-  element.addEventListener('wheel', cancel, { once: true, passive: true });
-  element.addEventListener('touchstart', cancel, { once: true, passive: true });
-  glides.set(element, animate(0, 1, {
-    duration: scaled(0.62), ease: [0.16, 1, 0.3, 1],
+  const maxScrollTop = Math.max(0, element.scrollHeight - element.clientHeight);
+  const glideDuration = scaled(0.5);
+  if (maxScrollTop - from < 2 || MotionGlobalConfig.skipAnimations || glideDuration <= 0) {
+    element.scrollTop = element.scrollHeight;
+    onSettled();
+    return;
+  }
+  let finished = false;
+  let controls: AnimationPlaybackControls | null = null;
+  const detach = () => {
+    element.removeEventListener('wheel', interrupt);
+    element.removeEventListener('touchstart', interrupt);
+    element.removeEventListener('pointerdown', interrupt);
+    element.removeEventListener('keydown', onKeyDown);
+  };
+  const stop = () => {
+    if (finished) return;
+    finished = true;
+    detach();
+    controls?.stop();
+    glides.delete(element);
+  };
+  const interrupt = () => {
+    stop();
+    onInterrupt();
+  };
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (event.key === 'PageUp' || event.key === 'ArrowUp' || event.key === 'Home' || event.key === ' ') {
+      interrupt();
+    }
+  };
+  element.addEventListener('wheel', interrupt, { once: true, passive: true });
+  element.addEventListener('touchstart', interrupt, { once: true, passive: true });
+  element.addEventListener('pointerdown', interrupt, { once: true, passive: true });
+  element.addEventListener('keydown', onKeyDown, { passive: true });
+  glides.set(element, { stop });
+  controls = animate(0, 1, {
+    duration: glideDuration, ease: [0.16, 1, 0.3, 1],
     onUpdate: (t) => {
-      const target = element.scrollHeight - element.clientHeight;
-      element.scrollTop = from + (target - from) * t;
+      if (finished) return;
+      const target = Math.max(0, element.scrollHeight - element.clientHeight);
+      element.scrollTop = t >= 1 ? element.scrollHeight : from + (target - from) * t;
     },
-    onComplete: () => { element.removeEventListener('wheel', cancel); element.removeEventListener('touchstart', cancel); }
-  }));
+    onComplete: () => {
+      if (finished) return;
+      finished = true;
+      detach();
+      glides.delete(element);
+      onSettled();
+    }
+  });
 }
 
 type RowPosition = { element: HTMLElement; top: number; messageTop: number; left: number; width: number };
@@ -46,6 +99,7 @@ type MessageListProps = {
   /** Unread count the conversation had when it was opened: draws 以下为新消息 and scrolls there (spec §5). */
   entryUnread?: number;
   sendAnchor?: RefObject<HTMLFormElement | null>;
+  onShowJoinQr?: () => void;
 };
 
 export function conversationKey(state: BridgeState) {
@@ -81,9 +135,10 @@ function observeClientRect(instance: Virtualizer<HTMLDivElement, Element>, callb
  * - 以下为新消息 marks where unread starts (on entry) or what arrived while scrolled up
  * - only messages appended after the first snapshot animate in; history never does
  */
-export function MessageList({ state, bridge, onQuote, canRecall, entryUnread = 0, sendAnchor }: MessageListProps) {
+export function MessageList({ state, bridge, onQuote, canRecall, entryUnread = 0, sendAnchor, onShowJoinQr }: MessageListProps) {
   const settings = useAppSettings();
-  const effectsEnabled = state.performance?.effectsEnabled !== false;
+  const reducedMotion = usePrefersReducedMotion();
+  const effectsEnabled = state.performance?.effectsEnabled !== false && !reducedMotion;
   const smooth = settings.scrollMotion === 'smooth' && effectsEnabled;
   const key = conversationKey(state);
   const isGroupChat = state.navigation.activeConversation?.kind !== 'dm';
@@ -141,14 +196,26 @@ export function MessageList({ state, bridge, onQuote, canRecall, entryUnread = 0
   const scrollToBottom = useCallback(() => {
     const element = scrollRef.current;
     if (!element) return;
-    followingBottomRef.current = smooth && element.scrollTop < element.scrollHeight - element.clientHeight;
     if (smooth) {
-      element.scrollTo({ top: element.scrollHeight, behavior: 'smooth' });
-      glideToBottom(element);
-    } else element.scrollTop = element.scrollHeight;
+      followingBottomRef.current = element.scrollTop < element.scrollHeight - element.clientHeight;
+      markBottom(true);
+      glideToBottom(
+        element,
+        () => {
+          followingBottomRef.current = false;
+          const distance = element.scrollHeight - element.clientHeight - element.scrollTop;
+          if (distance > bottomThresholdPx) markBottom(false);
+        },
+        () => { followingBottomRef.current = false; }
+      );
+      return;
+    }
+    cancelGlide(element);
+    followingBottomRef.current = false;
+    element.scrollTop = element.scrollHeight;
     markBottom(true);
     // Dynamic row heights settle after paint; pin to the bottom once more (instant mode only).
-    if (!smooth) requestAnimationFrame(() => { if (atBottomRef.current && scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight; });
+    requestAnimationFrame(() => { if (atBottomRef.current && scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight; });
   }, [markBottom, smooth]);
 
   const scrollToMessage = useCallback((messageId: string, align: 'start' | 'center' = 'center') => {
@@ -166,10 +233,11 @@ export function MessageList({ state, bridge, onQuote, canRecall, entryUnread = 0
     wasSmoothRef.current = smooth;
     const element = scrollRef.current;
     if (!wasSmooth || smooth || !element) return;
+    cancelGlide(element);
     const top = followingBottomRef.current ? element.scrollHeight : element.scrollTop;
     followingBottomRef.current = false;
     if (hasLayout) virtualizer.scrollToOffset(top, { behavior: 'instant' });
-    else element.scrollTo({ top, behavior: 'instant' });
+    else element.scrollTop = top;
   }, [hasLayout, smooth, virtualizer]);
 
   const onScroll = useCallback(() => {
@@ -195,6 +263,7 @@ export function MessageList({ state, bridge, onQuote, canRecall, entryUnread = 0
     if (keyRef.current !== key || knownIdsRef.current === null) {
       keyRef.current = key;
       knownIdsRef.current = ids;
+      cancelGlide(scrollRef.current);
       followingBottomRef.current = false;
       setEntering(new Set());
       setNewCount(0);
@@ -202,11 +271,11 @@ export function MessageList({ state, bridge, onQuote, canRecall, entryUnread = 0
       setDividerId(firstUnread?.messageId ?? null);
       if (firstUnread) {
         markBottom(false);
-        requestAnimationFrame(() => scrollToMessage(firstUnread.messageId, 'start'));
-      } else {
-        scrollToBottom();
+        const frame = requestAnimationFrame(() => scrollToMessage(firstUnread.messageId, 'start'));
+        return () => cancelAnimationFrame(frame);
       }
-      return;
+      scrollToBottom();
+      return undefined;
     }
     const known = knownIdsRef.current;
     const firstNew = rows.findIndex((message) => !known.has(message.messageId));
@@ -305,7 +374,12 @@ export function MessageList({ state, bridge, onQuote, canRecall, entryUnread = 0
 
   useEffect(() => {
     const animations = rowAnimations.current;
-    return () => { for (const animation of animations.values()) animation.stop(); animations.clear(); };
+    const scroller = scrollRef.current;
+    return () => {
+      cancelGlide(scroller);
+      for (const animation of animations.values()) animation.stop();
+      animations.clear();
+    };
   }, [key]);
 
   // Entrance flags are one-shot: clear them so a row re-mounted by the virtualiser does not replay.
@@ -350,8 +424,10 @@ export function MessageList({ state, bridge, onQuote, canRecall, entryUnread = 0
     const position = positions[index];
     const date = dateLabels[index];
     const divider = message.messageId === dividerId
-      ? <div key="divider" role="separator" aria-label="以下为新消息" className="unseen-divider my-2 flex items-center justify-center">
-          <span className="text-small font-medium text-accent-text">以下为新消息</span>
+      ? <div key="divider" role="separator" aria-label="以下为新消息" className="unseen-divider my-3 flex items-center gap-3">
+          <span aria-hidden="true" className="h-px flex-1 bg-accent/35" />
+          <span className="shrink-0 rounded-full bg-accent-soft px-2.5 py-0.5 text-small font-medium text-accent-text">以下为新消息</span>
+          <span aria-hidden="true" className="h-px flex-1 bg-accent/35" />
         </div>
       : null;
     return (
@@ -368,16 +444,31 @@ export function MessageList({ state, bridge, onQuote, canRecall, entryUnread = 0
   };
 
   const loading = rows.length === 0 && (state.connection.phase === 'connecting' || state.connection.phase === 'reconnecting');
+  const activeConversation = state.navigation.activeConversation;
+  const showWelcomeGuide = !loading && rows.length === 0
+    && state.edition !== 'online'
+    && activeConversation?.kind === 'room'
+    && Boolean(state.joinCode);
   const virtualItems = hasLayout ? virtualizer.getVirtualItems() : [];
 
   return (
     <div className="cirrus-timeline relative flex min-h-0 flex-1 flex-col">
       <div className="cirrus-sky" aria-hidden="true" />
-      <motion.div key={key} initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: scaled(0.18), ease }}
+      <motion.div key={key} initial={effectsEnabled ? { opacity: 0 } : false} animate={{ opacity: 1 }} transition={{ duration: effectsEnabled ? scaled(0.18) : 0, ease }}
         ref={scrollRef} data-testid="message-timeline" role="log" aria-label="消息时间线" aria-live="polite" onScroll={onScroll} onScrollEnd={onScrollEnd}
         className="cirrus-history scroll-thin relative min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
         <div className="chat-column cirrus-thread relative flex min-h-full flex-col justify-end pb-3">
-          {loading ? <LoadingRows /> : rows.length === 0 ? (
+          {loading ? <LoadingRows /> : showWelcomeGuide && state.joinCode && activeConversation ? (
+            <EmptyRoomWelcomeCard
+              roomName={activeConversation.title}
+              joinCode={state.joinCode.code}
+              onCopy={() => {
+                bridge.dispatch(createCommand('message.copy', { text: state.joinCode!.code }));
+                toast.success('已复制入房码');
+              }}
+              onShowQr={onShowJoinQr}
+            />
+          ) : rows.length === 0 ? (
             <EmptyState className="my-auto" icon={<MessageCircle />} title="这里还很安静" description="发送第一条消息开始聊天。" />
           ) : hasLayout ? (
             <div ref={listRef} className="relative w-full" style={{ height: virtualizer.getTotalSize() }}>
@@ -405,19 +496,45 @@ export function MessageList({ state, bridge, onQuote, canRecall, entryUnread = 0
         {!atBottom && rows.length > 0 && (
           <motion.button type="button" onClick={scrollToBottom}
             aria-label={newCount > 0 ? `查看 ${newCount} 条新消息` : '回到底部'} title="回到底部"
-            initial={{ opacity: 0, scale: 0.9 }} animate={{ opacity: 1, scale: 1 }} exit={{ opacity: 0, scale: 0.9 }}
+            initial={effectsEnabled ? { opacity: 0, y: 8 } : false} animate={{ opacity: 1, y: 0 }} exit={effectsEnabled ? { opacity: 0, y: 8 } : undefined}
             transition={{ duration: effectsEnabled ? scaled(0.2) : 0, ease }}
-            className="press absolute bottom-4 right-4 z-20 inline-flex size-12 cursor-pointer items-center justify-center rounded-full bg-elevated text-ink-2 shadow-float hover:text-ink">
-            <ChevronDown size={24} aria-hidden="true" />
-            {newCount > 0 && (
-              <span className="num absolute -top-1 left-1/2 inline-flex h-5 min-w-5 -translate-x-1/2 items-center justify-center rounded-full bg-accent-strong px-1 text-small font-medium text-on-accent">
-                {newCount > 99 ? '99+' : newCount}
-              </span>
-            )}
+            className="press absolute bottom-4 right-4 z-20 inline-flex h-10 cursor-pointer items-center gap-1.5 rounded-full border border-divider bg-elevated px-3.5 text-small font-medium text-ink shadow-float hover:bg-hover">
+            <ChevronDown size={18} aria-hidden="true" className="shrink-0 text-accent-text" />
+            <span className="num">{newCount > 0 ? `${newCount > 99 ? '99+' : newCount} 条新消息` : '回到底部'}</span>
           </motion.button>
         )}
       </AnimatePresence>
     </div>
+  );
+}
+
+function EmptyRoomWelcomeCard({ roomName, joinCode, onCopy, onShowQr }: {
+  roomName: string; joinCode: string; onCopy: () => void; onShowQr?: () => void;
+}) {
+  return (
+    <section data-testid="empty-room-welcome" aria-label="邀请伙伴加入"
+      className="my-auto mx-auto flex w-full max-w-[380px] flex-col items-center gap-4 rounded-card border border-divider bg-sidebar p-6 text-center">
+      <div className="flex flex-col gap-1">
+        <h2 className="text-title font-semibold text-ink">欢迎来到 #{roomName}</h2>
+        <p className="text-small text-ink-2">把下面的 4 位入房码发给局域网里的伙伴，或让他们扫码加入。</p>
+      </div>
+      <div className="w-full rounded-md border border-divider bg-bg px-4 py-3">
+        <span className="block text-small text-ink-3">4 位入房码</span>
+        <strong className="num tabular-nums mt-1 block text-[36px] font-semibold leading-tight tracking-[0.25em] text-ink">
+          {joinCode}
+        </strong>
+      </div>
+      <div className="flex w-full flex-wrap justify-center gap-2">
+        <Button variant="secondary" onClick={onCopy}>
+          <Copy size={16} aria-hidden="true" />复制入房码
+        </Button>
+        {onShowQr && (
+          <Button variant="primary" onClick={onShowQr}>
+            <QrCode size={16} aria-hidden="true" />显示二维码
+          </Button>
+        )}
+      </div>
+    </section>
   );
 }
 
