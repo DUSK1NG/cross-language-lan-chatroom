@@ -14,7 +14,7 @@ import java.io.IOException;
 @RunWith(RobolectricTestRunner.class)
 public class UpdateManifestTest {
     private static final String URL =
-            "https://github.com/DUSK1NG/cross-language-lan-chatroom/releases/download/v1.5.0/LANChat-Android-arm64.apk";
+            "https://github.com/DUSK1NG/LetsChat/releases/download/v1.5.0/LANChat-Android-arm64.apk";
 
     private static JSONObject valid() throws Exception {
         return new JSONObject()
@@ -89,7 +89,7 @@ public class UpdateManifestTest {
     @Test
     public void acceptsBothLegacyAndRebrandedLetsChatApkNames() throws Exception {
         String letsChatUrl =
-                "https://github.com/DUSK1NG/cross-language-lan-chatroom/releases/download/v2.0.0/LetsChat-Android-arm64.apk";
+                "https://github.com/DUSK1NG/LetsChat/releases/download/v2.0.0/LetsChat-Android-arm64.apk";
         JSONObject manifest = valid().put("version", "2.0.0");
         platform(manifest).put("url", letsChatUrl).put("mirror_url", "https://dl.dusk1ng.dev/" + letsChatUrl);
         UpdateManifest.Release release = UpdateManifest.parse(manifest.toString());

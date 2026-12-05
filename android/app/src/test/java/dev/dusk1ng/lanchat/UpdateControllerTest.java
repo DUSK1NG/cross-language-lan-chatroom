@@ -33,7 +33,7 @@ import java.util.function.LongConsumer;
 public class UpdateControllerTest {
     private static final String APK_NAME = "LANChat-Android-arm64.apk";
     private static final String OFFICIAL =
-            "https://github.com/DUSK1NG/cross-language-lan-chatroom/releases/download/v1.4.9/" + APK_NAME;
+            "https://github.com/DUSK1NG/LetsChat/releases/download/v1.4.9/" + APK_NAME;
     private static final String MIRRORED = "https://dl.dusk1ng.dev/" + OFFICIAL;
     private static final URI CHANNEL = URI.create(UpdateController.CHANNEL);
 

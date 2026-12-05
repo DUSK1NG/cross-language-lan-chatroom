@@ -83,7 +83,7 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($env:LANCHAT_UPDATER_PUBLIC_KEY) -or [string]::IsNullOrWhiteSpace($env:LANCHAT_ONLINE_UPDATER_PUBLIC_KEY)) { throw 'Desktop update public keys are missing' }
           if ($env:LANCHAT_UPDATER_PUBLIC_KEY.Trim() -eq $env:LANCHAT_ONLINE_UPDATER_PUBLIC_KEY.Trim()) { throw 'Desktop editions require distinct update signing keys' }
           if ($env:RELEASE_TAG -cmatch '-rc\.') {
-            "LANCHAT_UPDATER_ENDPOINT=https://github.com/DUSK1NG/cross-language-lan-chatroom/releases/download/$env:RELEASE_TAG/latest-$env:EDITION-rc.json" >> $env:GITHUB_ENV
+            "LANCHAT_UPDATER_ENDPOINT=https://github.com/DUSK1NG/LetsChat/releases/download/$env:RELEASE_TAG/latest-$env:EDITION-rc.json" >> $env:GITHUB_ENV
           }
       - run: pnpm --dir frontend install --frozen-lockfile
       - run: ./scripts/package-unified-release.ps1 -Edition $env:EDITION

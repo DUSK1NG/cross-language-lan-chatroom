@@ -16,7 +16,7 @@ import java.util.function.LongConsumer;
  */
 final class UpdateController {
     static final String CHANNEL =
-            "https://github.com/DUSK1NG/cross-language-lan-chatroom/releases/latest/download/latest-android.json";
+            "https://github.com/DUSK1NG/LetsChat/releases/latest/download/latest-android.json";
     static final String APK_FILE = "LANChat-update.apk";
     private static final int MAX_MANIFEST_BYTES = 64 * 1024;
 

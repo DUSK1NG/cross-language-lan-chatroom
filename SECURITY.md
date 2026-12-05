@@ -14,7 +14,7 @@ LAN Chat 是自建聊天工具：局域网版由房主进程直接对外提供 T
 
 **不要开公开 issue。** 请使用 GitHub 私密漏洞报告：
 
-<https://github.com/DUSK1NG/cross-language-lan-chatroom/security/advisories/new>
+<https://github.com/DUSK1NG/LetsChat/security/advisories/new>
 
 报告中请包含：受影响版本与平台（局域网版 / 在线版 / Android）、复现步骤或 PoC、影响判断，以及是否已在别处公开。我们会在 7 天内确认收到，并在修复发布后与你确认是否公开致谢。
 
