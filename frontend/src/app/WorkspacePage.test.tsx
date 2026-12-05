@@ -687,4 +687,87 @@ describe('WorkspacePage', () => {
     expect(search).toBeInTheDocument();
     expect(search).toHaveFocus();
   });
+
+  it('deduplicates activeMessages and outbox by messageId when server push arrives before commandResult', () => {
+    const bridge = createFakeBridge(workspaceState);
+    // Hold commandResult so the optimistic outbox entry stays pending when the server echo arrives.
+    const dispatched: Array<{ id: string; type: string; payload: Record<string, unknown> }> = [];
+    vi.spyOn(bridge, 'dispatch').mockImplementation((command) => {
+      dispatched.push(command as { id: string; type: string; payload: Record<string, unknown> });
+    });
+
+    const { rerender } = render(<WorkspacePage bridge={bridge} state={workspaceState} />);
+    const composer = screen.getByLabelText('消息输入框');
+    fireEvent.change(composer, { target: { value: '抢先回推的消息' } });
+    fireEvent.keyDown(composer, { key: 'Enter' });
+
+    const sentCmd = dispatched.find((cmd) => cmd.type === 'chat.sendRoom');
+    expect(sentCmd).toBeDefined();
+    const timeline = screen.getByTestId('message-timeline');
+    expect(within(timeline).getAllByText('抢先回推的消息')).toHaveLength(1);
+
+    // Server push delivers the persisted message with the same messageId before commandResult resolves.
+    const pushedState: BridgeState = {
+      ...workspaceState,
+      activeMessages: [
+        ...workspaceState.activeMessages,
+        {
+          messageId: sentCmd!.id,
+          displayName: 'Alice',
+          userCode: 'A001',
+          time: '10:02',
+          content: '抢先回推的消息',
+          selfMessage: true,
+          systemMessage: false,
+          deliveryState: 'sent'
+        }
+      ]
+    };
+    rerender(<WorkspacePage bridge={bridge} state={pushedState} />);
+
+    expect(within(timeline).getAllByText('抢先回推的消息')).toHaveLength(1);
+    expect(timeline.querySelectorAll(`[data-testid="message-${sentCmd!.id}"]`)).toHaveLength(1);
+  });
+
+  it('recovers flushing offline messages after 15s timeout without tight retry loops and retries on next reconnect', () => {
+    vi.useFakeTimers();
+    try {
+      const offlineState: BridgeState = {
+        ...workspaceState,
+        connection: { phase: 'reconnecting', statusText: '重连中', retryable: true }
+      };
+      const bridge = createFakeBridge(offlineState);
+      const sentCommands: Array<{ id: string; type: string; payload: Record<string, unknown> }> = [];
+      vi.spyOn(bridge, 'dispatch').mockImplementation((command) => {
+        if (command.type === 'chat.sendRoom') {
+          sentCommands.push(command as { id: string; type: string; payload: Record<string, unknown> });
+        }
+        // Intentionally never emit commandResult to simulate a mid-flush disconnect.
+      });
+
+      const { rerender } = render(<WorkspacePage bridge={bridge} state={offlineState} />);
+      const composer = screen.getByLabelText('消息输入框');
+      fireEvent.change(composer, { target: { value: '断线重发防卡死' } });
+      fireEvent.keyDown(composer, { key: 'Enter' });
+      expect(screen.getByText('等待网络')).toBeInTheDocument();
+
+      // Reconnect triggers auto-flush; message enters queued ("发送中") state.
+      rerender(<WorkspacePage bridge={bridge} state={workspaceState} />);
+      expect(sentCommands).toHaveLength(1);
+      expect(screen.queryByText('等待网络')).not.toBeInTheDocument();
+
+      // After 15 seconds with no commandResult, flushingIds releases and state reverts to waiting.
+      act(() => { vi.advanceTimersByTime(15_000); });
+      expect(screen.getByText('等待网络')).toBeInTheDocument();
+      // Must NOT spin into an immediate retry storm while still on the same connected cycle.
+      expect(sentCommands).toHaveLength(1);
+
+      // Next disconnect -> reconnect cycle cleanly retries the recovered message.
+      rerender(<WorkspacePage bridge={bridge} state={offlineState} />);
+      rerender(<WorkspacePage bridge={bridge} state={workspaceState} />);
+      expect(sentCommands).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

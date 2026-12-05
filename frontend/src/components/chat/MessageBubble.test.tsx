@@ -331,4 +331,34 @@ describe('MessageBubble', () => {
       Object.defineProperty(Intl, 'Segmenter', { value: originalSegmenter, configurable: true });
     }
   });
+
+  it('keeps the hover toolbar alive for a brief coyote-time window when pointer leaves the bubble', () => {
+    vi.useFakeTimers();
+    try {
+      render(<MessageBubble message={peerMessage} bridge={createFakeBridge(state)} canRecall />);
+      const bubbleWrapper = screen.getByTestId('message-content-m-2').closest('.group\\/bubble')!;
+      const actions = screen.getByLabelText('actions-m-2');
+
+      expect(actions).toHaveAttribute('data-actions-visible', 'false');
+      fireEvent.pointerEnter(bubbleWrapper);
+      expect(actions).toHaveAttribute('data-actions-visible', 'true');
+
+      // Pointer leaves bubble briefly while moving toward reactions/quote toolbar
+      fireEvent.pointerLeave(bubbleWrapper);
+      act(() => { vi.advanceTimersByTime(100); });
+      expect(actions).toHaveAttribute('data-actions-visible', 'true');
+
+      // Re-entering toolbar cancels the hide timer
+      fireEvent.pointerEnter(actions);
+      act(() => { vi.advanceTimersByTime(200); });
+      expect(actions).toHaveAttribute('data-actions-visible', 'true');
+
+      // Leaving again hides after the 150ms grace period
+      fireEvent.pointerLeave(actions);
+      act(() => { vi.advanceTimersByTime(160); });
+      expect(actions).toHaveAttribute('data-actions-visible', 'false');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

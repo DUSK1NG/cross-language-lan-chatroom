@@ -37,6 +37,7 @@ export type MessageBubbleProps = {
 };
 
 const COMMAND_TIMEOUT_MS = 15_000;
+const HOVER_COYOTE_MS = 150;
 const QUICK_REACTIONS = ['👍', '❤️', '😂'] as const;
 
 const deliveryCopy: Record<NonNullable<MessageItemData['deliveryState']>, string> = {
@@ -94,13 +95,33 @@ export const MessageBubble = memo(function MessageBubble({
 }: MessageBubbleProps) {
   const [feedback, setFeedback] = useState<Feedback>({ status: 'idle', message: '' });
   const [reactions, setReactions] = useState<string[]>([]);
+  const [actionsHovered, setActionsHovered] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
   const pendingRef = useRef<string | null>(null);
   const unsubscribeRef = useRef<(() => void) | null>(null);
   const timeoutRef = useRef<number | null>(null);
+  const leaveTimerRef = useRef<number | null>(null);
   useEffect(() => () => {
     unsubscribeRef.current?.();
     if (timeoutRef.current !== null) window.clearTimeout(timeoutRef.current);
+    if (leaveTimerRef.current !== null) window.clearTimeout(leaveTimerRef.current);
   }, []);
+
+  const enterActions = () => {
+    if (leaveTimerRef.current !== null) {
+      window.clearTimeout(leaveTimerRef.current);
+      leaveTimerRef.current = null;
+    }
+    setActionsHovered(true);
+  };
+  const leaveActions = () => {
+    if (leaveTimerRef.current !== null) window.clearTimeout(leaveTimerRef.current);
+    leaveTimerRef.current = window.setTimeout(() => {
+      leaveTimerRef.current = null;
+      setActionsHovered(false);
+    }, HOVER_COYOTE_MS);
+  };
+  const actionsVisible = actionsHovered || moreOpen;
 
   const self = message.selfMessage;
   const toggleReaction = (emoji: string) => {
@@ -190,7 +211,8 @@ export const MessageBubble = memo(function MessageBubble({
             {delivery && <DeliveryMark state={delivery} onRetry={retry} />}
           </div>
         )}
-        <div className="group/bubble relative min-w-0 max-w-full">
+        <div className={cn('group/bubble relative min-w-0 max-w-full', actionsVisible && 'z-20')}
+          onPointerEnter={enterActions} onPointerLeave={leaveActions}>
           <ContextMenu items={menu}>
             <div className={cn('message-bubble cirrus-bubble relative flow-root min-w-0 max-w-full select-text',
               highlighted && 'ring-2 ring-inset ring-accent',
@@ -270,7 +292,9 @@ export const MessageBubble = memo(function MessageBubble({
               )}
             </div>
           </ContextMenu>
-          <MessageActions id={message.messageId} self={self} onReply={reply} onCopy={copy}
+          <MessageActions id={message.messageId} self={self} visible={actionsVisible}
+            onPointerEnter={enterActions} onPointerLeave={leaveActions} onMenuOpenChange={setMoreOpen}
+            onReply={reply} onCopy={copy}
             onRecall={canRecall ? recall : undefined} recallDisabled={busy}
             reactions={reactions} onReact={toggleReaction} menu={menu.slice(2)} />
         </div>
@@ -391,18 +415,22 @@ function DeliveryMark({ state, onRetry }: { state: NonNullable<MessageItemData['
   );
 }
 
-/** Hover bar outside the bubble (spec §6). Hidden until hover/focus; not shown on touch-only devices. */
-function MessageActions({ id, self, onReply, onCopy, onRecall, recallDisabled, reactions, onReact, menu }: {
-  id: string; self: boolean; onReply: () => void; onCopy: () => void;
+/** Hover bar outside the bubble (spec §6). Uses 150ms coyote time + pointer bridge to prevent accidental dismissal. */
+function MessageActions({ id, self, visible, onPointerEnter, onPointerLeave, onMenuOpenChange, onReply, onCopy, onRecall, recallDisabled, reactions, onReact, menu }: {
+  id: string; self: boolean; visible: boolean;
+  onPointerEnter: () => void; onPointerLeave: () => void; onMenuOpenChange: (open: boolean) => void;
+  onReply: () => void; onCopy: () => void;
   onRecall?: () => void; recallDisabled?: boolean;
   reactions: string[]; onReact: (emoji: string) => void;
   menu: MenuItem[];
 }) {
   const button = 'press inline-flex size-8 cursor-pointer items-center justify-center rounded-full text-ink-2 hover:bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-50';
   return (
-    <div aria-label={`actions-${id}`}
-      className={cn('message-actions absolute top-0 z-10',
-        'opacity-0 pointer-events-none transition-opacity duration-[var(--dur-hover)] group-hover/bubble:opacity-100 group-hover/bubble:pointer-events-auto focus-within:opacity-100 focus-within:pointer-events-auto',
+    <div aria-label={`actions-${id}`} data-actions-visible={visible ? 'true' : 'false'}
+      onPointerEnter={onPointerEnter} onPointerLeave={onPointerLeave}
+      className={cn('message-actions absolute -top-1 z-20 py-1',
+        'transition-opacity duration-[var(--dur-hover)] focus-within:opacity-100 focus-within:pointer-events-auto',
+        visible ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none group-hover/bubble:opacity-100 group-hover/bubble:pointer-events-auto',
         '[@media(hover:none)]:hidden',
         self ? 'right-full pr-2' : 'left-full pl-2')}>
       <div className="flex items-center gap-0.5 rounded-full bg-elevated p-1 shadow-float">
@@ -421,7 +449,7 @@ function MessageActions({ id, self, onReply, onCopy, onRecall, recallDisabled, r
           </button>
         )}
         {menu.length > 0 && (
-          <DropdownMenu align="end" items={menu}
+          <DropdownMenu align="end" items={menu} onOpenChange={onMenuOpenChange}
             trigger={<button type="button" aria-label="更多操作" title="更多" className={button}><MoreHorizontal size={16} aria-hidden="true" /></button>} />
         )}
       </div>
