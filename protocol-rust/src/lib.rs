@@ -10,6 +10,7 @@ pub use message::*;
 
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 pub const MAX_COMMAND_ID_BYTES: usize = 64;
+pub const MAX_MESSAGE_ID_BYTES: usize = 64;
 pub const LOCAL_HOST_PASSWORD_MAX_BYTES: usize = 72;
 pub const ROOM_PASSWORD_MAX_BYTES: usize = 72;
 pub const ROOM_PASSWORD: &str = "room-password-v1";
@@ -263,5 +264,21 @@ mod tests {
                 "unexpected error for {kind}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn validates_client_message_ids_consistently() {
+        assert!(is_valid_client_message_id(
+            "550e8400-e29b-41d4-a716-446655440000"
+        ));
+        assert!(is_valid_client_message_id("bot-msg-1a2b3c"));
+        assert!(!is_valid_client_message_id(""));
+        assert!(!is_valid_client_message_id("12345"));
+        assert!(!is_valid_client_message_id("has space"));
+        assert!(!is_valid_client_message_id("line\nbreak"));
+        assert!(!is_valid_client_message_id("非ASCII"));
+        assert!(!is_valid_client_message_id(&"a".repeat(
+            MAX_MESSAGE_ID_BYTES + 1
+        )));
     }
 }

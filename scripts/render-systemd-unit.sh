@@ -24,6 +24,7 @@ key=""
 health=""
 extra=""
 user=""
+state_directory=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -35,6 +36,7 @@ while [ $# -gt 0 ]; do
         --health-listen) health="${2-}"; shift 2 ;;
         --extra-args) extra="${2-}"; shift 2 ;;
         --user) user="${2-}"; shift 2 ;;
+        --state-directory) state_directory="${2-}"; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) echo "未知参数: $1" >&2; usage >&2; exit 2 ;;
     esac
@@ -66,12 +68,12 @@ check_value() {
     esac
 }
 
-for pair in "service:$service" "binary:$binary" "db:$db" "cert:$cert" "key:$key" "health:$health" "extra:$extra" "user:$user"; do
+for pair in "service:$service" "binary:$binary" "db:$db" "cert:$cert" "key:$key" "health:$health" "extra:$extra" "user:$user" "state-directory:$state_directory"; do
     check_value "${pair%%:*}" "${pair#*:}"
 done
 
 # 秘密形状的字符串一律拒绝：调用方应该传路径，而不是内容。
-for pair in "binary:$binary" "db:$db" "cert:$cert" "key:$key" "extra:$extra"; do
+for pair in "binary:$binary" "db:$db" "cert:$cert" "key:$key" "extra:$extra" "state-directory:$state_directory"; do
     value="${pair#*:}"
     case "$value" in
         *"PRIVATE KEY"*) fail "${pair%%:*} 看起来是私钥内容；只允许传路径" ;;
@@ -88,8 +90,10 @@ esac
 [ -f "$cert" ] || echo "警告: 证书源 $cert 尚不存在（安装前必须就位）" >&2
 [ -f "$key" ] || echo "警告: 私钥源 $key 尚不存在（安装前必须就位）" >&2
 
-state_directory="$(dirname "$db")"
-state_name="$(basename "$state_directory")"
+if [ -z "$state_directory" ]; then
+    state_directory="$(dirname "$db")"
+fi
+state_directory="${state_directory%/}"
 
 cat <<EOF
 [Unit]
@@ -109,9 +113,18 @@ else
     echo "DynamicUser=yes"
 fi
 
+case "$state_directory" in
+    /var/lib/*)
+        state_name="${state_directory#/var/lib/}"
+        echo "StateDirectory=$state_name"
+        echo "StateDirectoryMode=0700"
+        ;;
+    *)
+        echo "ReadWritePaths=$state_directory"
+        ;;
+esac
+
 cat <<EOF
-StateDirectory=$state_name
-StateDirectoryMode=0700
 LoadCredential=tls-cert:$cert
 LoadCredential=tls-key:$key
 Environment=CHAT_TLS_CERT=/run/credentials/%n/tls-cert
@@ -132,7 +145,6 @@ RestrictSUIDSGID=true
 RestrictNamespaces=true
 LockPersonality=true
 MemoryDenyWriteExecute=true
-ReadWritePaths=$state_directory
 LimitNOFILE=65536
 
 [Install]

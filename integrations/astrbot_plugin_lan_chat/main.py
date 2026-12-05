@@ -381,9 +381,9 @@ class LanChatPlatform(Platform):
                         await asyncio.sleep(REPLY_PAUSE_SECONDS)
                     if self.writer is not writer or writer.is_closing():
                         raise ConnectionError("LAN Chat disconnected while sending a split reply")
-                    await write_frame(writer, dict(message, content=part, message_id=uuid4().hex))
+                    await write_frame(writer, dict(message, content=part, message_id=str(uuid4())))
         else:
-            await write_frame(writer, dict(message, content=content, message_id=uuid4().hex))
+            await write_frame(writer, dict(message, content=content, message_id=str(uuid4())))
         await super().send_by_session(session, message_chain)
 
 

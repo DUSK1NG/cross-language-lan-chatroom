@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use lan_chat_protocol::{
-    MAX_COMMAND_ID_BYTES, MAX_FRAME_BYTES, Message, is_legacy_generated_message_id,
+    MAX_COMMAND_ID_BYTES, MAX_FRAME_BYTES, MAX_MESSAGE_ID_BYTES, Message,
+    is_legacy_generated_message_id,
 };
 use rusqlite::{OptionalExtension, params};
 use uuid::Uuid;
@@ -181,6 +182,13 @@ impl Hub {
             )
         };
         let supplied = !request.message_id.is_empty();
+        if supplied {
+            ensure!(
+                request.message_id.len() <= MAX_MESSAGE_ID_BYTES
+                    && request.message_id.bytes().all(|byte| byte.is_ascii_graphic()),
+                Rejected("Invalid message ID")
+            );
+        }
         let tracked = supplied && !is_legacy_generated_message_id(&request.message_id);
         let message_id = if supplied {
             request.message_id.clone()
@@ -486,6 +494,45 @@ mod tests {
             .command(alice, &chat("room-message", "hello"))
             .unwrap_err();
         assert_eq!(room.downcast_ref::<Rejected>().unwrap().0, "You are muted");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn duplicate_client_message_id_is_stored_and_broadcast_once_on_lan() {
+        let root = std::env::temp_dir().join(format!("lan-dedup-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut hub = test_hub(&root).unwrap();
+        let (alice, mut alice_rx) = join(&mut hub, "Alice", "ALICE1", LOBBY);
+        let (_bob, mut bob_rx) = join(&mut hub, "Bob", "BOB001", LOBBY);
+
+        let id = Uuid::new_v4().to_string();
+        hub.command(alice, &chat(&id, "弱网重发测试")).unwrap();
+        let mut bob_messages = Vec::new();
+        while let Ok(msg) = bob_rx.try_recv() {
+            if msg.kind == "chat" {
+                bob_messages.push(msg);
+            }
+        }
+        assert_eq!(bob_messages.len(), 1);
+        while alice_rx.try_recv().is_ok() {}
+
+        // Resending the exact same client message_id must not double-store or double-broadcast.
+        hub.command(alice, &chat(&id, "弱网重发测试")).unwrap();
+        assert!(
+            bob_rx.try_recv().is_err(),
+            "resent message_id must not be broadcast a second time"
+        );
+        let receipt = alice_rx
+            .try_recv()
+            .expect("sender still receives idempotent delivery receipt");
+        assert_eq!(receipt.kind, "delivery_receipt");
+        assert_eq!(receipt.message_id, id);
+        assert_eq!(stored(&hub, &id).len(), 1);
+
+        // Overlong or whitespace message_id is rejected cleanly.
+        let bad_id = "x".repeat(MAX_MESSAGE_ID_BYTES + 1);
+        assert!(hub.command(alice, &chat(&bad_id, "too long id")).is_err());
+        assert!(hub.command(alice, &chat("bad id", "whitespace")).is_err());
         let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -1,7 +1,9 @@
 use std::collections::HashSet;
 
 use anyhow::{Result, bail, ensure};
-use lan_chat_protocol::{MAX_FRAME_BYTES, Message, OnlineGroup, OnlineProfile};
+use lan_chat_protocol::{
+    MAX_FRAME_BYTES, Message, OnlineGroup, OnlineProfile, is_valid_client_message_id,
+};
 use rusqlite::{OptionalExtension, Row, params};
 use uuid::Uuid;
 
@@ -198,10 +200,8 @@ impl Online {
         request: &Message,
         image: Option<&PublishedImage>,
     ) -> Result<bool> {
-        let parsed =
-            Uuid::parse_str(&request.message_id).map_err(|_| Rejected("群消息正文或编号无效"))?;
         ensure!(
-            parsed.to_string() == request.message_id && !request.content.trim().is_empty(),
+            is_valid_client_message_id(&request.message_id) && !request.content.trim().is_empty(),
             Rejected("群消息正文或编号无效")
         );
         let profile = self.store.profile(&identity.code, &identity.code)?;
