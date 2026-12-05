@@ -30,12 +30,12 @@ use anyhow::{Context, Result, bail, ensure};
 use chrono::{SecondsFormat, Utc};
 #[cfg(feature = "desktop")]
 use lan_chat_protocol::{
-    BOT_PERSONA_ERROR_MAX_BYTES, BOT_PERSONA_ID_MAX_BYTES, BOT_PERSONA_PROMPT_MAX_BYTES,
-    BotPersona, BotPersonaRef, BotPersonaSummary, E2EE_DM_TEXT, E2EE_GROUP_TEXT, JoinUri,
-    LAN_DIRECTORY_PAGE, LAN_HISTORY_PAGES, LAN_ROOM_ROLES, MAX_FRAME_BYTES, Message,
-    ONLINE_BOT_KEY_SYNC, ONLINE_BOT_PERSONA_SYNC, ONLINE_BOT_SETTINGS, ONLINE_CHUNK_BYTES,
-    ONLINE_FILES, ONLINE_GROUP_ATTACHMENTS, ONLINE_GROUP_MANAGEMENT, ONLINE_GROUPS,
-    ONLINE_HISTORY_PAGES, ONLINE_IMAGES, ONLINE_SOCIAL, OnlineBotSettings,
+    AccountBot, AccountBotWithToken, BOT_PERSONA_ERROR_MAX_BYTES, BOT_PERSONA_ID_MAX_BYTES,
+    BOT_PERSONA_PROMPT_MAX_BYTES, BOT_PLATFORM, BotPersona, BotPersonaRef, BotPersonaSummary,
+    E2EE_DM_TEXT, E2EE_GROUP_TEXT, JoinUri, LAN_DIRECTORY_PAGE, LAN_HISTORY_PAGES, LAN_ROOM_ROLES,
+    MAX_FRAME_BYTES, Message, ONLINE_BOT_KEY_SYNC, ONLINE_BOT_PERSONA_SYNC, ONLINE_BOT_SETTINGS,
+    ONLINE_CHUNK_BYTES, ONLINE_FILES, ONLINE_GROUP_ATTACHMENTS, ONLINE_GROUP_MANAGEMENT,
+    ONLINE_GROUPS, ONLINE_HISTORY_PAGES, ONLINE_IMAGES, ONLINE_SOCIAL, OnlineBotSettings,
     OnlineBotSettingsWithKey, RECOVERY_BACKUP, ROOM_PASSWORD,
 };
 #[cfg(feature = "desktop")]
@@ -143,6 +143,8 @@ pub(crate) struct Payload {
     revision: i64,
     recovery_code: String,
     force_reset: bool,
+    card_id: String,
+    decision: String,
 }
 
 /// 在线版首次启动预置的服务器地址。
@@ -454,21 +456,23 @@ impl Client {
                     "私信对象代码不能为空"
                 );
                 let session = self.active_session()?;
-                let (self_code, peer_title) = {
+                let (self_code, peer_title, formal_is_bot) = {
                     let state = self.state.lock().expect("client state");
                     let self_code = state.identity.user_code.clone();
                     let lower = payload.target_user_code.to_ascii_lowercase();
-                    let title = state
-                        .direct
-                        .get(&lower)
-                        .map(|c| c.title.clone())
-                        .unwrap_or_default();
-                    (self_code, title)
+                    let peer = state.direct.get(&lower);
+                    let title = peer.map(|c| c.title.clone()).unwrap_or_default();
+                    let is_bot = peer.is_some_and(|c| c.is_bot);
+                    (self_code, title, is_bot)
                 };
                 let is_self = !self_code.is_empty()
                     && self_code.eq_ignore_ascii_case(&payload.target_user_code);
-                let encrypt_dm = session.has(E2EE_DM_TEXT)
-                    && (is_self || !transfers::is_bot_peer(&payload.target_user_code, &peer_title));
+                let peer_is_bot = if session.has(BOT_PLATFORM) {
+                    formal_is_bot
+                } else {
+                    formal_is_bot || transfers::is_bot_peer(&payload.target_user_code, &peer_title)
+                };
+                let encrypt_dm = session.has(E2EE_DM_TEXT) && (is_self || !peer_is_bot);
                 let message_id = if lan_chat_protocol::is_valid_client_message_id(id) {
                     id.to_owned()
                 } else {
@@ -1004,6 +1008,47 @@ impl Client {
                         message.command_id = id.clone();
                         delayed = true;
                     }
+                    "bot.list" | "bot.create" | "bot.update" | "bot.rotateToken"
+                    | "bot.delete" | "bot.confirmRespond" | "bot.streamCancel" => {
+                        ensure!(
+                            session.has(BOT_PLATFORM),
+                            "当前服务器不支持多类型机器人管理"
+                        );
+                        message.command_id = id.clone();
+                        match kind {
+                            "bot.list" => message.kind = "bot.list".into(),
+                            "bot.create" => {
+                                message.kind = "bot.create".into();
+                                message.content = payload.content;
+                            }
+                            "bot.update" => {
+                                message.kind = "bot.update".into();
+                                message.content = payload.content;
+                            }
+                            "bot.rotateToken" => {
+                                message.kind = "bot.rotate_token".into();
+                                message.content = payload.content;
+                            }
+                            "bot.delete" => {
+                                message.kind = "bot.delete".into();
+                                message.content = payload.content;
+                            }
+                            "bot.confirmRespond" => {
+                                message.kind = "bot.confirm.respond".into();
+                                message.content = json!({
+                                    "card_id": payload.card_id,
+                                    "decision": payload.decision,
+                                })
+                                .to_string();
+                            }
+                            "bot.streamCancel" => {
+                                message.kind = "bot.stream.cancel".into();
+                                message.message_id = payload.message_id;
+                            }
+                            _ => unreachable!(),
+                        }
+                        delayed = true;
+                    }
                     "history.groupMore" => {
                         let group = state
                             .active
@@ -1022,15 +1067,25 @@ impl Client {
                             let reference = state.active.as_ref().context("请选择会话")?;
                             let is_e2ee_group = session.has(E2EE_GROUP_TEXT)
                                 && matches!(reference.kind, "room" | "group");
+                            let peer_is_bot = if session.has(BOT_PLATFORM) {
+                                reference.is_bot
+                                    || state
+                                        .direct
+                                        .get(&reference.id)
+                                        .is_some_and(|c| c.is_bot)
+                            } else {
+                                reference.is_bot
+                                    || transfers::is_bot_peer(
+                                        &reference.user_code,
+                                        &reference.title,
+                                    )
+                            };
                             let is_e2ee_dm = session.has(E2EE_DM_TEXT)
                                 && reference.kind == "dm"
                                 && (reference
                                     .user_code
                                     .eq_ignore_ascii_case(&state.identity.user_code)
-                                    || !transfers::is_bot_peer(
-                                        &reference.user_code,
-                                        &reference.title,
-                                    ));
+                                    || !peer_is_bot);
                             (is_e2ee_group || is_e2ee_dm, reference.key())
                         };
                         if local_e2ee_search {
@@ -1185,7 +1240,8 @@ impl Client {
 
     fn apply(&self, state: &mut State, network: &Network, message: &mut Message) -> Result<()> {
         match message.kind.as_str() {
-            "chat" | "private_chat" | "offline_message" | "dm_edited" | "group_message" => {
+            "chat" | "private_chat" | "offline_message" | "dm_edited" | "dm_edit"
+            | "group_message" => {
                 self.decrypt_group_text(network, message);
                 let attachment = self.received_attachment(network, message);
                 let offline = message.kind == "offline_message";
@@ -1238,7 +1294,12 @@ impl Client {
             "users_response" => state.members = std::mem::take(&mut message.user_details),
             "dm_contacts" => {
                 for user in &message.user_details {
-                    let reference = Conversation::dm(&user.user_code, &user.username);
+                    let reference = Conversation::dm_bot(
+                        &user.user_code,
+                        &user.username,
+                        user.is_bot,
+                        &user.bot_type,
+                    );
                     state.direct.insert(reference.id.clone(), reference);
                 }
             }
@@ -1302,7 +1363,12 @@ impl Client {
                         .is_some_and(|session| session.has(LAN_ROOM_ROLES));
                 if requested || reassigned {
                     let reference = if message.kind == "dm_lookup" {
-                        let item = Conversation::dm(&message.user_code, &message.username);
+                        let item = Conversation::dm_bot(
+                            &message.user_code,
+                            &message.username,
+                            message.is_bot,
+                            &message.bot_type,
+                        );
                         state.direct.insert(item.id.clone(), item.clone());
                         item
                     } else {
@@ -1365,6 +1431,56 @@ impl Client {
                             Err(anyhow::anyhow!("账号设置响应格式无效")),
                         ),
                     };
+                }
+            }
+            "bot.list" | "bot.create" | "bot.update" | "bot.rotate_token" | "bot.delete"
+            | "bot.confirm.respond" | "bot.stream.cancel" => {
+                if state.room_commands.remove(&message.command_id) {
+                    let parsed = match message.kind.as_str() {
+                        "bot.list" => serde_json::from_str::<Vec<AccountBot>>(&message.content)
+                            .map(|bots| json!({ "bots": bots })),
+                        "bot.create" | "bot.rotate_token" => {
+                            serde_json::from_str::<AccountBotWithToken>(&message.content)
+                                .map(|created| json!({ "created": created }))
+                        }
+                        "bot.update" => serde_json::from_str::<AccountBot>(&message.content)
+                            .map(|bot| json!({ "bot": bot })),
+                        "bot.delete" => Ok(json!({ "deletedBotId": message.bot_id })),
+                        "bot.confirm.respond" => Ok(json!({
+                            "messageId": message.message_id,
+                            "confirmCard": message.confirm_card,
+                        })),
+                        "bot.stream.cancel" => Ok(json!({
+                            "messageId": message.message_id,
+                            "streamState": message.stream_state,
+                        })),
+                        _ => Ok(json!({})),
+                    };
+                    match parsed {
+                        Ok(bot_platform) => self.ui.emit(
+                            "chat:result",
+                            json!({
+                                "id": message.command_id,
+                                "ok": true,
+                                "botPlatform": bot_platform
+                            }),
+                        ),
+                        Err(error) => self.result(
+                            &message.command_id,
+                            Err(anyhow::anyhow!("机器人管理响应格式无效：{error}")),
+                        ),
+                    }
+                }
+            }
+            "bot.confirm.updated" => {
+                if let Some(card) = message.confirm_card.clone() {
+                    for rows in state.histories.values_mut() {
+                        for row in rows.iter_mut() {
+                            if row.message_id == message.message_id {
+                                row.confirm_card = Some(card.clone());
+                            }
+                        }
+                    }
                 }
             }
             "bot_persona_list" | "bot_persona_get" | "bot_persona_save" | "bot_persona_delete" => {
@@ -1772,6 +1888,7 @@ impl Client {
                         image_peer: String::new(),
                         image_group: String::new(),
                         revision: 0,
+                        ..state::Row::default()
                     };
                     merge(entry, row, online);
                     restored_messages += 1;

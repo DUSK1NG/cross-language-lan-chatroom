@@ -289,6 +289,12 @@ public class MlsSessionManagerTest {
 
     @Test
     public void distinguishesBotPeersFromHumanDmsAndFileHelper() {
+        // Formal protocol `is_bot` flag overrides name/code heuristics on bot-platform servers.
+        assertTrue(MlsSessionManager.isBotPeer(Boolean.TRUE, true, "u999", "小助手"));
+        assertFalse(MlsSessionManager.isBotPeer(Boolean.FALSE, true, "bot01", "AI 设计师"));
+        assertFalse(MlsSessionManager.isBotPeer(null, true, "bot01", "AI 设计师"));
+        // Legacy fallback when server does not advertise `bot-platform-v1`.
+        assertTrue(MlsSessionManager.isBotPeer(null, false, "bot01", "小鲸鱼"));
         assertTrue(MlsSessionManager.isBotPeer("bot01", "小鲸鱼"));
         assertTrue(MlsSessionManager.isBotPeer("A009", "AstrBot 机器人"));
         assertFalse(MlsSessionManager.isBotPeer("B002", "Bob"));

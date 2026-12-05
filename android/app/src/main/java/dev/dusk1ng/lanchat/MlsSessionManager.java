@@ -96,6 +96,16 @@ final class MlsSessionManager implements Closeable {
         return a.compareTo(b) <= 0 ? "lan-chat-dm/" + a + ":" + b : "lan-chat-dm/" + b + ":" + a;
     }
 
+    /**
+     * Resolves whether a peer is an AI Bot using the formal protocol {@code is_bot} flag first;
+     * falls back to legacy heuristic only when talking to a pre-bot-platform server.
+     */
+    static boolean isBotPeer(Boolean formalIsBot, boolean botPlatformSupported, String userCode, String displayName) {
+        if (formalIsBot != null) return formalIsBot;
+        if (botPlatformSupported) return false;
+        return isBotPeer(userCode, displayName);
+    }
+
     static boolean isBotPeer(String userCode, String displayName) {
         String code = userCode == null ? "" : userCode.trim().toLowerCase(Locale.ROOT);
         if (code.startsWith("bot")) return true;

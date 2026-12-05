@@ -38,9 +38,18 @@ export function ChatHeader({ state, infoOpen, onToggleInfo, canManage = false, o
   const online = state.members.filter((member) => member.online).length;
   const peer = conversation?.kind === 'dm' ? state.members.find((member) => member.userCode === conversation.userCode) : undefined;
   const isSelfDevice = conversation?.kind === 'dm' && conversation.selfDevice === true;
+  const dmSummary = conversation?.kind === 'dm'
+    ? state.directMessages.find((item) => item.userCode.toLowerCase() === conversation.userCode.toLowerCase())
+    : undefined;
+  const formalIsBot = conversation?.kind === 'dm'
+    ? (conversation.isBot ?? dmSummary?.isBot)
+    : undefined;
   const isAiConversation = Boolean(
-    conversation?.kind === 'dm' && !isSelfDevice && !conversation.mls
-    && (/^bot/i.test(conversation.userCode) || /\b(ai|bot)\b|机器人/i.test(conversation.title))
+    conversation?.kind === 'dm' && !isSelfDevice && !conversation.mls && (
+      formalIsBot !== undefined
+        ? formalIsBot
+        : !state.botPlatform && (/^bot/i.test(conversation.userCode) || /\b(ai|bot)\b|机器人/i.test(conversation.title))
+    )
   );
   const showDmPresence = conversation?.kind === 'dm' && !onlineEdition && !isSelfDevice;
   const subtitle = isRoom

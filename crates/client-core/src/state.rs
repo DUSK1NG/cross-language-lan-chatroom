@@ -40,6 +40,10 @@ impl Default for ConnectionForm {
     }
 }
 
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Conversation {
@@ -48,6 +52,10 @@ pub struct Conversation {
     pub title: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub user_code: String,
+    #[serde(skip_serializing_if = "is_false")]
+    pub is_bot: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub bot_type: String,
 }
 
 impl Conversation {
@@ -57,6 +65,8 @@ impl Conversation {
             id: room.into(),
             title: room.into(),
             user_code: String::new(),
+            is_bot: false,
+            bot_type: String::new(),
         }
     }
 
@@ -66,6 +76,19 @@ impl Conversation {
             id: code.to_ascii_lowercase(),
             title: name.into(),
             user_code: code.into(),
+            is_bot: false,
+            bot_type: String::new(),
+        }
+    }
+
+    pub fn dm_bot(code: &str, name: &str, is_bot: bool, bot_type: &str) -> Self {
+        Self {
+            kind: "dm",
+            id: code.to_ascii_lowercase(),
+            title: name.into(),
+            user_code: code.into(),
+            is_bot,
+            bot_type: bot_type.into(),
         }
     }
 
@@ -75,6 +98,8 @@ impl Conversation {
             id: id.into(),
             title: name.into(),
             user_code: String::new(),
+            is_bot: false,
+            bot_type: String::new(),
         }
     }
 
@@ -109,7 +134,7 @@ impl Conversation {
     }
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Row {
     pub message_id: String,
@@ -131,6 +156,22 @@ pub struct Row {
     pub image_peer: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub image_group: String,
+    #[serde(skip_serializing_if = "is_false")]
+    pub is_bot: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub bot_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub bot_type: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub reasoning_content: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub stream_state: String,
+    #[serde(skip_serializing_if = "is_false")]
+    pub ephemeral: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirm_card: Option<Value>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub reply_to_message_id: String,
     #[serde(skip)]
     pub revision: i64,
 }
@@ -315,6 +356,11 @@ impl State {
             "ownerCode":room.owner_code,"private":room.private,"canManage":room.can_manage,"passwordRequired":room.password_required,
             "mls": e2ee_group_text
         })).collect::<Vec<_>>();
+        let bot_platform = connected
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.has(lan_chat_protocol::BOT_PLATFORM));
         let mut direct = Vec::new();
         let own_code = self.identity.user_code.as_str();
         if connected && !own_code.is_empty() {
@@ -331,12 +377,24 @@ impl State {
             if !own_code.is_empty() && item.user_code.eq_ignore_ascii_case(own_code) {
                 continue;
             }
-            direct.push(json!({
+            let item_is_bot = if bot_platform {
+                item.is_bot
+            } else {
+                item.is_bot || is_bot_peer(&item.user_code, &item.title)
+            };
+            let mut entry = json!({
                 "displayName": item.title,
                 "userCode": item.user_code,
                 "unreadCount": self.unread.get(&item.key()).copied().unwrap_or(0),
-                "mls": e2ee_dm_text && !is_bot_peer(&item.user_code, &item.title),
-            }));
+                "mls": e2ee_dm_text && !item_is_bot,
+            });
+            if item_is_bot {
+                entry["isBot"] = json!(true);
+                if !item.bot_type.is_empty() {
+                    entry["botType"] = json!(item.bot_type);
+                }
+            }
+            direct.push(entry);
         }
         let members = self.members.iter().map(|member| json!({
             "displayName":member.username,"userCode":member.user_code,"online":true,"admin":member.is_admin
@@ -390,11 +448,30 @@ impl State {
                 active_val["mls"] = json!(true);
             } else if active.kind == "dm" {
                 let is_self = !own_code.is_empty() && active.user_code.eq_ignore_ascii_case(own_code);
+                let direct_item = self.direct.get(&active.id);
+                let formal_bot = active.is_bot || direct_item.is_some_and(|c| c.is_bot);
+                let active_is_bot = !is_self
+                    && if bot_platform {
+                        formal_bot
+                    } else {
+                        formal_bot || is_bot_peer(&active.user_code, &active.title)
+                    };
                 if is_self {
                     active_val["selfDevice"] = json!(true);
                     active_val["title"] = json!(FILE_HELPER_TITLE);
                 }
-                if e2ee_dm_text && (is_self || !is_bot_peer(&active.user_code, &active.title)) {
+                if active_is_bot {
+                    active_val["isBot"] = json!(true);
+                    let btype = if !active.bot_type.is_empty() {
+                        active.bot_type.as_str()
+                    } else {
+                        direct_item.map_or("", |c| c.bot_type.as_str())
+                    };
+                    if !btype.is_empty() {
+                        active_val["botType"] = json!(btype);
+                    }
+                }
+                if e2ee_dm_text && (is_self || !active_is_bot) {
                     active_val["mls"] = json!(true);
                 }
             }
@@ -435,6 +512,7 @@ impl State {
         snapshot["e2eeGroupText"] = json!(e2ee_group_text);
         snapshot["e2eeDmText"] = json!(e2ee_dm_text);
         snapshot["recoveryBackup"] = json!(recovery_backup);
+        snapshot["botPlatform"] = json!(bot_platform);
         snapshot
     }
 
@@ -452,28 +530,44 @@ impl State {
             } else {
                 &message.room
             }),
-            "private_chat" | "offline_message" | "dm_edited" => {
-                let is_self = !self.identity.user_code.is_empty()
-                    && self
+            "private_chat" | "offline_message" | "dm_edited" | "dm_edit" => {
+                if !message.group_id.is_empty() {
+                    Conversation::group(&message.group_id, &message.room)
+                } else {
+                    let is_self = !self.identity.user_code.is_empty()
+                        && self
+                            .identity
+                            .user_code
+                            .eq_ignore_ascii_case(&message.user_code)
+                        && self
+                            .identity
+                            .user_code
+                            .eq_ignore_ascii_case(&message.target_user_code);
+                    let side = if is_self {
+                        Conversation::dm(&self.identity.user_code, FILE_HELPER_TITLE)
+                    } else if self
                         .identity
                         .user_code
                         .eq_ignore_ascii_case(&message.user_code)
-                    && self
-                        .identity
-                        .user_code
-                        .eq_ignore_ascii_case(&message.target_user_code);
-                let side = if is_self {
-                    Conversation::dm(&self.identity.user_code, FILE_HELPER_TITLE)
-                } else if self
-                    .identity
-                    .user_code
-                    .eq_ignore_ascii_case(&message.user_code)
-                {
-                    Conversation::dm(&message.target_user_code, &message.target_user_code)
-                } else {
-                    Conversation::dm(&message.user_code, &message.username)
-                };
-                self.direct.entry(side.id.clone()).or_insert(side).clone()
+                    {
+                        Conversation::dm(&message.target_user_code, &message.target_user_code)
+                    } else {
+                        Conversation::dm_bot(
+                            &message.user_code,
+                            &message.username,
+                            message.is_bot,
+                            &message.bot_type,
+                        )
+                    };
+                    let entry = self.direct.entry(side.id.clone()).or_insert_with(|| side.clone());
+                    if message.is_bot && !entry.is_bot {
+                        entry.is_bot = true;
+                    }
+                    if !message.bot_type.is_empty() && entry.bot_type.is_empty() {
+                        entry.bot_type = message.bot_type.clone();
+                    }
+                    entry.clone()
+                }
             }
             _ => {
                 let Some(active) = &self.active else { return };
@@ -543,6 +637,14 @@ impl State {
             } else {
                 message.user_code
             },
+            is_bot: message.is_bot,
+            bot_id: message.bot_id,
+            bot_type: message.bot_type,
+            reasoning_content: message.reasoning_content,
+            stream_state: message.stream_state,
+            ephemeral: message.ephemeral,
+            confirm_card: message.confirm_card,
+            reply_to_message_id: message.reply_to_message_id,
             revision: message.revision,
         }
     }
@@ -615,6 +717,12 @@ pub fn merge(rows: &mut Vec<Row>, mut row: Row, online: bool) -> bool {
         if row.created_at.is_empty() {
             row.created_at.clone_from(&prior.created_at);
             row.time.clone_from(&prior.time);
+        }
+        if row.display_name.is_empty() {
+            row.display_name.clone_from(&prior.display_name);
+        }
+        if row.confirm_card.is_none() && prior.confirm_card.is_some() {
+            row.confirm_card.clone_from(&prior.confirm_card);
         }
         if row.delivery_state.is_empty() || (online && prior.delivery_state == "delivered") {
             row.delivery_state.clone_from(&prior.delivery_state);

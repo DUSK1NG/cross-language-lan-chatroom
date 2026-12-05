@@ -3,7 +3,7 @@ export type ConnectionPhase = 'idle' | 'connecting' | 'connected' | 'reconnectin
 export type ConversationRef =
   | { kind: 'room'; id: string; title: string; mls?: boolean }
   | { kind: 'group'; id: string; title: string; mls?: boolean }
-  | { kind: 'dm'; id: string; title: string; userCode: string; mls?: boolean; selfDevice?: boolean };
+  | { kind: 'dm'; id: string; title: string; userCode: string; mls?: boolean; selfDevice?: boolean; isBot?: boolean; botType?: string };
 
 export type GroupSummary = {
   id: string;
@@ -46,6 +46,8 @@ export type DirectMessageSummary = {
   unreadCount: number;
   mls?: boolean;
   selfDevice?: boolean;
+  isBot?: boolean;
+  botType?: string;
 };
 
 export type MessageAttachment = {
@@ -56,6 +58,41 @@ export type MessageAttachment = {
   status?: 'available' | 'downloading' | 'verified-failed' | 'expired';
   receivedChunks?: number;
   totalChunks?: number;
+};
+
+export type BotConfirmCardData = {
+  card_id: string;
+  title: string;
+  description: string;
+  status: 'pending' | 'approved' | 'rejected' | string;
+  allow_label?: string;
+  deny_label?: string;
+};
+
+export type BotPermissions = {
+  basic_chat: boolean;
+  rich_media: boolean;
+  room_actions: boolean;
+};
+
+export type AccountBot = {
+  bot_id: string;
+  owner_code: string;
+  bot_type: 'dsh' | 'astrbot' | 'open' | string;
+  display_name: string;
+  avatar: string;
+  visibility_scope: 'self_dm' | 'selected_groups' | string;
+  allowed_group_ids: string[];
+  trigger_mode: 'mention' | 'all' | string;
+  permissions: BotPermissions;
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
+};
+
+export type AccountBotWithToken = {
+  bot: AccountBot;
+  bot_token: string;
 };
 
 export type MessageItem = {
@@ -72,6 +109,14 @@ export type MessageItem = {
   imageSize?: number;
   imagePeer?: string;
   imageGroup?: string;
+  isBot?: boolean;
+  botId?: string;
+  botType?: string;
+  reasoningContent?: string;
+  streamState?: 'streaming' | 'done' | 'interrupted' | '';
+  ephemeral?: boolean;
+  confirmCard?: BotConfirmCardData;
+  replyToMessageId?: string;
 };
 
 export type MemberSummary = {
@@ -162,6 +207,7 @@ export type BridgeState = {
   onlineFiles?: boolean;
   onlineGroups?: boolean;
   botPersonaSync?: boolean;
+  botPlatform?: boolean;
   groupManagement?: boolean;
   groupAttachments?: boolean;
   groupHasMore?: boolean;
@@ -244,6 +290,15 @@ export type CommandResult = {
     personas?: BotPersonaSummary[];
     persona?: BotPersonaBody;
     revision?: number;
+  };
+  botPlatform?: {
+    bots?: AccountBot[];
+    bot?: AccountBot;
+    created?: AccountBotWithToken;
+    deletedBotId?: string;
+    messageId?: string;
+    confirmCard?: BotConfirmCardData;
+    streamState?: string;
   };
   recoveryCode?: string;
   recoveryBackup?: {
