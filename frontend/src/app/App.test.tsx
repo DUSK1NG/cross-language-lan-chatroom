@@ -540,4 +540,20 @@ describe('App', () => {
     fireEvent.click(screen.getByRole('button', { name: '返回聊天' }));
     expect(screen.getByRole('heading', { name: '# lobby' })).toBeInTheDocument();
   });
+
+  it('places the online sign-out button inside a dedicated danger zone', async () => {
+    const bridge = createFakeBridge({
+      ...disconnectedState,
+      edition: 'online',
+      connection: { phase: 'connected', statusText: '已连接', retryable: false },
+      navigation: { page: 'workspace' }
+    });
+    render(<App bridge={bridge} />);
+    fireEvent.click(await screen.findByRole('button', { name: '设置' }));
+
+    const dangerZone = screen.getByRole('region', { name: '危险操作' });
+    const signOut = within(dangerZone).getByRole('button', { name: '退出登录' });
+    fireEvent.click(signOut);
+    expect(bridge.commands.at(-1)).toMatchObject({ type: 'session.disconnect', payload: {} });
+  });
 });

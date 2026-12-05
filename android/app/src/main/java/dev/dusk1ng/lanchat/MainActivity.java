@@ -160,6 +160,8 @@ public final class MainActivity extends Activity {
     private static int WHITE;
     private static int OUTLINE;
     private static int DANGER;
+    private static int DANGER_BG;
+    private static int PLACEHOLDER;
     private static int SOFT_CARD;
     private static int GRAIN_PEER;
     private static int DISABLED_INK;
@@ -181,6 +183,8 @@ public final class MainActivity extends Activity {
             WHITE = 0xff1f1f1f;
             OUTLINE = 0xff3a3936;
             DANGER = 0xffe0655a;
+            DANGER_BG = 0x14c4453a;
+            PLACEHOLDER = 0x6bffffff;
             SOFT_CARD = 0xff232322;
             GRAIN_PEER = 0xff3b2b23;
             DISABLED_INK = 0xff6f6b64;
@@ -198,6 +202,8 @@ public final class MainActivity extends Activity {
             WHITE = 0xfffafafa;
             OUTLINE = 0xffe6e4dd;
             DANGER = 0xffc4453a;
+            DANGER_BG = 0x0fc4453a;
+            PLACEHOLDER = 0x66000000;
             SOFT_CARD = 0xfff7f6f3;
             GRAIN_PEER = 0xffefe6df;
             DISABLED_INK = 0xff3d3d3a;
@@ -1210,7 +1216,7 @@ public final class MainActivity extends Activity {
 
     private void tabAction(LinearLayout row, View control) {
         LinearLayout.LayoutParams width = new LinearLayout.LayoutParams(0, -2, 1);
-        if (row.getChildCount() > 0) width.setMarginStart(dp(6));
+        if (row.getChildCount() > 0) width.setMarginStart(dp(12));
         row.addView(control, width);
     }
 
@@ -3710,6 +3716,15 @@ public final class MainActivity extends Activity {
         addSpaced(options, permission, 8);
         addSpaced(options, button("检查更新", false, this::showUpdates), 16);
         addSpaced(options, button("机器人设置", false, this::showBotSettings), 16);
+        TextView dangerTitle = label("危险操作", 13, DANGER);
+        dangerTitle.setPadding(dp(4), 0, 0, 0);
+        addSpaced(options, dangerTitle, 24);
+        LinearLayout dangerZone = column();
+        dangerZone.setPadding(dp(14), dp(14), dp(14), dp(14));
+        GradientDrawable dangerCard = surface(DANGER_BG, 18);
+        dangerCard.setStroke(dp(1), DANGER);
+        dangerZone.setBackground(dangerCard);
+        dangerZone.addView(label("退出后会断开当前账号并回到登录页。", 13, MUTED));
         Button logout = button("退出登录", false, () -> {
             int unsent = unsentCount(ownCode);
             if (unsent == 0) {
@@ -3722,7 +3737,8 @@ public final class MainActivity extends Activity {
                     .setPositiveButton("退出", (dialog, which) -> logOut()).show();
         });
         logout.setTextColor(DANGER);
-        addSpaced(options, logout, 26);
+        addSpaced(dangerZone, logout, 12);
+        addSpaced(options, dangerZone, 8);
         enter(options, 12, 0, 260);
     }
 
@@ -4850,7 +4866,7 @@ public final class MainActivity extends Activity {
         text.setTypeface(regularFont);
         text.setTextSize(16);
         text.setTextColor(INK);
-        text.setHintTextColor(MUTED);
+        text.setHintTextColor(PLACEHOLDER);
         text.setMinHeight(dp(48));
         text.setPadding(dp(12), dp(8), dp(12), dp(8));
         StateListDrawable shape = new StateListDrawable();

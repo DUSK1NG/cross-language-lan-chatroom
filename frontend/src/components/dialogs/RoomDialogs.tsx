@@ -8,11 +8,25 @@ import { Switch } from '../ui/controls';
 import { Dialog } from '../ui/dialog';
 import { CommandFeedback, type CommandFeedbackProps } from '../CommandFeedback';
 
-export const roomNamePattern = /^[A-Za-z0-9_]{1,32}$/;
+const forbiddenRoomChars = /[\\/:*?"<>|\s]/;
+const utf8Encoder = new TextEncoder();
 
-const fieldClass = 'h-10 w-full rounded-md border border-control bg-input px-3 text-body text-ink outline-none transition-colors duration-[var(--dur-hover)] placeholder:text-ink-3 focus:border-accent focus-visible:outline-none';
+export function isValidRoomName(name: string): boolean {
+  if (!name || name !== name.trim()) return false;
+  const chars = Array.from(name);
+  if (chars.length < 1 || chars.length > 32) return false;
+  if (utf8Encoder.encode(name).length > 96) return false;
+  if (forbiddenRoomChars.test(name)) return false;
+  for (const ch of chars) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) return false;
+  }
+  return true;
+}
 
-const validPassword = (value: string) => value.trim() !== '' && new TextEncoder().encode(value).length <= 72;
+const fieldClass = 'h-10 w-full rounded-md border border-control bg-input px-3 text-body text-ink outline-none transition-colors duration-[var(--dur-hover)] placeholder:text-placeholder focus:border-accent focus-visible:outline-none';
+
+const validPassword = (value: string) => value.trim() !== '' && utf8Encoder.encode(value).length <= 72;
 
 export function StartPrivateDialog({ pending, feedback, onClose, onSubmit }: {
   pending: boolean; feedback: CommandFeedbackProps; onClose: () => void; onSubmit: (code: string) => void;
@@ -41,8 +55,11 @@ export function CreateRoomDialog({ open, onOpenChange, pending, feedback, onSubm
   const [name, setName] = useState('');
   const [isPrivate, setIsPrivate] = useState(false);
   const [password, setPassword] = useState('');
-  const valid = roomNamePattern.test(name.trim());
+  const trimmed = name.trim();
+  const valid = isValidRoomName(trimmed);
   const invalidPassword = isPrivate && password !== '' && !validPassword(password);
+  const nameHintId = 'create-room-name-hint';
+  const passwordHintId = 'create-room-password-hint';
   const reset = () => { setName(''); setIsPrivate(false); setPassword(''); };
   const close = (next: boolean) => {
     if (pending) return;
@@ -51,11 +68,16 @@ export function CreateRoomDialog({ open, onOpenChange, pending, feedback, onSubm
   };
   return (
     <Dialog open={open} onOpenChange={close} title="新建频道" dismissible={!pending}>
-      <form className="flex flex-col gap-4" onSubmit={(event) => { event.preventDefault(); if (valid && !invalidPassword && !pending) onSubmit(name.trim(), isPrivate, password, reset); }}>
-        <label className="flex flex-col gap-2 text-small text-ink-2">频道名称
-          <input aria-label="频道名称" className={fieldClass} value={name} onChange={(event) => setName(event.target.value)} autoFocus placeholder="例如 release_team" />
-        </label>
-        {name && !valid && <p className="-mt-2 text-small text-warning">只能使用字母、数字和下划线，长度 1-32 位</p>}
+      <form className="flex flex-col gap-4" onSubmit={(event) => { event.preventDefault(); if (valid && !invalidPassword && !pending) onSubmit(trimmed, isPrivate, password, reset); }}>
+        <div className="flex flex-col gap-1.5">
+          <label className="flex flex-col gap-2 text-small text-ink-2">频道名称
+            <input aria-label="频道名称" aria-describedby={nameHintId} aria-invalid={Boolean(name) && !valid}
+              className={fieldClass} value={name} onChange={(event) => setName(event.target.value)} autoFocus placeholder="例如 产品讨论 或 release_team" />
+          </label>
+          <p id={nameHintId} className={name && !valid ? 'text-small text-warning' : 'text-small text-ink-3'}>
+            支持中文、字母、数字、下划线和连字符，1–32 字，不能含空格或 / \ : * ? &quot; &lt; &gt; |
+          </p>
+        </div>
         <div className="flex items-center justify-between gap-4 rounded-md bg-bg px-3 py-3">
           <span className="flex items-center gap-2 text-body text-ink"><Lock size={16} aria-hidden="true" className="text-ink-2" />私有频道</span>
           <Switch label="私有频道" checked={isPrivate} disabled={pending} onCheckedChange={(checked) => {
@@ -64,12 +86,16 @@ export function CreateRoomDialog({ open, onOpenChange, pending, feedback, onSubm
           }} />
         </div>
         {isPrivate && (
-          <label className="flex flex-col gap-2 text-small text-ink-2">频道密码（可选）
-            <input type="password" autoComplete="new-password" className={fieldClass} value={password}
-              disabled={pending} aria-invalid={invalidPassword} onChange={(event) => setPassword(event.target.value)} />
-          </label>
+          <div className="flex flex-col gap-1.5">
+            <label className="flex flex-col gap-2 text-small text-ink-2">频道密码（可选）
+              <input type="password" autoComplete="new-password" aria-describedby={passwordHintId} className={fieldClass} value={password}
+                placeholder="例如 team-2026" disabled={pending} aria-invalid={invalidPassword} onChange={(event) => setPassword(event.target.value)} />
+            </label>
+            <p id={passwordHintId} className={invalidPassword ? 'text-small text-warning' : 'text-small text-ink-3'}>
+              不能仅含空白，最多 72 字节。
+            </p>
+          </div>
         )}
-        {invalidPassword && <p className="-mt-2 text-small text-warning">密码不能仅含空白，且最多 72 字节。</p>}
         <CommandFeedback {...feedback} />
         <div className="flex justify-end gap-2">
           <Button variant="ghost" onClick={() => close(false)} disabled={pending}>取消</Button>

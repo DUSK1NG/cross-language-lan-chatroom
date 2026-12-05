@@ -25,7 +25,7 @@ fileMatchPattern: "frontend/**"
 - 动效服从应用的性能档位。历史消息不重放入场动画。
 
 ## 4. 不可越界
-- 不改桥接命令、状态结构、Go 服务端。协议缺失的能力（已读、正在输入、表情回应等）只做降级，并在 `docs/ui-design-spec.md` §5 登记。
+- 不改桥接命令、状态结构、Rust 服务端。协议缺失的能力（已读、正在输入、表情回应等）只做降级，并在 `docs/ui-design-spec.md` §5 登记。
 
 ## 5. 验收
 - `pnpm lint`、`pnpm typecheck`、`pnpm test -- --run`、`pnpm build` 全部通过；行为测试不得删除，只能随界面改写。

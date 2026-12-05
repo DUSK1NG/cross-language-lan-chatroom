@@ -33,6 +33,7 @@
   --text: #fdfdfd;
   --text-2: #b8b5ad;
   --text-3: #8f8c85;              /* bg 5.24:1 · 侧栏 4.91:1 */
+  --placeholder: rgba(255, 255, 255, 0.42);
   --text-on-active-2: rgba(255, 255, 255, 0.72);
   --text-on-accent: #ffffff;
 
@@ -53,6 +54,8 @@
   --danger-strong: #A83A31;       /* 白字底色 6.29:1 */
   --danger-text: #E8735F;         /* 危险色文字：bg 5.30 · 侧栏 4.90 */
   --danger-icon-out: #E8735F;
+  --danger-surface: rgba(196, 69, 58, 0.08);
+  --danger-border: rgba(232, 115, 95, 0.40);
   --warning: #D9A441;
   --muted-badge: #3a3a3a;
 
@@ -188,6 +191,7 @@ html[data-theme='light'] {
   --text: #161616;
   --text-2: #3d3d3a;
   --text-3: #6b6b66;
+  --placeholder: rgba(0, 0, 0, 0.40);
   --divider: rgba(0, 0, 0, 0.10);
   --border-control: rgba(0, 0, 0, 0.16);
   --overlay: rgba(0, 0, 0, 0.4);
@@ -198,6 +202,8 @@ html[data-theme='light'] {
   --danger-strong: #A83A31;
   --danger-text: #B03B31;
   --danger-icon-out: #B03B31;
+  --danger-surface: rgba(196, 69, 58, 0.06);
+  --danger-border: rgba(176, 59, 49, 0.35);
   --pattern-opacity: 0;
   --rgb-elevated: 255, 255, 255;
   --rgb-text: 22, 22, 22;

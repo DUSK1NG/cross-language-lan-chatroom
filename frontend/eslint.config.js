@@ -10,9 +10,15 @@ const USE_BRIDGE = 'Go through the bridge (src/bridge/chatBridge.ts or src/app/r
 /** What a file may not import. The bridge files may also use the Tauri API, and components/ui may use Radix. */
 function restrictedImports({ tauri = false, radix = false } = {}) {
   const patterns = [];
-  if (!tauri) patterns.push({ group: ['@tauri-apps/**'], message: USE_BRIDGE });
+  if (!tauri) {
+    patterns.push({
+      group: ['@tauri-apps/**', '!@tauri-apps/plugin-http', '!@tauri-apps/plugin-sql', '!@tauri-apps/plugin-fs'],
+      message: USE_BRIDGE
+    });
+  }
   patterns.push(
-    { group: ['node:*', 'net', 'tls', 'http', 'https', 'ws', 'better-sqlite3', 'sqlite3'],
+    { group: ['@tauri-apps/plugin-http', '@tauri-apps/plugin-sql', '@tauri-apps/plugin-fs',
+      'node:*', 'net', 'tls', 'http', 'https', 'ws', 'better-sqlite3', 'sqlite3'],
       message: 'Sockets, files and databases belong to the Rust side; reach them through the bridge.' });
   if (!radix) patterns.push({ group: ['@radix-ui/*'], message: 'Use the base components in components/ui/*, or add one there.' });
   patterns.push(

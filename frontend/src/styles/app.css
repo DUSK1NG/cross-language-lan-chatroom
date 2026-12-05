@@ -42,6 +42,7 @@
   --color-ink: var(--text);
   --color-ink-2: var(--text-2);
   --color-ink-3: var(--text-3);
+  --color-placeholder: var(--placeholder);
   --color-on-accent: var(--text-on-accent);
   --color-on-active-2: var(--text-on-active-2);
   --color-accent: var(--accent);
@@ -53,6 +54,8 @@
   --color-danger-strong: var(--danger-strong);
   --color-danger-text: var(--danger-text);
   --color-danger-icon-out: var(--danger-icon-out);
+  --color-danger-surface: var(--danger-surface);
+  --color-danger-border: var(--danger-border);
   --color-warning: var(--warning);
   --color-muted-badge: var(--muted-badge);
   --color-divider: var(--divider);
@@ -100,6 +103,7 @@
     overflow: hidden;
   }
   button, input, select, textarea { font: inherit; color: inherit; }
+  input::placeholder, textarea::placeholder { color: var(--placeholder); opacity: 1; }
   ::selection { background: var(--accent-soft); }
   /* 全局 focus-visible：2px 强调色，偏移 2px */
   :where(button, a, input, textarea, select, [role='button'], [role='tab'], [role='radio'], [role='menuitem'], [tabindex]):focus-visible {
