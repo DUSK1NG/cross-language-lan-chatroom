@@ -1,4 +1,5 @@
 pub(crate) mod auth;
+pub(crate) mod bots;
 pub(crate) mod files;
 mod io;
 mod mls;
@@ -9,6 +10,8 @@ pub(crate) mod storage;
 mod transfer;
 
 pub use auth::{AuthConfig, AuthControl};
+#[allow(unused_imports)]
+pub use bots::{BotEventSink, BotRuntimeEvent};
 pub(crate) use auth::{
     INVALID_CREDENTIALS_MSG, is_invalid_credentials_error, login_error_code, validate_credentials,
 };
@@ -48,6 +51,17 @@ struct Peer {
     recovery_upload: Option<recovery::RecoveryUpload>,
     group_management: bool,
     group_attachments: bool,
+}
+
+pub(super) fn parse_slash_command(content: &str) -> Option<String> {
+    let trimmed = content.trim();
+    let token = trimmed.split_whitespace().next()?;
+    match token.to_ascii_lowercase().as_str() {
+        "/new" | "/reset" | "/status" | "/cancel" | "/bot-ping" => {
+            Some(token.to_ascii_lowercase())
+        }
+        _ => None,
+    }
 }
 
 fn hide_group_attachment(message: &mut Message) {
@@ -103,10 +117,11 @@ impl Default for OnlineLimits {
 }
 
 pub struct Online {
-    store: Store,
+    pub(crate) store: Store,
     push: Option<Push>,
     bot_key: Option<BotKey>,
     bot_user_code: Option<String>,
+    bot_events: Option<BotEventSink>,
     peers: HashMap<Uuid, Peer>,
     accounts: HashMap<String, Vec<Uuid>>,
     limits: OnlineLimits,
@@ -148,6 +163,7 @@ impl Online {
             push,
             bot_key,
             bot_user_code: None,
+            bot_events: None,
             peers: HashMap::new(),
             accounts: HashMap::new(),
             limits,
@@ -388,7 +404,17 @@ impl Online {
     fn handle_command(&mut self, id: Uuid, identity: &Identity, request: &Message) -> Result<()> {
         match request.kind.as_str() {
             "dm_contacts" => {
-                let users = self.store.contacts(&identity.code)?;
+                let mut users = self.store.contacts(&identity.code)?;
+                if let Some(legacy_bot) = self.bot_user_code.as_deref() {
+                    for user in &mut users {
+                        if user.user_code.eq_ignore_ascii_case(legacy_bot) {
+                            user.is_bot = true;
+                            if user.bot_type.is_empty() {
+                                user.bot_type = "astrbot".into();
+                            }
+                        }
+                    }
+                }
                 self.deliver(
                     id,
                     Message {
@@ -400,13 +426,22 @@ impl Online {
             }
             "dm_lookup" => {
                 let target = private_target(identity, request)?;
-                let user = self.store.account(&target)?;
+                let mut user = self.store.resolve_dm_target(&identity.code, &target)?;
+                if self.bot_user_code.as_deref() == Some(target.as_str()) {
+                    user.is_bot = true;
+                    if user.bot_type.is_empty() {
+                        user.bot_type = "astrbot".into();
+                    }
+                }
                 self.deliver(
                     id,
                     Message {
                         kind: request.kind.clone(),
                         username: user.username,
                         user_code: user.user_code,
+                        is_bot: user.is_bot,
+                        bot_id: user.bot_id,
+                        bot_type: user.bot_type,
                         command_id: request.command_id.clone(),
                         ..Message::default()
                     },
@@ -467,6 +502,10 @@ impl Online {
             }
             "bot_persona_save" | "bot_persona_get" | "bot_persona_list" | "bot_persona_delete"
             | "bot_persona_index" | "bot_persona_fetch" => self.persona(id, identity, request)?,
+            "bot.list" | "bot.create" | "bot.update" | "bot.rotate_token" | "bot.delete"
+            | "bot.confirm.respond" | "bot.stream.cancel" => {
+                self.bot_command(id, identity, request)?;
+            }
             "group_list" | "group_create" | "group_detail" | "group_send" | "group_history"
             | "group_leave" | "group_invite" | "group_kick" | "group_role" | "group_transfer"
             | "group_update" | "group_announce" | "group_dissolve" => {
@@ -524,7 +563,13 @@ impl Online {
             is_valid_client_message_id(&request.message_id),
             Rejected("私信缺少有效的消息编号")
         );
-        self.store.account(&target)?;
+        let target_user = self.store.resolve_dm_target(&identity.code, &target)?;
+        let target_is_bot = target_user.is_bot
+            || self.bot_user_code.as_deref() == Some(target.as_str());
+        ensure!(
+            !(target_is_bot && request.crypto.is_some()),
+            Rejected("AI 机器人会话不支持端到端加密")
+        );
         let message = Message {
             kind: "private_chat".into(),
             message_id: request.message_id.clone(),
@@ -538,6 +583,7 @@ impl Online {
             },
             crypto: request.crypto.clone(),
             image_size: image.map_or(0, |image| image.size),
+            reply_to_message_id: request.reply_to_message_id.clone(),
             created_at: now(),
             delivery_state: "sent".into(),
             ..Message::default()
@@ -576,6 +622,33 @@ impl Online {
         self.deliver_account(sender, message);
         if message.target_user_code == sender {
             // Self-chat (文件传输助手): already delivered to every active device of `sender`.
+            return;
+        }
+        if let Ok(Some(bot)) = self.store.get_account_bot(&message.target_user_code) {
+            if bot.enabled && bot.owner_code == sender {
+                let slash = parse_slash_command(&message.content);
+                let event_type = if slash.is_some() {
+                    "command.slash"
+                } else {
+                    "message.dm"
+                };
+                self.emit_bot_event(
+                    &bot.bot_id,
+                    event_type,
+                    serde_json::json!({
+                        "message_id": message.message_id,
+                        "sender_code": sender,
+                        "sender_name": message.username,
+                        "content": message.content,
+                        "slash_command": slash,
+                        "image_size": message.image_size,
+                        "attachment_id": message.attachment_id,
+                        "file_name": message.file_name,
+                        "reply_to_message_id": message.reply_to_message_id,
+                        "created_at": message.created_at,
+                    }),
+                );
+            }
             return;
         }
         if self.bot_user_code.as_deref() == Some(message.target_user_code.as_str()) {

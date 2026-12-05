@@ -35,7 +35,22 @@ impl Online {
         } else {
             user_code(&request.target_user_code)?
         };
-        let mut profile = self.store.profile(owner, &target)?;
+        let mut profile = match self.store.profile(owner, &target) {
+            Ok(mut found) => {
+                if self.bot_user_code.as_deref() == Some(target.as_str()) {
+                    found.is_bot = true;
+                    if found.bot_type.is_empty() {
+                        found.bot_type = "astrbot".into();
+                    }
+                }
+                found
+            }
+            Err(_) if request.kind == "profile_get" => self
+                .store
+                .bot_profile_for(owner, &target)?
+                .ok_or(Rejected("找不到该用户代码"))?,
+            Err(error) => return Err(error),
+        };
         let (first, second) = pair(owner, &target);
         match request.kind.as_str() {
             "profile_get" => {}
@@ -345,6 +360,48 @@ impl Online {
         if let Some(push) = &self.push {
             for code in members.iter().filter(|code| code.as_str() != sender) {
                 push.notify_group(code, sender, &message.message_id, &message.group_id);
+            }
+        }
+        if message.crypto.is_none()
+            && let Ok(group_bots) = self.store.bots_for_group(&message.group_id)
+        {
+            let slash = super::parse_slash_command(&message.content);
+            for bot in group_bots {
+                if !bot.enabled {
+                    continue;
+                }
+                let mentioned = message
+                    .content
+                    .to_ascii_lowercase()
+                    .contains(&format!("@{}", bot.bot_id.to_ascii_lowercase()))
+                    || message
+                        .content
+                        .to_ascii_lowercase()
+                        .contains(&format!("@{}", bot.display_name.to_ascii_lowercase()));
+                if bot.trigger_mode == "all" || mentioned || slash.is_some() {
+                    let event_type = if slash.is_some() {
+                        "command.slash"
+                    } else {
+                        "message.group_mention"
+                    };
+                    self.emit_bot_event(
+                        &bot.bot_id,
+                        event_type,
+                        serde_json::json!({
+                            "group_id": message.group_id,
+                            "message_id": message.message_id,
+                            "sender_code": sender,
+                            "sender_name": message.username,
+                            "content": message.content,
+                            "slash_command": slash,
+                            "image_size": message.image_size,
+                            "attachment_id": message.attachment_id,
+                            "file_name": message.file_name,
+                            "reply_to_message_id": message.reply_to_message_id,
+                            "created_at": message.created_at,
+                        }),
+                    );
+                }
             }
         }
         Ok(())

@@ -82,6 +82,13 @@ CREATE TABLE IF NOT EXISTS chat_messages (
     online_file_size INTEGER NOT NULL DEFAULT 0,
     storage_counted INTEGER NOT NULL DEFAULT 0,
     revision INTEGER NOT NULL DEFAULT 0,
+    is_bot INTEGER NOT NULL DEFAULT 0,
+    bot_id TEXT NOT NULL DEFAULT '',
+    bot_type TEXT NOT NULL DEFAULT '',
+    reasoning_content TEXT NOT NULL DEFAULT '',
+    stream_state TEXT NOT NULL DEFAULT '',
+    confirm_card_json TEXT,
+    reply_to_message_id TEXT NOT NULL DEFAULT '',
     UNIQUE(sender_code, conversation_key, message_id)
 );
 CREATE INDEX IF NOT EXISTS idx_chat_messages_conversation
@@ -171,6 +178,48 @@ CREATE TABLE IF NOT EXISTS recovery_backups (
     byte_size INTEGER NOT NULL,
     revision INTEGER NOT NULL DEFAULT 1,
     updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS account_bots (
+    bot_id TEXT PRIMARY KEY,
+    owner_code TEXT NOT NULL,
+    bot_type TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    avatar TEXT NOT NULL DEFAULT '',
+    token_hash TEXT NOT NULL UNIQUE,
+    visibility_scope TEXT NOT NULL DEFAULT 'self_dm',
+    allowed_group_ids_json TEXT NOT NULL DEFAULT '[]',
+    trigger_mode TEXT NOT NULL DEFAULT 'mention',
+    perm_basic_chat INTEGER NOT NULL DEFAULT 1,
+    perm_rich_media INTEGER NOT NULL DEFAULT 0,
+    perm_room_actions INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_account_bots_owner ON account_bots(owner_code);
+CREATE TABLE IF NOT EXISTS bot_idempotency (
+    bot_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    status_code INTEGER NOT NULL DEFAULT 200,
+    response_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(bot_id, request_id)
+);
+CREATE TABLE IF NOT EXISTS bot_confirm_cards (
+    card_id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL,
+    owner_code TEXT NOT NULL,
+    conversation_kind TEXT NOT NULL,
+    conversation_key TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL,
+    allow_label TEXT NOT NULL DEFAULT '允许一次',
+    deny_label TEXT NOT NULL DEFAULT '拒绝',
+    status TEXT NOT NULL DEFAULT 'pending',
+    decided_by TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    decided_at TEXT NOT NULL DEFAULT ''
 );
 ";
 
@@ -593,6 +642,34 @@ impl Store {
                 "storage_counted",
                 "ALTER TABLE chat_messages ADD COLUMN storage_counted INTEGER NOT NULL DEFAULT 0",
             ),
+            (
+                "is_bot",
+                "ALTER TABLE chat_messages ADD COLUMN is_bot INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "bot_id",
+                "ALTER TABLE chat_messages ADD COLUMN bot_id TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "bot_type",
+                "ALTER TABLE chat_messages ADD COLUMN bot_type TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "reasoning_content",
+                "ALTER TABLE chat_messages ADD COLUMN reasoning_content TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "stream_state",
+                "ALTER TABLE chat_messages ADD COLUMN stream_state TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "confirm_card_json",
+                "ALTER TABLE chat_messages ADD COLUMN confirm_card_json TEXT",
+            ),
+            (
+                "reply_to_message_id",
+                "ALTER TABLE chat_messages ADD COLUMN reply_to_message_id TEXT NOT NULL DEFAULT ''",
+            ),
         ] {
             if !columns.iter().any(|name| name == column) {
                 tx.execute(migration, [])?;
@@ -668,6 +745,32 @@ impl Store {
         ).optional()?.ok_or_else(|| Rejected("找不到该用户代码").into())
     }
 
+    /// 解析私聊目标：优先匹配真人账号，其次匹配归属于 `requester` 的已启用多类型 Bot。
+    pub fn resolve_dm_target(&self, requester: &str, target: &str) -> Result<OnlineUser> {
+        if let Ok(account) = self.account(target) {
+            return Ok(account);
+        }
+        self.0
+            .query_row(
+                "SELECT display_name,bot_id,bot_type FROM account_bots
+                 WHERE bot_id=?1 AND owner_code=?2 AND enabled=1",
+                params![target, requester],
+                |row| {
+                    let bot_id: String = row.get(1)?;
+                    Ok(OnlineUser {
+                        username: row.get(0)?,
+                        user_code: bot_id.clone(),
+                        is_bot: true,
+                        bot_id,
+                        bot_type: row.get(2)?,
+                        ..OnlineUser::default()
+                    })
+                },
+            )
+            .optional()?
+            .ok_or_else(|| Rejected("找不到该用户代码").into())
+    }
+
     pub fn contacts(&self, code: &str) -> Result<Vec<OnlineUser>> {
         let mut statement = self.0.prepare(
             "SELECT a.username,a.user_code FROM accounts a JOIN (
@@ -676,9 +779,32 @@ impl Store {
                GROUP BY peer ORDER BY latest DESC LIMIT 200
              ) c ON a.normalized_code=c.peer ORDER BY c.latest DESC",
         )?;
-        Ok(statement
+        let mut users = statement
             .query_map([code, code, code], online_user)?
-            .collect::<rusqlite::Result<Vec<_>>>()?)
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut bot_stmt = self.0.prepare(
+            "SELECT display_name,bot_id,bot_type FROM account_bots
+             WHERE owner_code=?1 AND enabled=1 ORDER BY created_at DESC",
+        )?;
+        let bots = bot_stmt
+            .query_map([code], |row| {
+                let bot_id: String = row.get(1)?;
+                Ok(OnlineUser {
+                    username: row.get(0)?,
+                    user_code: bot_id.clone(),
+                    is_bot: true,
+                    bot_id,
+                    bot_type: row.get(2)?,
+                    ..OnlineUser::default()
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for bot in bots {
+            if !users.iter().any(|existing| existing.user_code.eq_ignore_ascii_case(&bot.user_code)) {
+                users.push(bot);
+            }
+        }
+        Ok(users)
     }
 
     pub(crate) fn prune_conversation(db: &Connection, kind: &str, key: &str) -> Result<()> {
@@ -714,6 +840,11 @@ impl Store {
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
+        let confirm_card = message
+            .confirm_card
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
         // Use a savepoint so the collision check, insert and active-window prune are always atomic,
         // whether the caller already opened an outer transaction or handed us a bare Connection.
         db.execute_batch("SAVEPOINT persist_chat")?;
@@ -737,11 +868,31 @@ impl Store {
             let changed = db.execute(
                 "INSERT INTO chat_messages
                     (message_id,kind,conversation_key,room,sender_username,sender_code,target_code,content,
-                     delivery_state,created_at,online_image,crypto_json)
-                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                     delivery_state,created_at,online_image,crypto_json,
+                     is_bot,bot_id,bot_type,reasoning_content,stream_state,confirm_card_json,reply_to_message_id)
+                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                  ON CONFLICT(sender_code,conversation_key,message_id) DO NOTHING",
-                params![message.message_id, kind, key, message.room, message.username, author, target,
-                    message.content, message.delivery_state, message.created_at, image, crypto],
+                params![
+                    message.message_id,
+                    kind,
+                    key,
+                    message.room,
+                    message.username,
+                    author,
+                    target,
+                    message.content,
+                    message.delivery_state,
+                    message.created_at,
+                    image,
+                    crypto,
+                    i64::from(message.is_bot),
+                    message.bot_id,
+                    message.bot_type,
+                    message.reasoning_content,
+                    message.stream_state,
+                    confirm_card,
+                    message.reply_to_message_id
+                ],
             )?;
             if changed != 0 {
                 Self::prune_conversation(db, kind, key)?;
@@ -830,7 +981,8 @@ impl Store {
         let mut statement = self.0.prepare(&format!(
             "SELECT chat_messages.id,message_id,COALESCE(room,''),sender_username,sender_code,
                     COALESCE(target_code,''),content,delivery_state,created_at,recalled,
-                    COALESCE(online_image_size,length(online_image),0),revision,COALESCE(f.id,''),COALESCE(f.name,''),COALESCE(f.size,0),crypto_json
+                    COALESCE(online_image_size,length(online_image),0),revision,COALESCE(f.id,''),COALESCE(f.name,''),COALESCE(f.size,0),crypto_json,
+                    COALESCE(is_bot,0),COALESCE(bot_id,''),COALESCE(bot_type,''),COALESCE(reasoning_content,''),COALESCE(stream_state,''),confirm_card_json,COALESCE(reply_to_message_id,'')
              FROM chat_messages LEFT JOIN online_files f ON f.chat_id=chat_messages.id
              WHERE kind=?1 AND conversation_key=?2 AND chat_messages.id>?6
                AND (?3='' OR chat_messages.id < (SELECT id FROM chat_messages
@@ -875,7 +1027,8 @@ impl Store {
         let mut statement = self.0.prepare(
             "SELECT chat_messages.id,message_id,COALESCE(room,''),sender_username,sender_code,
                     target_code,content,delivery_state,created_at,recalled,
-                    COALESCE(online_image_size,length(online_image),0),revision,COALESCE(f.id,''),COALESCE(f.name,''),COALESCE(f.size,0),crypto_json
+                    COALESCE(online_image_size,length(online_image),0),revision,COALESCE(f.id,''),COALESCE(f.name,''),COALESCE(f.size,0),crypto_json,
+                    COALESCE(is_bot,0),COALESCE(bot_id,''),COALESCE(bot_type,''),COALESCE(reasoning_content,''),COALESCE(stream_state,''),confirm_card_json,COALESCE(reply_to_message_id,'')
              FROM chat_messages LEFT JOIN online_files f ON f.chat_id=chat_messages.id
              WHERE kind='private' AND target_code=? AND delivery_state='sent' AND recalled=0
              ORDER BY chat_messages.id LIMIT ?",
@@ -914,6 +1067,18 @@ fn stored_message(row: &Row<'_>) -> rusqlite::Result<(i64, Message)> {
             })
         })
         .transpose()?;
+    let confirm_card = row
+        .get::<_, Option<String>>(21)?
+        .map(|raw| {
+            serde_json::from_str(&raw).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    21,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })
+        })
+        .transpose()?;
     Ok((
         row.get(0)?,
         Message {
@@ -936,6 +1101,13 @@ fn stored_message(row: &Row<'_>) -> rusqlite::Result<(i64, Message)> {
             file_name: row.get(13)?,
             logical_size: row.get(14)?,
             crypto,
+            is_bot: row.get::<_, i64>(16)? != 0,
+            bot_id: row.get(17)?,
+            bot_type: row.get(18)?,
+            reasoning_content: if recalled { String::new() } else { row.get(19)? },
+            stream_state: row.get(20)?,
+            confirm_card: if recalled { None } else { confirm_card },
+            reply_to_message_id: row.get(22)?,
             ..Message::default()
         },
     ))

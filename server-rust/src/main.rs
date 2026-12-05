@@ -27,7 +27,7 @@ use lan_chat_protocol::{
     ONLINE_GROUPS, ONLINE_IMAGES, ONLINE_MESSAGE_EDIT, ONLINE_SOCIAL, read_message, write_message,
 };
 use lan_chat_protocol::{
-    E2EE_DM_TEXT, E2EE_GROUP_TEXT, ONLINE_BOT_KEY_SYNC, ONLINE_BOT_PERSONA_SYNC,
+    BOT_PLATFORM, E2EE_DM_TEXT, E2EE_GROUP_TEXT, ONLINE_BOT_KEY_SYNC, ONLINE_BOT_PERSONA_SYNC,
     ONLINE_BOT_SETTINGS, ONLINE_GROUP_ATTACHMENTS, ONLINE_GROUP_MANAGEMENT, ONLINE_HISTORY_PAGES,
     RECOVERY_BACKUP,
 };
@@ -796,6 +796,10 @@ async fn serve(
         .capabilities
         .iter()
         .any(|value| value == RECOVERY_BACKUP);
+    let bot_platform = request
+        .capabilities
+        .iter()
+        .any(|value| value == BOT_PLATFORM);
 
     let id = Uuid::new_v4();
     let (tx, mut outgoing) = mpsc::channel(256);
@@ -884,6 +888,9 @@ async fn serve(
     }
     if recovery_backup {
         capabilities.push(RECOVERY_BACKUP.into());
+    }
+    if bot_platform {
+        capabilities.push(BOT_PLATFORM.into());
     }
 
     let session_result: Result<()> = async {

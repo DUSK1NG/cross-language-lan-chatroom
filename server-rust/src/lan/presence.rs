@@ -100,6 +100,7 @@ impl Hub {
                 user_code: peer.identity.display_code.clone(),
                 room: peer.room.clone(),
                 is_admin: peer.admin,
+                ..OnlineUser::default()
             });
         }
         users.sort();

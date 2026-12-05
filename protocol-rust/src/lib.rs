@@ -26,9 +26,11 @@ pub const ONLINE_SOCIAL: &str = "online-social-v1";
 pub const ONLINE_BOT_SETTINGS: &str = "online-bot-settings-v1";
 pub const ONLINE_BOT_KEY_SYNC: &str = "online-bot-key-sync-v1";
 pub const ONLINE_BOT_PERSONA_SYNC: &str = "online-bot-persona-sync-v1";
+pub const BOT_PLATFORM: &str = "bot-platform-v1";
+pub const ACCOUNT_BOT_MAX_COUNT: i64 = 20;
 pub const BOT_PERSONA_MAX_COUNT: i64 = 20;
 pub const BOT_PERSONA_ID_MAX_BYTES: usize = 256;
-pub const BOT_PERSONA_PROMPT_MAX_BYTES: usize = 16 * 1024;
+pub const BOT_PERSONA_PROMPT_MAX_BYTES: usize = 48 * 1024;
 pub const BOT_PERSONA_ERROR_MAX_BYTES: usize = 1024;
 pub const ONLINE_GROUPS: &str = "online-groups-v1";
 pub const ONLINE_GROUP_MANAGEMENT: &str = "online-group-management-v1";
@@ -285,5 +287,84 @@ mod tests {
         assert!(!is_valid_client_message_id(&"a".repeat(
             MAX_MESSAGE_ID_BYTES + 1
         )));
+    }
+
+    #[test]
+    fn bot_platform_types_round_trip_and_prompt_limit_is_in_range() {
+        const {
+            assert!(BOT_PERSONA_PROMPT_MAX_BYTES >= 32 * 1024);
+            assert!(BOT_PERSONA_PROMPT_MAX_BYTES <= 64 * 1024);
+            assert!(BOT_PERSONA_PROMPT_MAX_BYTES + 4096 < MAX_FRAME_BYTES);
+        }
+
+        let bot = AccountBot {
+            bot_id: "bot0123456789".into(),
+            owner_code: "alice".into(),
+            bot_type: "dsh".into(),
+            display_name: "大肥鱼助手".into(),
+            avatar: "🐟".into(),
+            visibility_scope: "selected_groups".into(),
+            allowed_group_ids: vec!["g-1".into()],
+            trigger_mode: "mention".into(),
+            permissions: BotPermissions {
+                basic_chat: true,
+                rich_media: true,
+                room_actions: false,
+            },
+            enabled: true,
+            created_at: "2026-12-05T10:00:00Z".into(),
+            updated_at: "2026-12-05T10:00:00Z".into(),
+        };
+        let encoded = serde_json::to_string(&bot).unwrap();
+        let decoded: AccountBot = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.bot_id, "bot0123456789");
+        assert_eq!(decoded.bot_type, "dsh");
+        assert!(decoded.permissions.rich_media);
+        assert!(!decoded.permissions.room_actions);
+
+        let plain = Message {
+            kind: "private_chat".into(),
+            content: "hi".into(),
+            ..Message::default()
+        };
+        let plain_json = serde_json::to_string(&plain).unwrap();
+        for omitted in [
+            "is_bot",
+            "bot_id",
+            "bot_type",
+            "reasoning_content",
+            "stream_state",
+            "ephemeral",
+            "confirm_card",
+            "reply_to_message_id",
+        ] {
+            assert!(!plain_json.contains(omitted), "default message should omit {omitted}");
+        }
+
+        let bot_msg = Message {
+            kind: "group_message".into(),
+            is_bot: true,
+            bot_id: "bot0123456789".into(),
+            bot_type: "open".into(),
+            reasoning_content: "先分析问题".into(),
+            stream_state: "streaming".into(),
+            ephemeral: true,
+            confirm_card: Some(serde_json::json!({
+                "card_id": "c-1",
+                "title": "执行操作",
+                "status": "pending"
+            })),
+            reply_to_message_id: "m-0".into(),
+            ..Message::default()
+        };
+        let round: Message = serde_json::from_str(&serde_json::to_string(&bot_msg).unwrap()).unwrap();
+        assert!(round.is_bot);
+        assert_eq!(round.bot_id, "bot0123456789");
+        assert_eq!(round.bot_type, "open");
+        assert_eq!(round.reasoning_content, "先分析问题");
+        assert_eq!(round.stream_state, "streaming");
+        assert!(round.ephemeral);
+        assert_eq!(round.reply_to_message_id, "m-0");
+        assert_eq!(round.confirm_card.unwrap()["card_id"], "c-1");
     }
 }

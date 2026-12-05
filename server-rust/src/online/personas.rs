@@ -22,6 +22,23 @@ impl Online {
             .as_ref()
             .ok_or(Rejected("服务器未启用人格同步"))?;
         let (revision, content) = self.store.persona(cipher, &identity.code, request)?;
+        if matches!(
+            request.kind.as_str(),
+            "bot_persona_save" | "bot_persona_delete"
+        ) && let Ok(bots) = self.store.list_account_bots(&identity.code)
+        {
+            for bot in bots {
+                self.emit_bot_event(
+                    &bot.bot_id,
+                    "persona.updated",
+                    serde_json::json!({
+                        "owner_code": identity.code,
+                        "action": request.kind,
+                        "revision": revision,
+                    }),
+                );
+            }
+        }
         self.deliver(
             id,
             Message {
@@ -169,14 +186,14 @@ impl Store {
         ensure!(
             !persona.system_prompt.trim().is_empty()
                 && persona.system_prompt.len() <= BOT_PERSONA_PROMPT_MAX_BYTES,
-            Rejected("系统提示词须非空且不超过 16 KiB")
+            Rejected("系统提示词须非空且不超过 48 KiB")
         );
         ensure!(
             persona.custom_error_message.len() <= BOT_PERSONA_ERROR_MAX_BYTES,
             Rejected("自定义出错回复不超过 1 KiB")
         );
         persona.bot_user_code = user_code(&persona.bot_user_code)?;
-        self.account(&persona.bot_user_code)?;
+        self.resolve_dm_target(owner, &persona.bot_user_code)?;
         let reply = Message {
             kind: "bot_persona_get".into(),
             message_id: request.message_id.clone(),
@@ -475,6 +492,38 @@ mod tests {
         );
         drop(fixture);
         std::fs::remove_file(database)?;
+        Ok(())
+    }
+
+    #[test]
+    fn persona_prompt_accepts_48kib_and_rejects_oversized() -> Result<()> {
+        let database = std::env::temp_dir().join(format!(
+            "lan-chat-persona-48k-{}.db",
+            Uuid::new_v4()
+        ));
+        let mut fixture = Fixture::new(&database, Some(BotKey::new(&[7; 32])?))?;
+        let large_ok = serde_json::to_string(&BotPersona {
+            persona_id: "long_ok".into(),
+            bot_user_code: "botaa".into(),
+            system_prompt: "A".repeat(40 * 1024),
+            custom_error_message: String::new(),
+        })?;
+        let saved = fixture.call(0, "bot_persona_save", "", 0, large_ok);
+        assert_eq!(saved.kind, "bot_persona_save");
+        assert_eq!(saved.revision, 1);
+
+        let too_large = serde_json::to_string(&BotPersona {
+            persona_id: "too_big".into(),
+            bot_user_code: "botaa".into(),
+            system_prompt: "B".repeat(BOT_PERSONA_PROMPT_MAX_BYTES + 1),
+            custom_error_message: String::new(),
+        })?;
+        let rejected = fixture.call(0, "bot_persona_save", "", 0, too_large);
+        assert_eq!(rejected.kind, "error");
+        assert!(rejected.content.contains("48 KiB"));
+
+        drop(fixture);
+        let _ = std::fs::remove_file(database);
         Ok(())
     }
 }
