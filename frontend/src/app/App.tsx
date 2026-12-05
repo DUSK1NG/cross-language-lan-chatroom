@@ -101,7 +101,7 @@ export function App({ bridge }: AppProps) {
   }
 
   return (
-    <MotionConfig reducedMotion={effectsEnabled ? 'never' : 'always'}>
+    <MotionConfig reducedMotion={effectsEnabled ? 'user' : 'always'}>
       <TooltipProvider>
         <div className="app-atmosphere h-full w-full">
           <div key={view} className="view-enter h-full w-full">{content}</div>

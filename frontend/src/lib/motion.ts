@@ -1,8 +1,18 @@
 import { useEffect, useState } from 'react';
 
-/** Motion gate shared by CSS and Framer Motion for the selected performance profile. */
+const REDUCED_MOTION_QUERY = '(prefers-reduced-motion: reduce)';
+
+/** True when the OS requests reduced motion. */
+export function prefersReducedMotion(): boolean {
+  return typeof window !== 'undefined'
+    && typeof window.matchMedia === 'function'
+    && window.matchMedia(REDUCED_MOTION_QUERY).matches;
+}
+
+/** Motion gate shared by CSS and Framer Motion for the performance profile and OS preference. */
 export function effectsDisabled(): boolean {
-  return typeof document !== 'undefined' && document.documentElement.dataset.effects === 'off';
+  return (typeof document !== 'undefined' && document.documentElement.dataset.effects === 'off')
+    || prefersReducedMotion();
 }
 
 /** Spec easing and durations, in seconds for Framer Motion. */
@@ -20,13 +30,29 @@ export function scaled(seconds: number) {
   return effectsDisabled() ? 0 : seconds * motionScale;
 }
 
-/** Re-render when the effects gate flips so MotionConfig follows it. */
+/** Reactively tracks OS prefers-reduced-motion changes. */
+export function usePrefersReducedMotion(): boolean {
+  const [reduced, setReduced] = useState(prefersReducedMotion);
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return undefined;
+    const media = window.matchMedia(REDUCED_MOTION_QUERY);
+    const update = () => setReduced(media.matches);
+    update();
+    media.addEventListener?.('change', update);
+    return () => media.removeEventListener?.('change', update);
+  }, []);
+  return reduced;
+}
+
+/** Re-render when the effects gate or OS reduced-motion setting flips so MotionConfig follows it. */
 export function useEffectsDisabled(): boolean {
+  const reduced = usePrefersReducedMotion();
   const [off, setOff] = useState(effectsDisabled);
   useEffect(() => {
+    setOff(effectsDisabled());
     const observer = new MutationObserver(() => setOff(effectsDisabled()));
     observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-effects'] });
     return () => observer.disconnect();
-  }, []);
-  return off;
+  }, [reduced]);
+  return off || reduced;
 }

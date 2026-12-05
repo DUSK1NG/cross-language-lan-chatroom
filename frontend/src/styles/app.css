@@ -563,3 +563,17 @@ html[data-bubble-motion='morph'] .message--peer[data-entering='true'] .cirrus-bu
 }
 
 html[data-scroll-motion='jump'] .cirrus-history { scroll-behavior: auto; }
+
+/* 服从系统「减弱动态效果」：直接呈现终态，不保留悬空位移或淡出遮挡。 */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+  :root {
+    --press-scale: 1;
+    --press-icon-scale: 1;
+  }
+}

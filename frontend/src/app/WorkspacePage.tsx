@@ -359,7 +359,8 @@ export function WorkspacePage({ bridge, state, onSettings, onReconnect, theme = 
                 加载更早的群消息
               </Button>
             )}
-            <MessageList state={state} bridge={bridge} onQuote={quoteMessage} canRecall={canRecall} entryUnread={entryUnread.current} sendAnchor={sendAnchor} />
+            <MessageList state={state} bridge={bridge} onQuote={quoteMessage} canRecall={canRecall} entryUnread={entryUnread.current} sendAnchor={sendAnchor}
+              onShowJoinQr={state.joinCode ? () => setQrOpen(true) : undefined} />
             <Composer state={state} bridge={bridge} quote={quote} onClearQuote={() => setQuote(null)} draft={draft} onDraftChange={setDraft}
               onCommandResult={() => undefined} focusAtEndToken={focusToken} uploadRequestToken={uploadToken} theme={theme} sendAnchor={sendAnchor} />
             <AnimatePresence>
