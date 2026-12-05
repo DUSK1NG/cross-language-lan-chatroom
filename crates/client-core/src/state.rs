@@ -291,10 +291,22 @@ impl State {
     }
 
     pub fn snapshot(&self, edition: Edition, host_available: bool) -> Value {
+        let connected = self.phase == "connected";
+        let e2ee_group_text = connected
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.has(lan_chat_protocol::E2EE_GROUP_TEXT));
+        let recovery_backup = connected
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.has(lan_chat_protocol::RECOVERY_BACKUP));
         let rooms = self.rooms.iter().map(|room| json!({
             "roomName":room.name, "memberCount":self.members.iter().filter(|member| member.room == room.name).count(),
             "unreadCount":self.unread.get(&format!("room:{}",room.name)).copied().unwrap_or(0),
-            "ownerCode":room.owner_code,"private":room.private,"canManage":room.can_manage,"passwordRequired":room.password_required
+            "ownerCode":room.owner_code,"private":room.private,"canManage":room.can_manage,"passwordRequired":room.password_required,
+            "mls": e2ee_group_text
         })).collect::<Vec<_>>();
         let direct = self.direct.values().map(|item| json!({
             "displayName":item.title, "userCode":item.user_code, "unreadCount":self.unread.get(&item.key()).copied().unwrap_or(0),
@@ -306,6 +318,7 @@ impl State {
             "id":group.id,"name":group.name,"role":group.role,"memberCount":group.member_count,
             "announcement":group.announcement,"ownerUserCode":group.owner_user_code,"invitedByUserCode":group.invited_by_user_code,
             "unreadCount":self.unread.get(&format!("group:{}", group.id)).copied().unwrap_or(0),
+            "mls": e2ee_group_text
         })).collect();
         let profile = |member: &OnlineProfile| {
             json!({
@@ -343,10 +356,13 @@ impl State {
         if let Some(error) = &self.last_error {
             conn["lastError"] = error.clone();
         }
-        let connected = self.phase == "connected";
         let mut navigation = json!({"page": if connected {"workspace"} else {"mode"}});
         if let Some(active) = &self.active {
-            navigation["activeConversation"] = json!(active);
+            let mut active_val = json!(active);
+            if e2ee_group_text && matches!(active.kind, "room" | "group") {
+                active_val["mls"] = json!(true);
+            }
+            navigation["activeConversation"] = active_val;
         }
         let mut discovered = self.discovered.values().collect::<Vec<_>>();
         discovered.sort_by(|left, right| left.name.cmp(&right.name));
@@ -380,6 +396,8 @@ impl State {
         });
         // Added outside the macro call: json! hits its recursion limit with one more key.
         snapshot["joinCode"] = join_code.unwrap_or(Value::Null);
+        snapshot["e2eeGroupText"] = json!(e2ee_group_text);
+        snapshot["recoveryBackup"] = json!(recovery_backup);
         snapshot
     }
 
@@ -444,7 +462,7 @@ impl State {
         };
         let content = if message.recalled {
             recalled_notice(&message.username, message.group_id.is_empty() || own)
-        } else if message.crypto.is_some() && attachment.is_none() {
+        } else if message.crypto.is_some() && attachment.is_none() && message.content.is_empty() {
             "加密内容暂不可读取".into()
         } else {
             message.content
