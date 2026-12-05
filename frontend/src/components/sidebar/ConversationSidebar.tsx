@@ -103,7 +103,7 @@ export function ConversationSidebar({ state, bridge, filter, onFilterChange, onC
               className="min-w-0 flex-1 bg-transparent text-body text-ink outline-none placeholder:text-placeholder [&::-webkit-search-cancel-button]:hidden focus-visible:outline-none" />
             {query && <button type="button" aria-label="清除搜索" onClick={() => setQuery('')} className="press inline-flex cursor-pointer text-ink-3 hover:text-ink"><X size={16} aria-hidden="true" /></button>}
           </label>
-        ) : <span className="flex-1 truncate text-body font-medium text-ink">{online ? 'LetsChat' : 'LAN Chat'}</span>}
+        ) : <span className="flex-1 truncate text-body font-medium text-ink">LetsChat</span>}
         <IconButton label={newLabel} onClick={onNew}><Plus size={20} aria-hidden="true" /></IconButton>
       </div>
       {!online && <FilterTabs value={filter} onValueChange={onFilterChange} />}

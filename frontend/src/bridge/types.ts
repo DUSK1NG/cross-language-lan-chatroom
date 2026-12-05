@@ -137,6 +137,9 @@ export type ConnectionApprovalRequest = {
 
 export type HostDefaults = {
   available?: boolean;
+  serverMissing?: boolean;
+  portBusy?: boolean;
+  reason?: string;
   unavailableReason?: string;
 };
 
@@ -204,6 +207,8 @@ export type DiagnosticsState = {
 export type BridgeState = {
   schemaVersion: 1;
   edition?: 'lan' | 'online';
+  dualMode?: boolean;
+  sessionRole?: '' | 'online' | 'lan-host' | 'lan-member';
   onlineFiles?: boolean;
   onlineGroups?: boolean;
   botPersonaSync?: boolean;
@@ -251,6 +256,22 @@ export type BridgeState = {
     username: string;
     userCode: string;
     caFile: string;
+  };
+  savedConnections?: {
+    online: {
+      serverIp: string;
+      serverPort: number;
+      username: string;
+      userCode: string;
+      caFile: string;
+    };
+    lan: {
+      serverIp: string;
+      serverPort: number;
+      username: string;
+      userCode: string;
+      caFile: string;
+    };
   };
   lanDiscovery?: LanDiscoveryState;
   hostDefaults?: HostDefaults;

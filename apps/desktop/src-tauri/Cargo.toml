@@ -7,14 +7,14 @@ rust-version = "1.91"
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
-online = ["dep:ureq"]
-desktop-updater = ["dep:reqwest", "dep:tauri-plugin-updater"]
+online = []
+desktop-updater = ["dep:minisign-verify", "dep:reqwest", "dep:tauri-plugin-updater"]
 
 [dependencies]
 anyhow.workspace = true
 base64 = "=0.22.1"
 chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
-minisign-verify = "=0.3.0"
+minisign-verify = { version = "=0.3.0", optional = true }
 ring = "=0.17.14"
 serde.workspace = true
 lan-chat-client-core = { path = "../../../crates/client-core" }
@@ -25,7 +25,7 @@ tauri-plugin-clipboard-manager = "=2.5.0"
 tauri-plugin-dialog = "=2.8.4"
 tauri-plugin-opener = "=2.7.3"
 tauri-plugin-updater = { version = "=2.14.1", default-features = false, features = ["rustls-tls"], optional = true }
-ureq = { version = "3", default-features = false, features = ["rustls", "json"], optional = true }
+ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
 
 [build-dependencies]
 tauri-build = "=2.7.6"

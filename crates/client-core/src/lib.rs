@@ -89,10 +89,13 @@ pub trait Ui: Send + Sync {
 
 #[cfg(feature = "desktop")]
 pub struct Client {
-    edition: Edition,
     dir: PathBuf,
     /// 首次运行生成并落盘的设备密钥，用于把局域网账号绑定到这台设备。
     device_secret: String,
+    /// 从历史在线目录迁移的独立设备密钥（若有），避免双旧目录合并时破坏既有 MLS 状态。
+    online_device_secret: Option<String>,
+    /// 从历史局域网目录迁移的独立设备密钥（若有），避免破坏房主端设备绑定。
+    lan_device_secret: Option<String>,
     host_dir: PathBuf,
     server_file: PathBuf,
     state: Mutex<State>,
@@ -155,6 +158,35 @@ pub(crate) struct Payload {
 const ONLINE_DEFAULT_SERVER: &str = "";
 
 #[cfg(feature = "desktop")]
+fn read_optional_connection(path: &Path) -> Result<Option<ConnectionForm>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes).context("读取连接设置")?)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).context("读取连接设置"),
+    }
+}
+
+#[cfg(feature = "desktop")]
+fn read_optional_secret(path: &Path) -> Option<String> {
+    fs::read_to_string(path)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| value.len() >= 16)
+}
+
+#[cfg(feature = "desktop")]
+fn probe_local_host_port_busy() -> bool {
+    match std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 8888)) {
+        Ok(listener) => {
+            drop(listener);
+            false
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => true,
+        Err(_) => false,
+    }
+}
+
+#[cfg(feature = "desktop")]
 impl Client {
     pub fn new(
         edition: Edition,
@@ -164,40 +196,67 @@ impl Client {
         ui: Arc<dyn Ui>,
     ) -> Result<Self> {
         fs::create_dir_all(&dir)?;
-        let path = dir.join("desktop-connection.json");
-        let saved = match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).context("读取连接设置")?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let mut form = ConnectionForm::default();
-                // 只在确实配置了默认地址时才预置；否则连接页会要求用户填写。
-                if edition == Edition::Online && !ONLINE_DEFAULT_SERVER.is_empty() {
-                    form.server_ip = ONLINE_DEFAULT_SERVER.into();
-                }
-                form
-            }
-            Err(error) => return Err(error).context("读取连接设置"),
+        let legacy_saved = read_optional_connection(&dir.join("desktop-connection.json"))?;
+        let saved_online = read_optional_connection(&dir.join("desktop-connection-online.json"))?
+            .or_else(|| (edition == Edition::Online).then(|| legacy_saved.clone()).flatten())
+            .unwrap_or_else(|| ConnectionForm {
+                server_ip: ONLINE_DEFAULT_SERVER.into(),
+                ..ConnectionForm::default()
+            });
+        let saved_lan = read_optional_connection(&dir.join("desktop-connection-lan.json"))?
+            .or_else(|| (edition == Edition::Lan).then(|| legacy_saved.clone()).flatten())
+            .unwrap_or_default();
+        let saved = match edition {
+            Edition::Online => saved_online.clone(),
+            Edition::Lan => saved_lan.clone(),
         };
         let secret_path = dir.join("device-secret");
-        let device_secret = match fs::read_to_string(&secret_path) {
-            Ok(value) if value.trim().len() >= 16 => value.trim().to_owned(),
-            _ => {
+        let device_secret = match read_optional_secret(&secret_path) {
+            Some(value) => value,
+            None => {
                 let generated = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
                 fs::write(&secret_path, &generated).context("保存设备密钥")?;
                 generated
             }
         };
+        let online_device_secret = read_optional_secret(&dir.join("device-secret-online"));
+        let lan_device_secret = read_optional_secret(&dir.join("device-secret-lan"));
         let trusted = dir.join("trusted-hosts");
+        let mut initial_state = State::new(edition, saved)
+            .with_saved_forms(saved_online, saved_lan)
+            .with_trusted_dir(trusted);
+        if server_file.is_file() {
+            initial_state.host_port_busy = probe_local_host_port_busy();
+        }
         Ok(Self {
-            edition,
             dir,
             device_secret,
+            online_device_secret,
+            lan_device_secret,
             host_dir,
             server_file,
-            state: Mutex::new(State::new(edition, saved).with_trusted_dir(trusted)),
+            state: Mutex::new(initial_state),
             lifecycle: tokio::sync::Mutex::new(()),
             dropped: Mutex::new(None),
             ui,
         })
+    }
+
+    pub(crate) fn device_secret_for(&self, edition: Edition) -> &str {
+        match edition {
+            Edition::Online => self
+                .online_device_secret
+                .as_deref()
+                .unwrap_or(&self.device_secret),
+            Edition::Lan => self
+                .lan_device_secret
+                .as_deref()
+                .unwrap_or(&self.device_secret),
+        }
+    }
+
+    fn current_edition(&self) -> Edition {
+        self.state.lock().expect("client state").edition
     }
 
     /// 登记一次窗口拖放的文件，返回给前端的一次性 id；新的拖放会顶替尚未使用的旧拖放。
@@ -256,18 +315,44 @@ impl Client {
         let kind = command.kind.as_str();
         let id = &command.id;
         match kind {
+            "session.setMode" => {
+                let target = match payload.mode.as_str() {
+                    "online" => Edition::Online,
+                    "lan" => Edition::Lan,
+                    _ => bail!("未知连接模式"),
+                };
+                let _lifecycle = self.lifecycle.lock().await;
+                self.stop_session_for(target).await?;
+                let mut state = self.state.lock().expect("client state");
+                if target == Edition::Lan && self.server_file.is_file() {
+                    state.host_port_busy = probe_local_host_port_busy();
+                }
+                self.publish(&state);
+            }
             "session.connectOnline"
             | "session.connectRemote"
             | "session.connectLocalHost"
             | "session.connectDiscoveredHost" => {
                 let online = kind == "session.connectOnline";
-                ensure!(
-                    online == (self.edition == Edition::Online),
-                    "所选连接方式与应用版本不符"
-                );
+                let target_edition = if online {
+                    Edition::Online
+                } else {
+                    Edition::Lan
+                };
                 let host = kind == "session.connectLocalHost";
                 if host {
-                    ensure!(self.server_file.is_file(), "找不到 Rust 房主服务端");
+                    ensure!(
+                        self.server_file.is_file(),
+                        "未找到本地房主引擎 lan-chat-server.exe，仅禁用创建本地聊天室，可正常加入局域网或登录在线账号"
+                    );
+                    if probe_local_host_port_busy() {
+                        let mut state = self.state.lock().expect("client state");
+                        state.host_port_busy = true;
+                        self.publish(&state);
+                        bail!(
+                            "本地 8888 端口已被占用，仅禁用创建本地聊天室，可正常加入局域网或登录在线账号"
+                        );
+                    }
                     payload.form.server_ip = "127.0.0.1".into();
                     payload.form.server_port = 8888;
                     payload.form.tls_server_name = "localhost".into();
@@ -317,6 +402,7 @@ impl Client {
                 let pending = trust.is_some().then(|| payload.form.ca_file.clone());
                 let result = self
                     .connect(Login {
+                        edition: target_edition,
                         form: payload.form,
                         password: payload.password,
                         join_code: payload.join_code,
@@ -338,7 +424,13 @@ impl Client {
                 self.close().await?;
             }
             "session.discoverLanHosts" => {
-                ensure!(self.edition == Edition::Lan, "在线版使用服务器地址");
+                {
+                    let state = self.state.lock().expect("client state");
+                    ensure!(
+                        state.phase != "connected" || state.edition == Edition::Lan,
+                        "当前处于在线模式，请先切换到局域网模式"
+                    );
+                }
                 self.scan().await?;
             }
             "session.chooseCertificate" => {
@@ -365,7 +457,7 @@ impl Client {
                 ));
             }
             "session.joinInvite" => {
-                ensure!(self.edition == Edition::Lan, "在线版没有入房码");
+                ensure!(self.current_edition() == Edition::Lan, "在线模式没有入房码");
                 let (code, name) = {
                     let state = self.state.lock().expect("client state");
                     let (join, _) = state
@@ -404,7 +496,7 @@ impl Client {
             "recovery.backup.create" => {
                 let session = self.active_session()?;
                 ensure!(
-                    self.edition == Edition::Online && session.has(RECOVERY_BACKUP),
+                    self.current_edition() == Edition::Online && session.has(RECOVERY_BACKUP),
                     "当前服务器不支持聊天记录云端恢复备份"
                 );
                 let result = Box::pin(
@@ -416,7 +508,7 @@ impl Client {
             "recovery.backup.restore" => {
                 let session = self.active_session()?;
                 ensure!(
-                    self.edition == Edition::Online && session.has(RECOVERY_BACKUP),
+                    self.current_edition() == Edition::Online && session.has(RECOVERY_BACKUP),
                     "当前服务器不支持聊天记录云端恢复备份"
                 );
                 let result = Box::pin(
@@ -428,7 +520,7 @@ impl Client {
             "recovery.backup.delete" => {
                 let session = self.active_session()?;
                 ensure!(
-                    self.edition == Edition::Online && session.has(RECOVERY_BACKUP),
+                    self.current_edition() == Edition::Online && session.has(RECOVERY_BACKUP),
                     "当前服务器不支持聊天记录云端恢复备份"
                 );
                 session
@@ -519,7 +611,8 @@ impl Client {
                     wire.content = payload.content;
                     wire.created_at = now();
                     wire.delivery_state = "queued".into();
-                    state.add(wire, self.edition, None, false);
+                    let edition = state.edition;
+                    state.add(wire, edition, None, false);
                     self.publish(&state);
                     return Ok(Some(json!({})));
                 }
@@ -540,7 +633,8 @@ impl Client {
                 message.user_code.clone_from(&state.identity.user_code);
                 message.created_at = now();
                 message.delivery_state = "queued".into();
-                state.add(message, self.edition, None, false);
+                let edition = state.edition;
+                state.add(message, edition, None, false);
                 self.publish(&state);
                 return Ok(Some(json!({})));
             }
@@ -631,7 +725,8 @@ impl Client {
                     wire.user_code.clone_from(&state.identity.user_code);
                     wire.created_at = now();
                     wire.delivery_state = "queued".into();
-                    state.add(wire, self.edition, None, false);
+                    let edition = state.edition;
+                    state.add(wire, edition, None, false);
                     self.publish(&state);
                     return Ok(Some(json!({})));
                 }
@@ -666,7 +761,8 @@ impl Client {
                 message.user_code.clone_from(&state.identity.user_code);
                 message.created_at = now();
                 message.delivery_state = "queued".into();
-                state.add(message, self.edition, None, false);
+                let edition = state.edition;
+                state.add(message, edition, None, false);
                 self.publish(&state);
                 return Ok(Some(json!({})));
             }
@@ -723,8 +819,9 @@ impl Client {
                     None
                 };
                 let session = self.active_session()?;
+                let edition = self.current_edition();
                 if kind == "attachment.chooseUpload" {
-                    ensure!(self.edition == Edition::Lan, "在线文件请选择在线传输入口");
+                    ensure!(edition == Edition::Lan, "在线文件请选择在线传输入口");
                     let _transfer = session
                         .connection
                         .transfer
@@ -746,7 +843,7 @@ impl Client {
                         );
                     }
                 } else if kind == "attachment.download" {
-                    let result = if self.edition == Edition::Online {
+                    let result = if edition == Edition::Online {
                         ensure!(session.has(ONLINE_FILES), "服务器尚未支持文件传输");
                         Box::pin(self.download_online(&session.connection, &payload.attachment_id))
                             .await
@@ -826,7 +923,7 @@ impl Client {
                 match kind {
                     "directory.refreshRooms" => message.kind = "rooms_request".into(),
                     "directory.loadMoreRooms" => {
-                        ensure!(self.edition == Edition::Lan, "在线版没有频道目录分页");
+                        ensure!(state.edition == Edition::Lan, "在线模式没有频道目录分页");
                         ensure!(session.has(LAN_DIRECTORY_PAGE), "服务器不支持频道目录分页");
                         // 请求发出前就进入加载态，失败时在下面统一复位，保留已加载的频道。
                         state.rooms_loading = true;
@@ -846,7 +943,7 @@ impl Client {
                         }
                     }
                     "directory.refreshUsers" => {
-                        message.kind = if self.edition == Edition::Online {
+                        message.kind = if state.edition == Edition::Online {
                             "dm_contacts"
                         } else {
                             "users_request"
@@ -876,7 +973,7 @@ impl Client {
                                 .identity
                                 .user_code
                                 .eq_ignore_ascii_case(&payload.form.user_code);
-                        if self.edition == Edition::Online
+                        if state.edition == Edition::Online
                             && kind == "conversation.openPrivate"
                             && !is_self
                         {
@@ -1165,7 +1262,7 @@ impl Client {
                         }
                     }
                     "admin.action" | "message.recall"
-                        if kind == "message.recall" && self.edition == Edition::Online =>
+                        if kind == "message.recall" && state.edition == Edition::Online =>
                     {
                         message.kind = "message_recall".into();
                         message.message_id = payload.message_id;
@@ -1245,7 +1342,7 @@ impl Client {
                 self.decrypt_group_text(network, message);
                 let attachment = self.received_attachment(network, message);
                 let offline = message.kind == "offline_message";
-                if self.edition == Edition::Online
+                if state.edition == Edition::Online
                     && message.kind == "private_chat"
                     && !message
                         .user_code
@@ -1266,7 +1363,8 @@ impl Client {
                 {
                     state.outgoing.remove(&message.message_id);
                 }
-                state.add(message.clone(), self.edition, attachment, !offline);
+                let edition = state.edition;
+                state.add(message.clone(), edition, attachment, !offline);
             }
             "dm_backlog_end" => network.send(Message {
                 kind: "dm_ack_batch".into(),
@@ -1280,7 +1378,10 @@ impl Client {
                     ..Message::default()
                 })?;
             }
-            "system" => state.add(message.clone(), self.edition, None, false),
+            "system" => {
+                let edition = state.edition;
+                state.add(message.clone(), edition, None, false);
+            }
             "delivery_receipt" => {
                 state.update_delivery(&message.message_id, &message.delivery_state);
                 if message.delivery_state == "delivered" {
@@ -1520,7 +1621,7 @@ impl Client {
                     Conversation::room(&message.room)
                 };
                 let key = reference.key();
-                let online = self.edition == Edition::Online;
+                let online = state.edition == Edition::Online;
                 let mut rows = Vec::new();
                 for mut item in std::mem::take(&mut message.messages) {
                     self.decrypt_group_text(network, &mut item);
@@ -1667,13 +1768,24 @@ impl Client {
     }
 
     async fn stop_session(&self) -> Result<()> {
+        let edition = self.current_edition();
+        self.stop_session_for(edition).await
+    }
+
+    pub(crate) async fn stop_session_for(&self, next_edition: Edition) -> Result<()> {
         let session = {
             let mut state = self.state.lock().expect("client state");
             let session = state.session.take();
-            let mut next = State::new(self.edition, state.saved.clone())
+            let next_saved = match next_edition {
+                Edition::Online => state.saved_online.clone(),
+                Edition::Lan => state.saved_lan.clone(),
+            };
+            let mut next = State::new(next_edition, next_saved)
+                .with_saved_forms(state.saved_online.clone(), state.saved_lan.clone())
                 .with_trusted_dir(self.dir.join("trusted-hosts"));
             next.logging = state.logging;
             next.performance.clone_from(&state.performance);
+            next.host_port_busy = state.host_port_busy;
             *state = next;
             session
         };
@@ -1684,18 +1796,19 @@ impl Client {
     }
 
     fn snapshot(&self, state: &State) -> Value {
-        state.snapshot(
-            self.edition,
-            self.edition == Edition::Lan && self.server_file.is_file(),
-        )
+        state.snapshot(state.edition, self.server_file.is_file())
     }
 
     fn publish(&self, state: &State) {
         self.ui.emit("chat:state", self.snapshot(state));
     }
 
-    fn save_connection(&self, form: &ConnectionForm) -> Result<()> {
-        let path = self.dir.join("desktop-connection.json");
+    fn save_connection(&self, edition: Edition, form: &ConnectionForm) -> Result<()> {
+        let filename = match edition {
+            Edition::Online => "desktop-connection-online.json",
+            Edition::Lan => "desktop-connection-lan.json",
+        };
+        let path = self.dir.join(filename);
         let temporary = self.dir.join(format!(".connection-{}.tmp", Uuid::new_v4()));
         let body = serde_json::to_vec(form)?;
         fs::write(&temporary, body)?;
@@ -1866,7 +1979,7 @@ impl Client {
         {
             let mut state = self.state.lock().expect("client state");
             let mut crypto_guard = network.crypto.lock().expect("MLS state");
-            let online = self.edition == Edition::Online;
+            let online = state.edition == Edition::Online;
             for (conv_key, rows) in payload.histories {
                 let entry = state.histories.entry(conv_key).or_default();
                 for item in rows {
@@ -2567,6 +2680,73 @@ mod tests {
         let code = result["recoveryCode"].as_str().expect("recoveryCode string");
         crate::recovery::validate_recovery_code(code).expect("generated code must be valid");
         assert_eq!(code.split('-').count(), 6);
+        fs::remove_dir_all(dir).expect("清理临时目录");
+    }
+
+    #[tokio::test]
+    async fn runtime_mode_switch_clears_session_state_and_keeps_saved_profiles_separate() {
+        let (client, _ui, dir) = client(Edition::Online);
+        {
+            let mut state = client.state.lock().expect("client state");
+            state.saved_online.server_ip = "online.example.com".into();
+            state.saved_online.username = "AliceOnline".into();
+            state.saved_lan.server_ip = "192.168.1.50".into();
+            state.saved_lan.username = "AliceLan".into();
+            state.identity.username = "AliceOnline".into();
+            state.identity.user_code = "A001".into();
+            state.rooms.push(lan_chat_protocol::RoomInfo {
+                name: "stale-room".into(),
+                ..Default::default()
+            });
+            state.histories.insert("dm:b001".into(), vec![state::Row::default()]);
+        }
+
+        dispatch(&client, "sw-lan", "session.setMode", json!({"mode":"lan"})).await;
+        let lan_snap = client.state();
+        assert_eq!(lan_snap["edition"], json!("lan"));
+        assert_eq!(lan_snap["dualMode"], json!(true));
+        assert_eq!(lan_snap["savedConnection"]["serverIp"], json!("192.168.1.50"));
+        assert_eq!(lan_snap["savedConnections"]["online"]["serverIp"], json!("online.example.com"));
+        assert_eq!(lan_snap["savedConnections"]["lan"]["serverIp"], json!("192.168.1.50"));
+        assert_eq!(lan_snap["rooms"], json!([]));
+        assert_eq!(lan_snap["activeMessages"], json!([]));
+        assert_eq!(lan_snap["identity"]["userCode"], json!(""));
+
+        dispatch(&client, "sw-online", "session.setMode", json!({"mode":"online"})).await;
+        let online_snap = client.state();
+        assert_eq!(online_snap["edition"], json!("online"));
+        assert_eq!(online_snap["savedConnection"]["serverIp"], json!("online.example.com"));
+        assert_eq!(online_snap["savedConnection"]["username"], json!("AliceOnline"));
+
+        fs::remove_dir_all(dir).expect("清理临时目录");
+    }
+
+    #[tokio::test]
+    async fn missing_host_binary_disables_only_local_host_creation() {
+        let (client, ui, dir) = client(Edition::Online);
+        let snap = client.state();
+        assert_eq!(snap["hostDefaults"]["available"], json!(false));
+        assert_eq!(snap["hostDefaults"]["serverMissing"], json!(true));
+        assert!(
+            snap["hostDefaults"]["reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("lan-chat-server.exe")
+        );
+
+        dispatch(
+            &client,
+            "host-missing",
+            "session.connectLocalHost",
+            json!({"username":"Alice","userCode":"A001","password":"secret-password"}),
+        )
+        .await;
+        assert!(failure(&ui, "host-missing").contains("lan-chat-server.exe"));
+
+        // Mode switch to LAN & LAN discovery still work without the local host binary.
+        dispatch(&client, "to-lan", "session.setMode", json!({"mode":"lan"})).await;
+        assert_eq!(client.state()["edition"], json!("lan"));
+
         fs::remove_dir_all(dir).expect("清理临时目录");
     }
 }
