@@ -1,5 +1,6 @@
 mod admission;
 mod archive;
+mod bot_api;
 mod health;
 mod lan;
 mod mls_store;
@@ -105,6 +106,9 @@ struct Args {
     /// 健康/指标端点监听地址。默认关闭，只允许 loopback。
     #[arg(long)]
     health_listen: Option<String>,
+    /// 开放 Bot 网关监听地址（`/bot/v1/ws` + `/bot/v1/*`）；非 loopback 地址强制使用 TLS。
+    #[arg(long)]
+    bot_api_listen: Option<String>,
     #[arg(long)]
     cert: Option<PathBuf>,
     #[arg(long)]
@@ -417,7 +421,33 @@ async fn main() -> Result<()> {
         FileIoService::new(DEFAULT_FILE_IO_CONCURRENCY),
     );
     online.set_bot_user_code(bot_user_code);
+    let bot_api_rx = if args.bot_api_listen.is_some() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        online.set_bot_event_sink(Some(tx));
+        Some(rx)
+    } else {
+        None
+    };
     let online = Arc::new(Mutex::new(online));
+    if let (Some(listen), Some(rx)) = (args.bot_api_listen.as_deref(), bot_api_rx) {
+        let addr = bot_api::parse_bot_api_listen(listen)?;
+        let api_listener = TcpListener::bind(addr)
+            .await
+            .context("绑定开放 Bot 网关地址")?;
+        let api_tls = if addr.ip().is_loopback() {
+            None
+        } else {
+            Some(tls.clone())
+        };
+        let api_state = bot_api::BotApiState::new(online.clone(), bot_api::BotApiConfig::default())?;
+        api_state.spawn_background(rx);
+        tokio::spawn(async move {
+            if let Err(error) = bot_api::serve(api_listener, api_tls, api_state).await {
+                eprintln!("bot api server stopped: {error:#}");
+            }
+        });
+        eprintln!("bot api listening on {addr}");
+    }
     let database = Arc::new(args.db.clone());
     let auth_pool = Arc::new(AuthPool::new(args.db, args.max_auth_concurrency));
     let maintenance = online.clone();
