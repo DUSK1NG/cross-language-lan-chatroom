@@ -272,6 +272,7 @@ public final class MainActivity extends Activity {
     private boolean botSettingsAvailable;
     private boolean botKeySyncAvailable;
     private boolean botPersonaSyncAvailable;
+    private boolean recoveryBackupAvailable;
     private Contact groupDetails;
     private boolean directorySelected;
     private LinearLayout messages;
@@ -698,6 +699,7 @@ public final class MainActivity extends Activity {
                 boolean supportsBotSettings = supports(capabilities, "online-bot-settings-v1");
                 boolean supportsBotKeySync = supports(capabilities, "online-bot-key-sync-v1");
                 boolean supportsBotPersonaSync = supports(capabilities, "online-bot-persona-sync-v1");
+                boolean supportsRecoveryBackup = supports(capabilities, "recovery-backup-v1");
                 main.post(() -> {
                     if (isDestroyed() || generation != attempt) {
                         closeConnection(session);
@@ -732,6 +734,7 @@ public final class MainActivity extends Activity {
                     botSettingsAvailable = supportsBotSettings;
                     botKeySyncAvailable = supportsBotKeySync;
                     botPersonaSyncAvailable = supportsBotPersonaSync;
+                    recoveryBackupAvailable = supportsRecoveryBackup;
                     authenticating = false;
                     reconnectDelay = 2000;
                     if (firstLogin) {
@@ -3716,6 +3719,7 @@ public final class MainActivity extends Activity {
         addSpaced(options, permission, 8);
         addSpaced(options, button("检查更新", false, this::showUpdates), 16);
         addSpaced(options, button("机器人设置", false, this::showBotSettings), 16);
+        addSpaced(options, button("聊天记录恢复码", false, this::showRecoveryBackup), 16);
         TextView dangerTitle = label("危险操作", 13, DANGER);
         dangerTitle.setPadding(dp(4), 0, 0, 0);
         addSpaced(options, dangerTitle, 24);
@@ -3724,7 +3728,14 @@ public final class MainActivity extends Activity {
         GradientDrawable dangerCard = surface(DANGER_BG, 18);
         dangerCard.setStroke(dp(1), DANGER);
         dangerZone.setBackground(dangerCard);
-        dangerZone.addView(label("退出后会断开当前账号并回到登录页。", 13, MUTED));
+        dangerZone.addView(label("退出后会断开当前账号并回到登录页；重置本地加密钥匙仅重建当前账号的本地群聊加密密钥，不删除其他本地数据。", 13, MUTED));
+        Button resetKeys = button("重置本地加密钥匙", false, () -> new AlertDialog.Builder(this)
+                .setTitle("重置本地加密钥匙？")
+                .setMessage("仅当本机群聊加密钥匙损坏或无法解密时使用。操作会清理当前账号的本地加密钥匙并生成新钥匙，不会删除其他本地文件。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("确认重置", (dialog, which) -> resetLocalEncryptionKeys()).show());
+        resetKeys.setTextColor(DANGER);
+        addSpaced(dangerZone, resetKeys, 12);
         Button logout = button("退出登录", false, () -> {
             int unsent = unsentCount(ownCode);
             if (unsent == 0) {
@@ -3746,6 +3757,287 @@ public final class MainActivity extends Activity {
         LinearLayout body = socialPage("检查更新", this::showSettings, false);
         body.setPadding(0, dp(14), 0, dp(16));
         new UpdateScreen(body);
+    }
+
+    private void resetLocalEncryptionKeys() {
+        String account = ownCode;
+        if (account == null || account.isEmpty()) {
+            toast("请先登录账号");
+            return;
+        }
+        socialRequests.execute(() -> {
+            try {
+                MlsKeyStore.resetLocalKeysAndRelease(MainActivity.this, account);
+                main.post(() -> {
+                    if (!isDestroyed()) toast("已重置本地加密钥匙，后续可安全重新入组");
+                });
+            } catch (java.security.GeneralSecurityException | IOException error) {
+                main.post(() -> {
+                    if (!isDestroyed()) toast("重置本地加密钥匙失败 · " + errorText(error));
+                });
+            }
+        });
+    }
+
+    private void showRecoveryBackup() {
+        LinearLayout body = socialPage("聊天记录恢复码", this::showSettings, false);
+        body.setPadding(0, dp(14), 0, dp(16));
+        new RecoveryBackupScreen(body);
+    }
+
+    private Map<String, List<RecoveryBackupClient.BackupRow>> snapshotHistoriesForBackup() {
+        Map<String, List<RecoveryBackupClient.BackupRow>> out = new LinkedHashMap<>();
+        String selfCode = ownCode == null ? "" : ownCode;
+        for (Map.Entry<String, Map<String, ChatMessage>> entry : histories.entrySet()) {
+            String rawKey = entry.getKey();
+            String convKey = groupDirectory.containsKey(rawKey) ? "group:" + rawKey : "dm:" + rawKey;
+            List<RecoveryBackupClient.BackupRow> rows = new ArrayList<>();
+            for (ChatMessage row : entry.getValue().values()) {
+                if (row.recalled() || row.text() == null || row.text().isEmpty()) continue;
+                Instant when = row.time() != null ? row.time() : Instant.now();
+                String clock = CLOCK.format(when.atZone(ZoneId.systemDefault()));
+                rows.add(new RecoveryBackupClient.BackupRow(
+                        row.id(),
+                        row.authorName() == null ? "" : row.authorName(),
+                        row.author() == null ? "" : row.author(),
+                        clock,
+                        when.toString(),
+                        row.text(),
+                        row.author() != null && row.author().equalsIgnoreCase(selfCode),
+                        false
+                ));
+            }
+            if (!rows.isEmpty()) out.put(convKey, rows);
+        }
+        return out;
+    }
+
+    private int applyRestoredBackupHistories(Map<String, List<RecoveryBackupClient.BackupRow>> restored) {
+        int count = 0;
+        for (Map.Entry<String, List<RecoveryBackupClient.BackupRow>> entry : restored.entrySet()) {
+            String convKey = entry.getKey();
+            String peerKey = convKey;
+            if (convKey.startsWith("group:")) peerKey = convKey.substring("group:".length());
+            else if (convKey.startsWith("dm:")) peerKey = convKey.substring("dm:".length());
+            else if (convKey.startsWith("room:")) peerKey = convKey.substring("room:".length());
+            peerKey = key(peerKey);
+            Map<String, ChatMessage> target = histories.computeIfAbsent(peerKey, ignored -> new LinkedHashMap<>());
+            for (RecoveryBackupClient.BackupRow item : entry.getValue()) {
+                if (item.systemMessage() || item.content().isEmpty()) continue;
+                Instant when = Instant.now();
+                if (!item.createdAt().isEmpty()) {
+                    try {
+                        when = Instant.parse(item.createdAt());
+                    } catch (DateTimeParseException ignored) {
+                        // Fall back to current timestamp if a legacy row omitted ISO time.
+                    }
+                }
+                String msgId = item.messageId().isEmpty() ? UUID.randomUUID().toString() : item.messageId();
+                String author = item.userCode().isEmpty() ? (ownCode == null ? "" : ownCode) : item.userCode();
+                String name = item.displayName().isEmpty() ? author : item.displayName();
+                ChatMessage row = new ChatMessage(msgId, author, name, item.content(), 0, when, "delivered", 0, false, null);
+                target.merge(messageKey(row), row, MainActivity::mergeMessage);
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private final class RecoveryBackupScreen {
+        private final LinearLayout screenPage = page;
+        private final EditText codeInput;
+        private final TextView status;
+        private final List<View> controls = new ArrayList<>();
+        private boolean busy;
+
+        RecoveryBackupScreen(LinearLayout body) {
+            body.addView(label("聊天记录恢复码仅保存在您的设备上，上传云端前会在本地完成加密，服务器只存储密文。请妥善保管恢复码，遗失后无法找回云端备份。", 14, MUTED));
+
+            codeInput = field("点击「生成恢复码」或粘贴已有聊天记录恢复码", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+            codeInput.setSaveEnabled(false);
+            codeInput.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+            addSpaced(body, codeInput, 14);
+            controls.add(codeInput);
+
+            LinearLayout codeActions = new LinearLayout(MainActivity.this);
+            Button generate = button("生成恢复码", false, this::generateCode);
+            Button copy = button("复制恢复码", false, this::copyCode);
+            controls.add(generate);
+            controls.add(copy);
+            codeActions.addView(generate, new LinearLayout.LayoutParams(0, -2, 1));
+            LinearLayout.LayoutParams second = new LinearLayout.LayoutParams(0, -2, 1);
+            second.setMarginStart(dp(8));
+            codeActions.addView(copy, second);
+            addSpaced(body, codeActions, 10);
+
+            Button backup = button("加密并备份到云端", true, this::createBackup);
+            Button restore = button("从云端恢复聊天记录", false, this::restoreBackup);
+            Button delete = button("删除云端备份", false, this::confirmDelete);
+            delete.setTextColor(DANGER);
+            controls.add(backup);
+            controls.add(restore);
+            controls.add(delete);
+            addSpaced(body, backup, 14);
+            addSpaced(body, restore, 10);
+            addSpaced(body, delete, 10);
+
+            status = label(recoveryBackupAvailable ? "" : "当前服务器不支持聊天记录云端恢复备份", 13, MUTED);
+            status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+            addSpaced(body, status, 12);
+        }
+
+        private void setBusy(boolean value, String message) {
+            busy = value;
+            for (View control : controls) control.setEnabled(!value);
+            if (message != null) status.setText(message);
+        }
+
+        private void generateCode() {
+            if (busy) return;
+            setBusy(true, "正在生成聊天记录恢复码…");
+            socialRequests.execute(() -> {
+                try {
+                    String generated = MlsCryptoBridge.defaultBackend().generateRecoveryCode();
+                    main.post(() -> {
+                        if (isDestroyed() || page != screenPage) return;
+                        codeInput.setText(generated);
+                        setBusy(false, "已生成新的聊天记录恢复码，请妥善保存");
+                    });
+                } catch (IOException error) {
+                    main.post(() -> {
+                        if (isDestroyed() || page != screenPage) return;
+                        setBusy(false, "生成聊天记录恢复码失败 · " + errorText(error));
+                    });
+                }
+            });
+        }
+
+        private void copyCode() {
+            String value = codeInput.getText().toString().trim();
+            if (value.isEmpty()) {
+                status.setText("请先生成或填写聊天记录恢复码");
+                return;
+            }
+            ClipData clip = ClipData.newPlainText("聊天记录恢复码", value);
+            PersistableBundle extras = new PersistableBundle();
+            extras.putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true);
+            clip.getDescription().setExtras(extras);
+            getSystemService(ClipboardManager.class).setPrimaryClip(clip);
+            status.setText("已复制聊天记录恢复码");
+            if (Build.VERSION.SDK_INT < 33) toast("已复制聊天记录恢复码");
+        }
+
+        private void createBackup() {
+            if (busy) return;
+            ChatConnection session = connection;
+            String account = ownCode;
+            if (session == null || account == null) {
+                status.setText("连接尚未恢复，请稍后重试");
+                return;
+            }
+            if (!recoveryBackupAvailable) {
+                status.setText("当前服务器不支持聊天记录云端恢复备份");
+                return;
+            }
+            String code = codeInput.getText().toString().trim();
+            if (code.isEmpty()) {
+                status.setText("请先生成或填写聊天记录恢复码");
+                return;
+            }
+            Map<String, List<RecoveryBackupClient.BackupRow>> snapshot = snapshotHistoriesForBackup();
+            setBusy(true, "正在本地加密并上传聊天记录备份…");
+            socialRequests.execute(() -> {
+                try {
+                    byte[] plaintext = RecoveryBackupClient.encodePayloadV1(snapshot);
+                    RecoveryBackupClient.BackupResult result = RecoveryBackupClient.uploadEncryptedBackup(
+                            session::request, account, code, plaintext);
+                    main.post(() -> {
+                        if (isDestroyed() || page != screenPage) return;
+                        setBusy(false, "已完成加密备份（修订 #" + result.revision() + "，" + result.byteSize() + " 字节）");
+                    });
+                } catch (IOException | JSONException error) {
+                    main.post(() -> {
+                        if (isDestroyed() || page != screenPage) return;
+                        setBusy(false, "加密备份失败 · " + errorText(error));
+                    });
+                }
+            });
+        }
+
+        private void restoreBackup() {
+            if (busy) return;
+            ChatConnection session = connection;
+            String account = ownCode;
+            if (session == null || account == null) {
+                status.setText("连接尚未恢复，请稍后重试");
+                return;
+            }
+            if (!recoveryBackupAvailable) {
+                status.setText("当前服务器不支持聊天记录云端恢复备份");
+                return;
+            }
+            String code = codeInput.getText().toString().trim();
+            if (code.isEmpty()) {
+                status.setText("请先填写聊天记录恢复码");
+                return;
+            }
+            setBusy(true, "正在下载并在本地解密聊天记录备份…");
+            socialRequests.execute(() -> {
+                try {
+                    RecoveryBackupClient.RestoreResult result = RecoveryBackupClient.downloadAndDecryptBackup(
+                            session::request, account, code);
+                    Map<String, List<RecoveryBackupClient.BackupRow>> restored =
+                            RecoveryBackupClient.decodePayloadV1(result.plaintext());
+                    main.post(() -> {
+                        if (isDestroyed() || page != screenPage) return;
+                        int count = applyRestoredBackupHistories(restored);
+                        setBusy(false, "已恢复 " + count + " 条聊天记录（修订 #" + result.revision() + "）");
+                    });
+                } catch (IOException | JSONException error) {
+                    main.post(() -> {
+                        if (isDestroyed() || page != screenPage) return;
+                        setBusy(false, "恢复聊天记录失败 · " + errorText(error));
+                    });
+                }
+            });
+        }
+
+        private void confirmDelete() {
+            if (busy) return;
+            new AlertDialog.Builder(MainActivity.this)
+                    .setTitle("删除云端备份？")
+                    .setMessage("删除后云端加密聊天记录备份将不可恢复，本机已有记录不受影响。")
+                    .setNegativeButton("取消", null)
+                    .setPositiveButton("确认删除", (dialog, which) -> deleteBackup())
+                    .show();
+        }
+
+        private void deleteBackup() {
+            ChatConnection session = connection;
+            if (session == null) {
+                status.setText("连接尚未恢复，请稍后重试");
+                return;
+            }
+            if (!recoveryBackupAvailable) {
+                status.setText("当前服务器不支持聊天记录云端恢复备份");
+                return;
+            }
+            setBusy(true, "正在删除云端备份…");
+            socialRequests.execute(() -> {
+                try {
+                    RecoveryBackupClient.deleteBackup(session::request);
+                    main.post(() -> {
+                        if (isDestroyed() || page != screenPage) return;
+                        setBusy(false, "已删除云端聊天记录备份");
+                    });
+                } catch (IOException | JSONException error) {
+                    main.post(() -> {
+                        if (isDestroyed() || page != screenPage) return;
+                        setBusy(false, "删除云端备份失败 · " + errorText(error));
+                    });
+                }
+            });
+        }
     }
 
     /**
