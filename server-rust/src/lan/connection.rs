@@ -627,6 +627,8 @@ pub(super) async fn serve(
                     "attachment.init"
                     | "attachment.resume"
                     | "attachment.commit"
+                    | "history_request"
+                    | "mls.key_package.publish"
                     | "mls.key_package.fetch"
                     | "mls.group.create"
                     | "mls.group.proposal"
