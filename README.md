@@ -1,21 +1,25 @@
-# LAN Chat
+# LetsChat
+
+<p>
+  <img src="assets/brand/lchat-wordmark.svg" alt="LChat Wordmark" height="44" />
+</p>
 
 [![CI](https://github.com/DUSK1NG/cross-language-lan-chatroom/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/DUSK1NG/cross-language-lan-chatroom/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/DUSK1NG/cross-language-lan-chatroom?label=release)](https://github.com/DUSK1NG/cross-language-lan-chatroom/releases/latest)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Android-4a4a4a)
 
-一个 Windows 聊天程序，有两种用法：
+**LetsChat**（原 `LANChat Online`）是一个自托管加密聊天工具，提供桌面端（Windows）与手机端（Android），不依赖任何第三方云服务：
 
-- **局域网版**：一个人（房主）在自己电脑上开一个聊天室，同一个局域网里的人就能加入聊天，不用注册账号。
-- **在线版**：你自己架一台服务器，大家注册账号后可以跨网络聊天，对方不在线时消息会先存着，等他上线再收到。
+- **LetsChat（在线版）**：你自己架一台服务器，大家注册账号后跨网络聊天，支持离线消息、群聊与私聊默认端到端加密、「聊天记录恢复码」云端加密备份、「我的设备 · 文件传输助手」以及账号独立多类型 AI Bot 开放平台。从旧版 `LAN Chat Online` 升级时，本机数据目录与旧升级清单均会自动平滑迁移不丢数据。
+- **LAN Chat（局域网版）**：一个人（房主）在自己电脑上开一个聊天室，同一个局域网里的人就能加入聊天，不用注册账号。
 
-另外还有 Android 手机版，同时支持在线版与局域网模式（支持扫码 / 邀请链接与 4 位入房码）。整个程序不依赖任何第三方云服务。
+另外还有 Android 手机版 **LetsChat**，同时支持在线账号与局域网模式（支持扫码 / 邀请链接与 4 位入房码）。
 
 | 版本 | 适合什么场景 | 你需要准备什么 |
 | --- | --- | --- |
-| 局域网版 `LANChat-Setup-x64.exe` | 同一个局域网（或虚拟局域网）里聊天 | 一台 Windows 电脑，不用注册 |
-| 在线版 `LANChat-Online-Setup-x64.exe` | 不在同一个网络，想长期使用 | 自己架服务器，并准备域名和证书 |
-| Android `LANChat-Android-arm64.apk` | 用手机连接在线服务器或局域网聊天室 | 在线版使用同一账号；局域网模式扫码或输入 4 位入房码 |
+| 在线版 LetsChat `LANChat-Online-Setup-x64.exe`（兼容老版本自动更新文件名） | 不在同一个网络，想长期使用 | 自己架服务器，并准备域名和证书 |
+| 局域网版 LAN Chat `LANChat-Setup-x64.exe` | 同一个局域网（或虚拟局域网）里聊天 | 一台 Windows 电脑，不用注册 |
+| Android LetsChat `LANChat-Android-arm64.apk` | 用手机连接在线服务器或局域网聊天室 | 在线版使用同一账号；局域网模式扫码或输入 4 位入房码 |
 
 ![局域网浅色界面](docs/assets/chat-light.png)
 
@@ -30,12 +34,13 @@
 - 发送的文件直接复用当前房间加密组密钥分块加密保存
 - 可以自动发现附近的聊天室，也可以手动填地址；有浅色和深色两种主题
 
-**在线版**
+**LetsChat 在线版**
 
 - 注册登录、离线消息、多台设备同时登录
-- 群聊与私聊文字默认端到端加密（长期群聊与 2 人多设备 MLS 组），服务端只存密文；AI 对话明确标注「AI 对话 · 非加密」
+- 群聊与私聊文字默认端到端加密（长期群聊与 2 人多设备 MLS 组），服务端只存密文；AI 对话依据协议正式标识并明确标注「AI 对话 · 非加密」
 - 侧边栏置顶「我的设备 · 文件传输助手」（电脑端与手机端同账号加密互传，支持「本账号常用设备免确认直收」）
 - 可选「聊天记录恢复码」云端加密备份（本机用恢复码加密后再上传，服务器解不开），换机重装输一次即可找回历史
+- 账号独立多类型 Bot 管理与开放平台：支持每账号创建多个独立 Bot（DSH / AstrBot / Open）并按需开关分层权限，提供 `/bot/v1/ws` 与 `/bot/v1/*` 开放接口（流式回复、可折叠思考过程、断线/超时自动收尾、确认卡片、群内「仅你可见」与反 SSRF 短时媒体代理），内置 `integrations/astrbot_plugin_lan_chat`（v0.3.0 五类组件与读图读文件）、`integrations/dsh-lanchat/` 模板与 `skills/lanchat-bot-connect/SKILL.md`
 - 群聊和群文件、已读提示，文件保存在服务器数据库旁边的 `.files` 文件夹里
 - 可选的手机推送，Android 能收到通知
 
@@ -46,8 +51,8 @@
 
 **两个版本都有**
 
-- 自动更新：只接受官方签名的安装包，验证不通过就不安装
-- 在程序里可以直接看版本更新说明
+- 自动更新：支持 GitHub 官方源与国内加速镜像源（`https://dl.dusk1ng.dev/`），只接受官方签名的安装包，验证不通过就不安装
+- 在程序里可以直接看版本更新说明（最新通俗更新说明见 [docs/release-notes/v2.0.0.md](docs/release-notes/v2.0.0.md)）
 
 ## 下载与安装
 
@@ -113,6 +118,9 @@ frontend/             React + Vite 界面
 android/              Android 客户端与 Rust 通信层
 tools/bootstrap/      统一运行包的启动器
 scripts/              构建、打包、发布与验收脚本
+integrations/         Bot 生态适配器（AstrBot v0.3.0 插件与 dsh-lanchat 模板）
+skills/               AI Agent 接入技能（lanchat-bot-connect）
+assets/brand/         分层纯矢量 LChat 字标与图标 SVG 源文件
 docs/                 架构、协议、发布与验收文档
 ```
 

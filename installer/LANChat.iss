@@ -9,7 +9,7 @@
   #define OutputDir "..\release"
 #endif
 #ifndef AppVersion
-  #define AppVersion "1.4.3"
+  #define AppVersion "2.0.0"
 #endif
 #ifndef Edition
   #define Edition "lan"

@@ -150,3 +150,50 @@ describe('android manifest', () => {
     assert.throws(() => buildAndroidManifest({ ...android, version: '1.4.10', tag: 'v1.4.10' }), /签名里的版本/);
   });
 });
+
+describe('v2.0.0 LetsChat release notes and official/mirror manifests', () => {
+  it('extracts plain-language user notes from docs/release-notes/v2.0.0.md and builds official + mirror links', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const { fileURLToPath } = await import('node:url');
+    const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+    const notesPath = path.join(root, releaseNotesPath('2.0.0'));
+    const raw = fs.readFileSync(notesPath, 'utf8');
+    const notes = plainNotes(raw);
+
+    assert.match(notes, /LetsChat/);
+    assert.match(notes, /端到端加密/);
+    assert.match(notes, /文件传输助手/);
+    assert.doesNotMatch(notes, /升级与安装说明/, 'plainNotes must extract only the ## 更新说明 section');
+
+    const online = buildManifest({
+      tag: 'v2.0.0',
+      version: '2.0.0',
+      edition: 'online',
+      installer: 'LANChat-Online-Setup-x64.exe',
+      signature: 'c2lnbmF0dXJl',
+      size: 2048,
+      notes,
+      keyId: '0123456789abcdef',
+      now: new Date('2026-12-05T00:00:00Z')
+    });
+    const officialOnline = 'https://github.com/DUSK1NG/cross-language-lan-chatroom/releases/download/v2.0.0/LANChat-Online-Setup-x64.exe';
+    assert.equal(online.platforms['windows-x86_64-online'].url, officialOnline);
+    assert.equal(online.platforms['windows-x86_64-online'].mirror_url, `${DEFAULT_MIRROR_PREFIX}${officialOnline}`);
+
+    const lan = buildManifest({
+      tag: 'v2.0.0',
+      version: '2.0.0',
+      edition: 'lan',
+      installer: 'LANChat-Setup-x64.exe',
+      signature: 'c2lnbmF0dXJl',
+      size: 2048,
+      notes,
+      keyId: '0123456789abcdef',
+      now: new Date('2026-12-05T00:00:00Z')
+    });
+    const officialLan = 'https://github.com/DUSK1NG/cross-language-lan-chatroom/releases/download/v2.0.0/LANChat-Setup-x64.exe';
+    assert.equal(lan.platforms['windows-x86_64-lan'].url, officialLan);
+    assert.equal(lan.platforms['windows-x86_64-lan'].mirror_url, `${DEFAULT_MIRROR_PREFIX}${officialLan}`);
+  });
+});

@@ -1,4 +1,4 @@
-# LAN Chat 文档索引
+# LetsChat 文档索引
 
 本文件是 `docs/` 的唯一入口。仓库根 `README.md` 面向使用者，这里面向开发、发布与接手维护。
 
@@ -30,6 +30,7 @@
 - [统一运行包](unified-package.md)
 - [安装器](installer.md)
 - [GitHub 发布](github-publishing.md)
+- [版本说明 v2.0.0](release-notes/v2.0.0.md)
 - [版本说明 v1.3.0](release-notes/v1.3.0.md)
 
 ## 决策与迁移
