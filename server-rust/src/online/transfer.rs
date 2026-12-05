@@ -186,7 +186,7 @@ impl Online {
                 Rejected("当前连接已有进行中的图片上传")
             );
             if group.is_none() {
-                self.store.account(&target)?;
+                self.store.resolve_dm_target(&identity.code, &target)?;
                 let key = conversation(&identity.code, &target);
                 if Store::private_message_state(
                     &self.store.0,
@@ -1085,7 +1085,7 @@ impl Store {
             Rejected("文件名无效，或文件超过 32 MiB")
         );
         if request.group_id.is_empty() {
-            self.account(target)?;
+            self.resolve_dm_target(&identity.code, target)?;
             // Pre-check with the declared size so an oversized file is refused before any row
             // or staging file exists; `commit_file` re-checks with the actual size.
             Self::check_undelivered_quota(&self.0, target, quota, size)?;

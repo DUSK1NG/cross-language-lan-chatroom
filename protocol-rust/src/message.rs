@@ -15,6 +15,12 @@ pub struct OnlineUser {
     pub user_code: String,
     pub room: String,
     pub is_admin: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_bot: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bot_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bot_type: String,
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -29,6 +35,122 @@ pub struct OnlineProfile {
     pub role: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub joined_at: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_bot: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bot_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bot_type: String,
+}
+
+/// 分层权限开关：基础对话 / 富媒体 / 房间动作。
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct BotPermissions {
+    pub basic_chat: bool,
+    pub rich_media: bool,
+    pub room_actions: bool,
+}
+
+impl Default for BotPermissions {
+    fn default() -> Self {
+        Self {
+            basic_chat: true,
+            rich_media: false,
+            room_actions: false,
+        }
+    }
+}
+
+/// 账号独立多类型 Bot 定义（支持 `dsh` / `astrbot` / `open`）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct AccountBot {
+    pub bot_id: String,
+    pub owner_code: String,
+    pub bot_type: String,
+    pub display_name: String,
+    pub avatar: String,
+    pub visibility_scope: String,
+    pub allowed_group_ids: Vec<String>,
+    pub trigger_mode: String,
+    pub permissions: BotPermissions,
+    pub enabled: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// 创建或轮换令牌时一次性返回明文 `bot_token`。
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct AccountBotWithToken {
+    pub bot: AccountBot,
+    pub bot_token: String,
+}
+
+/// `bot.create` 请求体（放在 `Message.content` JSON 中）。
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountBotCreateRequest {
+    pub bot_type: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub avatar: String,
+    #[serde(default)]
+    pub visibility_scope: String,
+    #[serde(default)]
+    pub allowed_group_ids: Vec<String>,
+    #[serde(default)]
+    pub trigger_mode: String,
+    #[serde(default)]
+    pub permissions: BotPermissions,
+}
+
+/// `bot.update` 请求体（放在 `Message.content` JSON 中）。
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountBotUpdateRequest {
+    pub bot_id: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub avatar: String,
+    #[serde(default)]
+    pub visibility_scope: String,
+    #[serde(default)]
+    pub allowed_group_ids: Vec<String>,
+    #[serde(default)]
+    pub trigger_mode: String,
+    #[serde(default)]
+    pub permissions: BotPermissions,
+    pub enabled: bool,
+}
+
+/// `bot.rotate_token` / `bot.delete` 请求体。
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountBotRef {
+    pub bot_id: String,
+}
+
+/// 交互确认卡片载荷（支持「允许一次 / 拒绝」）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct BotConfirmCard {
+    pub card_id: String,
+    pub title: String,
+    pub description: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub allow_label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub deny_label: String,
+}
+
+/// `bot.confirm.respond` 请求体。
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BotConfirmRespondRequest {
+    pub card_id: String,
+    pub decision: String,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -256,6 +378,30 @@ pub struct Message {
     /// 结构化错误码（如 `invalid_credentials`、`rate_limited`、`server_full`）；旧客户端可安全忽略。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub error_code: String,
+    /// 协议正式标记：消息或身份是否来自 Bot，替代前端/Android 启发式正则猜测。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_bot: bool,
+    /// 协议正式标记：来源或目标 Bot 的全局唯一 `bot_id`。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bot_id: String,
+    /// Bot 类型：`dsh` / `astrbot` / `open`。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bot_type: String,
+    /// 可折叠思考过程（流式 Bot 回复附带）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reasoning_content: String,
+    /// 流式回复状态：`streaming` / `done` / `interrupted`。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stream_state: String,
+    /// 群内「仅触发者可见」私密回复标记。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ephemeral: bool,
+    /// 交互确认卡片载荷（`BotConfirmCard` JSON）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_card: Option<Value>,
+    /// 引用的原消息编号（用于 Bot 回复与 AstrBot `Reply` 组件）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reply_to_message_id: String,
 }
 
 fn is_false(value: &bool) -> bool {

@@ -1884,7 +1884,7 @@ fn persona_request(kind: &str, content: &str, revision: i64) -> Result<Message> 
             ensure!(
                 !persona.system_prompt.trim().is_empty()
                     && persona.system_prompt.len() <= BOT_PERSONA_PROMPT_MAX_BYTES,
-                "系统提示词须非空且不超过 16 KiB"
+                "系统提示词须非空且不超过 48 KiB"
             );
             ensure!(
                 persona.custom_error_message.len() <= BOT_PERSONA_ERROR_MAX_BYTES,
@@ -2040,9 +2040,9 @@ mod tests {
             ("a\nb", "x", "", "人格编号"),
             (&"a".repeat(257), "x", "", "人格编号"),
             ("p", "  ", "", "系统提示词"),
-            ("p", &"x".repeat(16 * 1024 + 1), "", "系统提示词"),
+            ("p", &"x".repeat(BOT_PERSONA_PROMPT_MAX_BYTES + 1), "", "系统提示词"),
             ("p", "x", &"x".repeat(1025), "出错回复"),
-            // 每个引号经两层 JSON 转义后膨胀到 4 字节，16 KiB 的提示词会撑破单帧。
+            // 每个引号经两层 JSON 转义后膨胀到 4 字节，16 KiB 的引号提示词会撑破单帧。
             ("p", &"\"".repeat(16 * 1024), "", "单帧"),
         ] {
             let Err(error) = save(id, prompt, error) else {
