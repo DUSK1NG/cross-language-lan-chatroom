@@ -1,12 +1,21 @@
-mod discovery;
 pub mod mls;
+pub mod recovery;
+
+#[cfg(feature = "desktop")]
+mod discovery;
+#[cfg(feature = "desktop")]
 mod session;
+#[cfg(feature = "desktop")]
 mod state;
+#[cfg(feature = "desktop")]
 mod transfers;
+#[cfg(feature = "desktop")]
 mod trust;
 
+#[cfg(feature = "desktop")]
 pub use trust::{certificate_code, certificate_code_from_pem};
 
+#[cfg(feature = "desktop")]
 use std::{
     fs,
     io::Write,
@@ -14,8 +23,11 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+#[cfg(feature = "desktop")]
 use anyhow::{Context, Result, bail, ensure};
+#[cfg(feature = "desktop")]
 use chrono::{SecondsFormat, Utc};
+#[cfg(feature = "desktop")]
 use lan_chat_protocol::{
     BOT_PERSONA_ERROR_MAX_BYTES, BOT_PERSONA_ID_MAX_BYTES, BOT_PERSONA_PROMPT_MAX_BYTES,
     BotPersona, BotPersonaRef, BotPersonaSummary, JoinUri, LAN_DIRECTORY_PAGE, LAN_HISTORY_PAGES,
@@ -24,21 +36,30 @@ use lan_chat_protocol::{
     ONLINE_GROUPS, ONLINE_HISTORY_PAGES, ONLINE_IMAGES, ONLINE_SOCIAL, OnlineBotSettings,
     OnlineBotSettingsWithKey, ROOM_PASSWORD,
 };
+#[cfg(feature = "desktop")]
 use ring::digest::{SHA256, digest};
+#[cfg(feature = "desktop")]
 use serde::Deserialize;
+#[cfg(feature = "desktop")]
 use serde_json::{Value, json};
+#[cfg(feature = "desktop")]
 use uuid::Uuid;
 
+#[cfg(feature = "desktop")]
 use session::{Login, Network};
+#[cfg(feature = "desktop")]
 use state::{ConnectionForm, Conversation, State, merge};
+#[cfg(feature = "desktop")]
 use trust::{CertificateChanged, PINS_FILE, PinCheck, Pins};
 
+#[cfg(feature = "desktop")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Edition {
     Lan,
     Online,
 }
 
+#[cfg(feature = "desktop")]
 impl Edition {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -48,6 +69,7 @@ impl Edition {
     }
 }
 
+#[cfg(feature = "desktop")]
 pub enum Pick {
     Certificate,
     Attachment,
@@ -55,6 +77,7 @@ pub enum Pick {
     OnlineFiles,
 }
 
+#[cfg(feature = "desktop")]
 pub trait Ui: Send + Sync {
     fn emit(&self, event: &str, payload: Value);
     fn choose(&self, kind: Pick) -> Result<Vec<PathBuf>>;
@@ -62,6 +85,7 @@ pub trait Ui: Send + Sync {
     fn copy(&self, text: &str) -> Result<()>;
 }
 
+#[cfg(feature = "desktop")]
 pub struct Client {
     edition: Edition,
     dir: PathBuf,
@@ -76,6 +100,7 @@ pub struct Client {
     ui: Arc<dyn Ui>,
 }
 
+#[cfg(feature = "desktop")]
 #[derive(Deserialize)]
 struct Command {
     id: String,
@@ -84,9 +109,10 @@ struct Command {
     payload: Value,
 }
 
+#[cfg(feature = "desktop")]
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-struct Payload {
+pub(crate) struct Payload {
     #[serde(flatten)]
     form: ConnectionForm,
     password: String,
@@ -119,8 +145,10 @@ struct Payload {
 ///
 /// 刻意留空：把生产地址写进安装包等于把它公开给每个下载者，也让自建部署的连接页默认连到
 /// 别人的服务器。用户保存过的地址始终优先；首次启动时由连接页要求填写。
+#[cfg(feature = "desktop")]
 const ONLINE_DEFAULT_SERVER: &str = "";
 
+#[cfg(feature = "desktop")]
 impl Client {
     pub fn new(
         edition: Edition,
@@ -1303,6 +1331,7 @@ impl Client {
 }
 
 /// 按服务端 `personas.rs` 的相同限制构造账号人格请求，超限在发送前报错。
+#[cfg(feature = "desktop")]
 fn persona_request(kind: &str, content: &str, revision: i64) -> Result<Message> {
     let mut message = Message::default();
     match kind {
@@ -1346,16 +1375,19 @@ fn persona_request(kind: &str, content: &str, revision: i64) -> Result<Message> 
     Ok(message)
 }
 
+#[cfg(feature = "desktop")]
 fn error_payload(code: &str, detail: &str, source: &str, id: &str, retryable: bool) -> Value {
     json!({"code":code,"message":detail,"source":source,"retryable":retryable,"commandId":id})
 }
 
+#[cfg(feature = "desktop")]
 fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::AutoSi, true)
 }
 
 /// The address other machines on the LAN reach this one at: the source address the OS picks
 /// for an outbound packet. Connecting a UDP socket sends nothing.
+#[cfg(feature = "desktop")]
 fn lan_ipv4() -> Option<String> {
     let socket = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).ok()?;
     socket
@@ -1369,6 +1401,7 @@ fn lan_ipv4() -> Option<String> {
     }
 }
 
+#[cfg(feature = "desktop")]
 fn checksum(bytes: &[u8]) -> String {
     digest(&SHA256, bytes)
         .as_ref()
@@ -1379,8 +1412,10 @@ fn checksum(bytes: &[u8]) -> String {
 
 /// 按字节上限截断，退到最近的 UTF-8 字符边界。
 /// The name in a join link is only a preview; keeping it short keeps the QR code sparse.
+#[cfg(feature = "desktop")]
 const INVITE_NAME_BYTES: usize = 24;
 
+#[cfg(feature = "desktop")]
 fn truncate(text: &str, limit: usize) -> &str {
     let mut end = text.len().min(limit);
     while !text.is_char_boundary(end) {
@@ -1389,13 +1424,14 @@ fn truncate(text: &str, limit: usize) -> &str {
     &text[..end]
 }
 
+#[cfg(feature = "desktop")]
 fn filename(path: &Path) -> Result<&str> {
     path.file_name()
         .and_then(|name| name.to_str())
         .context("文件名不是有效 UTF-8")
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "desktop"))]
 mod tests {
     use std::net::{IpAddr, Ipv4Addr, TcpListener};
 

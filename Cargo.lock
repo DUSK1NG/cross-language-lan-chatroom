@@ -2764,6 +2764,7 @@ dependencies = [
  "lan-chat-protocol",
  "lan-chat-transport",
  "mls-rs",
+ "mls-rs-core",
  "mls-rs-crypto-rustcrypto",
  "rcgen",
  "ring",

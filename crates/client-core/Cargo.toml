@@ -4,20 +4,33 @@ version = "0.1.0"
 edition.workspace = true
 rust-version = "1.91"
 
+[features]
+default = ["desktop"]
+desktop = [
+    "dep:chrono",
+    "dep:lan-chat-protocol",
+    "dep:lan-chat-transport",
+    "dep:ring",
+    "dep:rustls-pemfile",
+    "dep:tokio",
+    "dep:uuid",
+]
+
 [dependencies]
 anyhow.workspace = true
 base64 = "=0.22.1"
-chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
-lan-chat-protocol.workspace = true
-lan-chat-transport = { path = "../../desktop-rust" }
+chrono = { version = "=0.4.45", default-features = false, features = ["clock"], optional = true }
+lan-chat-protocol = { workspace = true, optional = true }
+lan-chat-transport = { path = "../../desktop-rust", optional = true }
 mls-rs = "=0.58.0"
+mls-rs-core = "=0.27.0"
 mls-rs-crypto-rustcrypto = "=0.24.0"
-ring = "=0.17.14"
-rustls-pemfile = "=2.2.0"
+ring = { version = "=0.17.14", optional = true }
+rustls-pemfile = { version = "=2.2.0", optional = true }
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["fs", "macros", "net", "process", "rt", "sync", "time"] }
-uuid = { version = "=1.29.3", features = ["v4"] }
+tokio = { workspace = true, features = ["fs", "macros", "net", "process", "rt", "sync", "time"], optional = true }
+uuid = { version = "=1.29.3", features = ["v4"], optional = true }
 
 [dev-dependencies]
 rcgen = "=0.13.2"
